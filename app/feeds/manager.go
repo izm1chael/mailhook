@@ -31,10 +31,9 @@ type Manager struct {
 	hashFeeds    []hashFeed
 	gdb          *db.DB
 	log          *slog.Logger
-	phishTankKey string
 }
 
-// New creates a Manager that loads URLhaus, OpenPhish, PhishTank, and ThreatFox feeds.
+// New creates a Manager that loads URLhaus, OpenPhish, PhishingArmy, and ThreatFox feeds.
 func New(cacheDir string, gdb *db.DB, log *slog.Logger) *Manager {
 	m := &Manager{
 		index:      make(map[string]struct{}),
@@ -47,11 +46,7 @@ func New(cacheDir string, gdb *db.DB, log *slog.Logger) *Manager {
 	m.feeds = []feed{
 		urlhausFeed{},
 		openphishFeed{},
-		phishtankFeed{keyFn: func() string {
-			m.mu.RLock()
-			defer m.mu.RUnlock()
-			return m.phishTankKey
-		}},
+		phishingArmyFeed{},
 		threatfoxFeed{},
 	}
 	m.hashFeeds = []hashFeed{
@@ -60,12 +55,8 @@ func New(cacheDir string, gdb *db.DB, log *slog.Logger) *Manager {
 	return m
 }
 
-// SetPhishTankKey updates the PhishTank API key used on the next feed refresh.
-func (m *Manager) SetPhishTankKey(key string) {
-	m.mu.Lock()
-	m.phishTankKey = key
-	m.mu.Unlock()
-}
+// SetPhishTankKey is a no-op kept for API compatibility; PhishTank was replaced by Phishing Army.
+func (m *Manager) SetPhishTankKey(_ string) {}
 
 // Refresh fetches all feeds and atomically rebuilds the in-memory index.
 // If a feed fetch fails, the previous URLs for that feed are retained so the
@@ -100,7 +91,10 @@ func (m *Manager) Refresh(ctx context.Context) {
 		// (any URL on a once-compromised domain flags as malicious). Only index the
 		// exact URL for these feeds; phishing feeds (OpenPhish, PhishTank) use
 		// dedicated phishing domains so host matching is appropriate there.
-		hostIndex := f.Name() != "urlhaus" && f.Name() != "threatfox"
+		// URLhaus and ThreatFox list specific paths on compromised legitimate sites —
+		// host-level matching would cause false positives. Phishing feeds use dedicated
+		// domains so host matching is correct for them.
+		hostIndex := f.Name() == "openphish" || f.Name() == "phishingarmy"
 
 		thisFeedURLs := make(map[string]struct{}, len(urls)*2)
 		for _, rawURL := range urls {
@@ -149,7 +143,7 @@ func (m *Manager) Refresh(ctx context.Context) {
 		"total_entries", len(newIndex),
 		"urlhaus", counts["urlhaus"],
 		"openphish", counts["openphish"],
-		"phishtank", counts["phishtank"],
+		"phishingarmy", counts["phishingarmy"],
 		"threatfox", counts["threatfox"],
 	)
 
@@ -230,10 +224,10 @@ func (m *Manager) LookupURLExact(rawURL string) (feed, threatType string, ok boo
 
 	key := normalizeURL(rawURL)
 	feedTypes := map[string]string{
-		"urlhaus":   "malware",
-		"phishtank": "phishing",
-		"openphish": "phishing",
-		"threatfox": "malware",
+		"urlhaus":       "malware",
+		"phishingarmy":  "phishing",
+		"openphish":     "phishing",
+		"threatfox":     "malware",
 	}
 	for feedName, urls := range m.feedURLs {
 		if _, matched := urls[key]; matched {
@@ -256,10 +250,10 @@ func (m *Manager) LookupURL(rawURL string) (feed, threatType string, ok bool) {
 	}
 
 	feedTypes := map[string]string{
-		"urlhaus":   "malware",
-		"phishtank": "phishing",
-		"openphish": "phishing",
-		"threatfox": "malware",
+		"urlhaus":       "malware",
+		"phishingarmy":  "phishing",
+		"openphish":     "phishing",
+		"threatfox":     "malware",
 	}
 	for feedName, urls := range m.feedURLs {
 		if _, matched := urls[key]; matched {
