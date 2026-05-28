@@ -29,6 +29,10 @@ func NewDashboardHandler(gdb *db.DB, middleware *auth.Middleware, log *slog.Logg
 // buildScanFilters applies common query params to a GORM query and returns active filter values.
 func buildScanFilters(r *http.Request, q *gorm.DB) (*gorm.DB, map[string]string) {
 	applied := map[string]string{}
+	if v := r.URL.Query().Get("account"); v != "" {
+		q = q.Where("account_name = ?", v)
+		applied["account"] = v
+	}
 	if v := r.URL.Query().Get("verdict"); v != "" {
 		q = q.Where("verdict = ?", strings.ToUpper(v))
 		applied["verdict"] = v
@@ -70,6 +74,9 @@ func (h *DashboardHandler) GetDashboard(w http.ResponseWriter, r *http.Request) 
 	var last24h int64
 	h.gdb.Model(&db.Scan{}).Where("created_at > ?", since24h).Count(&last24h)
 
+	var accountNames []string
+	h.gdb.Model(&db.Account{}).Order("name").Pluck("name", &accountNames)
+
 	web.Render(w, r, "dashboard.html", map[string]interface{}{
 		"CSRFToken":      csrfToken,
 		"Scans":          recentScans,
@@ -81,6 +88,7 @@ func (h *DashboardHandler) GetDashboard(w http.ResponseWriter, r *http.Request) 
 		"Nav":            "dashboard",
 		"Filters":        applied,
 		"VerdictOptions": []string{"CLEAN", "SPAM", "PHISH", "MALWARE", "SUSPICIOUS"},
+		"AccountNames":   accountNames,
 	})
 }
 
@@ -100,6 +108,9 @@ func (h *DashboardHandler) GetQuarantine(w http.ResponseWriter, r *http.Request)
 	var scans []db.Scan
 	baseQ.Order("created_at desc").Limit(limit).Offset(offset).Find(&scans)
 
+	var qAccountNames []string
+	h.gdb.Model(&db.Account{}).Order("name").Pluck("name", &qAccountNames)
+
 	web.Render(w, r, "quarantine.html", map[string]interface{}{
 		"CSRFToken":      csrfToken,
 		"Scans":          scans,
@@ -110,6 +121,7 @@ func (h *DashboardHandler) GetQuarantine(w http.ResponseWriter, r *http.Request)
 		"Nav":            "quarantine",
 		"Filters":        applied,
 		"VerdictOptions": []string{"CLEAN", "SPAM", "PHISH", "MALWARE", "SUSPICIOUS"},
+		"AccountNames":   qAccountNames,
 	})
 }
 
@@ -129,6 +141,9 @@ func (h *DashboardHandler) GetBackfill(w http.ResponseWriter, r *http.Request) {
 	var scans []db.Scan
 	baseQ.Order("created_at desc").Limit(limit).Offset(offset).Find(&scans)
 
+	var allAccountNames []string
+	h.gdb.Model(&db.Account{}).Order("name").Pluck("name", &allAccountNames)
+
 	web.Render(w, r, "backfill.html", map[string]interface{}{
 		"CSRFToken":      csrfToken,
 		"Scans":          scans,
@@ -139,6 +154,7 @@ func (h *DashboardHandler) GetBackfill(w http.ResponseWriter, r *http.Request) {
 		"Nav":            "backfill",
 		"Filters":        applied,
 		"VerdictOptions": []string{"CLEAN", "SPAM", "PHISH", "MALWARE", "SUSPICIOUS"},
+		"AccountNames":   allAccountNames,
 	})
 }
 
