@@ -487,6 +487,11 @@ func (h *SettingsHandler) CreateAccount(w http.ResponseWriter, r *http.Request) 
 		Mailbox: acc.Mailbox, Quarantine: acc.Quarantine,
 		TLSSkipVerify: acc.TLSSkipVerify,
 	}
+	// Ensure quarantine folder exists — do this before starting the listener so
+	// the first quarantine action doesn't fail with TRYCREATE.
+	if err := imaplib.NewActions(cfg, h.log).EnsureFolderExists(r.Context()); err != nil {
+		h.log.Warn("could not create quarantine folder", "account", acc.Name, "err", err)
+	}
 	if h.accountMgr != nil && h.makeEmail != nil {
 		if err := h.accountMgr.Start(cfg, h.makeEmail(cfg)); err != nil {
 			h.log.Warn("account created but listener failed to start", "account", acc.Name, "err", err)
