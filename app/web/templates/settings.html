@@ -282,7 +282,7 @@
           </div>
           <div class="col-span-2 sm:col-span-1">
             <label class="block text-xs font-medium text-gray-600 mb-1">Host</label>
-            <input type="text" x-model="form.host" placeholder="imap.example.com"
+            <input type="text" x-model="form.host" @change="form.host = $event.target.value" placeholder="imap.example.com"
               class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
           </div>
           <div>
@@ -292,7 +292,7 @@
           </div>
           <div class="col-span-2">
             <label class="block text-xs font-medium text-gray-600 mb-1">Username</label>
-            <input type="text" x-model="form.user" autocomplete="off" placeholder="user@example.com"
+            <input type="text" x-model="form.user" @change="form.user = $event.target.value" autocomplete="off" placeholder="user@example.com"
               class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
           </div>
           <div class="col-span-2">
@@ -672,7 +672,17 @@ Alpine.data('imapAccounts', () => {
       } catch(e) { this.err = e.message; }
     },
     async testConn() {
-      this.testing = true; this.formErr = ''; this.formFlash = '';
+      this.formErr = ''; this.formFlash = '';
+      // Read current DOM values in case browser autofill didn't trigger x-model
+      const hostEl = this.$el.querySelector('input[placeholder="imap.example.com"]');
+      const userEl = this.$el.querySelector('input[placeholder="user@example.com"]');
+      if (hostEl && hostEl.value) this.form.host = hostEl.value;
+      if (userEl && userEl.value) this.form.user = userEl.value;
+      if (!this.form.host || !this.form.user) {
+        this.formErr = 'Host and username are required';
+        return;
+      }
+      this.testing = true;
       try {
         const r = await fetch('/api/settings/accounts/test', {
           method: 'POST',
