@@ -60,6 +60,15 @@ func (b *BackfillScanner) Run(ctx context.Context) {
 	b.log.Info("backfill scan complete", "account", b.account.Name)
 }
 
+// ScanNow runs a one-shot backfill using the given lookback window, overriding
+// the account's configured BackfillDays. days=-1 means scan all time.
+func (b *BackfillScanner) ScanNow(ctx context.Context, days int) error {
+	orig := b.account.BackfillDays
+	b.account.BackfillDays = days
+	defer func() { b.account.BackfillDays = orig }()
+	return b.scan(ctx)
+}
+
 func (b *BackfillScanner) scan(ctx context.Context) error {
 	addr := fmt.Sprintf("%s:%d", b.account.Host, b.account.Port)
 	if b.account.TLSSkipVerify {

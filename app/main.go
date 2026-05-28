@@ -344,6 +344,23 @@ func main() {
 		}
 	}()
 
+	// backfillTrigger is a factory used by BackfillTriggerHandler for on-demand
+	// backfill scans launched from the UI. Each call creates its own pipeline so
+	// triggered scans are independent of the startup backfill goroutines.
+	backfillTrigger := handlers.BackfillTriggerFn(func(trigCtx context.Context, acfg config.AccountConfig, days int) {
+		pipelineAct := imaplib.NewActions(acfg, log)
+		p := pipeline.New(allScanners, store, gdb, pipelineAct, hub, notifier, cfg, log, globalScanSem)
+		onEmail := func(ectx context.Context, accountName string, raw []byte, uid uint32, mailbox string) {
+			pipelineWg.Add(1)
+			defer pipelineWg.Done()
+			p.ProcessBackfill(ectx, accountName, raw, uid, mailbox)
+		}
+		bf := imaplib.NewBackfillScanner(acfg, gdb, onEmail, log)
+		if err := bf.ScanNow(trigCtx, days); err != nil {
+			log.Warn("manual backfill failed", "account", acfg.Name, "err", err)
+		}
+	})
+
 	healthHandler := handlers.NewHealthHandler(gdb, rspamd, clamav, feedManager, yaraScanner, version, log)
 	metricsHandler, err := handlers.NewMetricsHandler(cfg.MetricsAllowedCIDRs, authMiddleware)
 	if err != nil {
@@ -357,6 +374,7 @@ func main() {
 	allowlistsHandler := handlers.NewAllowlistsHandler(gdb, authMiddleware, log)
 	settingsHandler := handlers.NewSettingsHandler(gdb, cfg, feedManager, feedManager, yaraScanner, notifier, vt, ipRep, settingsScanners, rspamd, clamav, accountMgr, makeOnEmail, registry, sessions, authMiddleware, log)
 	sseHandler := handlers.NewSSEHandler(hub)
+	backfillTriggerHandler := handlers.NewBackfillTriggerHandler(gdb, ctx, backfillTrigger, log)
 
 	scanHandler, err := handlers.NewScanHandler(allScanners, cfg, cfg.MetricsAllowedCIDRs, authMiddleware)
 	if err != nil {
@@ -430,6 +448,8 @@ func main() {
 	mux.HandleFunc("POST /api/settings/accounts", authMiddleware.Require(csrf(settingsHandler.CreateAccount)))
 	mux.HandleFunc("PUT /api/settings/accounts/", authMiddleware.Require(csrf(settingsHandler.UpdateAccount)))
 	mux.HandleFunc("DELETE /api/settings/accounts/", authMiddleware.Require(csrf(settingsHandler.DeleteAccount)))
+	mux.HandleFunc("POST /api/backfill/trigger", authMiddleware.Require(csrf(backfillTriggerHandler.Trigger)))
+	mux.HandleFunc("GET /api/backfill/status", authMiddleware.Require(backfillTriggerHandler.Status))
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,

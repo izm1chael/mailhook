@@ -65,8 +65,14 @@ function csrf() {
   return document.querySelector('meta[name="csrf-token"]').content;
 }
 
-async function apiPost(url) {
-  const r = await fetch(url, { method: 'POST', headers: { 'X-CSRF-Token': csrf() } });
+async function apiPost(url, body) {
+  const headers = { 'X-CSRF-Token': csrf() };
+  const opts = { method: 'POST', headers };
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const r = await fetch(url, opts);
   if (!r.ok) throw new Error(await r.text());
   return r.json();
 }

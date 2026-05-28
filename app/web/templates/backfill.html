@@ -17,6 +17,42 @@
     Review threats below and quarantine or delete manually.
   </p>
 
+  <!-- Manual backfill trigger -->
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-4 mb-5" x-data="backfillTrigger">
+    <h2 class="text-sm font-semibold text-gray-700 dark:text-gray-300 mb-3">Trigger Manual Backfill</h2>
+    <div class="flex flex-wrap gap-3 items-end">
+      <div>
+        <label class="block text-xs text-gray-500 dark:text-gray-400 mb-1">Account</label>
+        <select x-model="account" class="text-sm border border-gray-200 dark:border-gray-600 rounded-lg px-3 py-2 bg-white dark:bg-gray-700 focus:outline-none focus:ring-2 focus:ring-blue-500 min-w-[180px]">
+          <option value="">— select account —</option>
+          {{range .AccountNames}}
+          <option value="{{.}}">{{.}}</option>
+          {{end}}
+        </select>
+      </div>
+      <div class="min-w-[200px]">
+        <label class="block text-xs text-gray-500 dark:text-gray-400 mb-1">
+          Lookback: <span x-text="daysLabel" class="font-medium text-gray-700 dark:text-gray-300"></span>
+        </label>
+        <input type="range" x-model.number="days" min="-1" max="365" step="1"
+          class="w-full accent-blue-600">
+        <div class="flex justify-between text-xs text-gray-400 mt-0.5">
+          <span>All time</span><span>1 yr</span>
+        </div>
+      </div>
+      <button @click="trigger" :disabled="!account || running"
+        class="text-sm px-4 py-2 rounded-lg transition-colors"
+        :class="running ? 'bg-gray-300 text-gray-500 cursor-not-allowed' : 'bg-blue-600 hover:bg-blue-700 text-white'">
+        <span x-show="!running">Start Backfill</span>
+        <span x-show="running" x-cloak>Running…</span>
+      </button>
+    </div>
+    <div x-show="triggerFlash" x-text="triggerFlash" x-transition x-cloak
+      class="mt-2 text-sm text-green-700 dark:text-green-400"></div>
+    <div x-show="triggerError" x-text="triggerError" x-transition x-cloak
+      class="mt-2 text-sm text-red-700 dark:text-red-400"></div>
+  </div>
+
   <!-- Filter bar -->
   <form method="GET" class="flex flex-wrap gap-2 mb-4 items-end">
     <select name="verdict" class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500">
@@ -143,6 +179,43 @@
 {{template "scripts" .}}
 <script nonce="{{.Nonce}}">
 document.addEventListener('alpine:init', () => {
+Alpine.data('backfillTrigger', () => ({
+  account: '',
+  days: 30,
+  running: false,
+  triggerFlash: '',
+  triggerError: '',
+  get daysLabel() {
+    if (this.days === -1) return 'All time';
+    return this.days + (this.days === 1 ? ' day' : ' days');
+  },
+  async trigger() {
+    if (!this.account) return;
+    this.triggerFlash = ''; this.triggerError = '';
+    this.running = true;
+    try {
+      const r = await apiPost('/api/backfill/trigger', { account: this.account, days: this.days });
+      this.triggerFlash = 'Backfill started for ' + this.account + '. Results will appear below as scanning completes.';
+    } catch(e) {
+      this.triggerError = 'Failed: ' + e.message;
+      this.running = false;
+      return;
+    }
+    // Poll status until this account is no longer running, then refresh
+    const poll = setInterval(async () => {
+      try {
+        const resp = await fetch('/api/backfill/status');
+        const data = await resp.json();
+        if (!data.running || !data.running.includes(this.account)) {
+          clearInterval(poll);
+          this.running = false;
+          this.triggerFlash = 'Backfill complete for ' + this.account + '. Refreshing…';
+          setTimeout(() => location.reload(), 1500);
+        }
+      } catch { /* ignore poll errors */ }
+    }, 3000);
+  },
+}));
 Alpine.data('backfill', () => ({
   flash: '',
   error: '',
