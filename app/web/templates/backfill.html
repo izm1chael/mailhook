@@ -35,24 +35,22 @@
 
       <!-- Lookback slider -->
       <div class="min-w-[260px]">
-        <label class="block text-xs text-gray-500 dark:text-gray-400 mb-1">
-          Lookback: <span x-text="presets[step].label" class="font-semibold text-blue-600 dark:text-blue-400"></span>
-        </label>
-        <input type="range" x-model.number="step" min="0" :max="presets.length - 1" step="1"
+        <div class="flex items-baseline gap-1 mb-1">
+          <span class="text-xs text-gray-500 dark:text-gray-400">Lookback:</span>
+          <span x-text="presets[step].label" class="text-sm font-semibold text-blue-600 dark:text-blue-400"></span>
+        </div>
+        <input type="range" x-model.number="step" min="0" max="4" step="1"
           class="w-full h-2 rounded-lg appearance-none cursor-pointer accent-blue-600">
-        <div class="flex justify-between text-xs text-gray-400 mt-1">
-          <span>1 month</span><span>3 mo</span><span>6 mo</span><span>1 year</span><span>All time</span>
+        <div class="flex justify-between text-xs text-gray-400 mt-1 px-0.5">
+          <span>1 mo</span><span>3 mo</span><span>6 mo</span><span>1 yr</span><span>All</span>
         </div>
       </div>
 
       <!-- Run button -->
       <button @click="trigger" :disabled="!account || running"
-        class="text-sm px-5 py-2 rounded-lg font-medium transition-colors whitespace-nowrap"
-        :class="running
-          ? 'bg-gray-200 dark:bg-gray-600 text-gray-400 cursor-not-allowed'
-          : 'bg-blue-600 hover:bg-blue-700 text-white'">
-        <span x-show="!running">Run Backfill</span>
-        <span x-show="running" x-cloak>Scanning…</span>
+        class="text-sm px-5 py-2 rounded-lg font-medium transition-colors whitespace-nowrap bg-blue-600 hover:bg-blue-700 text-white disabled:bg-gray-300 disabled:text-gray-500 disabled:cursor-not-allowed"
+        x-text="running ? 'Scanning…' : 'Run Backfill'">
+        Run Backfill
       </button>
     </div>
 
