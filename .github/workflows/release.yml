@@ -195,7 +195,7 @@ jobs:
 
       - name: Restore AI models cache
         id: cache-models
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: app/scanners/models
           key: ai-models-bert-v2.4.1-dga-1M-${{ matrix.goarch }}
@@ -404,7 +404,7 @@ jobs:
 
       - name: Restore AI models cache (amd64 — base for QEMU cross-build)
         id: cache-models
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: app/scanners/models
           key: ai-models-distilbert-v2.4.1-amd64
@@ -482,7 +482,7 @@ jobs:
 
       - name: Restore AI models cache (amd64 — base for QEMU cross-build)
         id: cache-models
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: app/scanners/models
           key: ai-models-distilbert-v2.4.1-amd64
