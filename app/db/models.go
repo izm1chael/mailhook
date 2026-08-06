@@ -15,10 +15,10 @@ type Scan struct {
 	UpdatedAt time.Time
 
 	// IMAP context
-	AccountName  string `gorm:"index;not null"` // which account this arrived on
-	IMAPMailbox  string
-	IMAPUID      uint32 `gorm:"uniqueIndex:idx_account_uid,priority:2"`
-	AccountUID   string `gorm:"uniqueIndex:idx_account_uid,priority:1"` // AccountName+":"+IMAPMailbox+":"+IMAPUID
+	AccountName string `gorm:"index;not null"` // which account this arrived on
+	IMAPMailbox string
+	IMAPUID     uint32 `gorm:"uniqueIndex:idx_account_uid,priority:2"`
+	AccountUID  string `gorm:"uniqueIndex:idx_account_uid,priority:1"` // AccountName+":"+IMAPMailbox+":"+IMAPUID
 
 	// Message identity
 	MessageID string
@@ -30,10 +30,10 @@ type Scan struct {
 	EMLPath   string // relative path under DataDir/emls/
 
 	// Authentication headers
-	SPFResult  string
-	DKIMResult string
+	SPFResult   string
+	DKIMResult  string
 	DMARCResult string
-	SendingIP  string
+	SendingIP   string
 
 	// Rspamd
 	RspamdScore   float64
@@ -76,7 +76,7 @@ type Scan struct {
 	ScannedURLs datatypes.JSON // []string
 
 	// Verdict
-	Verdict       string  // CLEAN | SPAM | PHISH | MALWARE | SUSPICIOUS
+	Verdict       string // CLEAN | SPAM | PHISH | MALWARE | SUSPICIOUS
 	VerdictReason string
 	Confidence    float64 // 0.0–1.0
 
@@ -164,12 +164,12 @@ type AttachmentInfo struct {
 
 // IPReputationResult is stored inside Scan.IPReputation as JSON.
 type IPReputationResult struct {
-	IP          string `json:"ip"`
-	AbuseScore  int    `json:"abuse_score"`
-	TotalReports int   `json:"total_reports"`
-	CountryCode string `json:"country_code,omitempty"`
-	ISP         string `json:"isp,omitempty"`
-	Source      string `json:"source"` // api | cache | unavailable
+	IP           string `json:"ip"`
+	AbuseScore   int    `json:"abuse_score"`
+	TotalReports int    `json:"total_reports"`
+	CountryCode  string `json:"country_code,omitempty"`
+	ISP          string `json:"isp,omitempty"`
+	Source       string `json:"source"` // api | cache | unavailable
 }
 
 // VTResult is stored inside Scan.VTResults as JSON.
@@ -192,7 +192,7 @@ type MBResult struct {
 
 // IPReputationCache stores AbuseIPDB results to avoid redundant API calls.
 type IPReputationCache struct {
-	IP           string    `gorm:"primaryKey"`
+	IP           string `gorm:"primaryKey"`
 	AbuseScore   int
 	TotalReports int
 	CountryCode  string
@@ -212,7 +212,7 @@ type NRDCache struct {
 
 // VTHashCache stores VirusTotal hash lookup results.
 type VTHashCache struct {
-	SHA256    string    `gorm:"primaryKey"`
+	SHA256    string `gorm:"primaryKey"`
 	Positives int
 	Total     int
 	FetchedAt time.Time
@@ -230,7 +230,7 @@ type MalwareBazaarHash struct {
 
 // FeedMeta records the last refresh time and size of each threat feed.
 type FeedMeta struct {
-	Name          string    `gorm:"primaryKey"`
+	Name          string `gorm:"primaryKey"`
 	LastRefreshed time.Time
 	EntryCount    int
 	LoadedAt      time.Time
@@ -238,20 +238,21 @@ type FeedMeta struct {
 
 // Session persists authenticated web sessions across restarts.
 type Session struct {
-	ID        uint      `gorm:"primaryKey"`
-	Token     string    `gorm:"uniqueIndex;not null"`
-	Username  string    `gorm:"not null"`
-	IPAddr    string
-	CreatedAt time.Time
-	ExpiresAt time.Time `gorm:"index"`
+	ID         uint   `gorm:"primaryKey"`
+	TokenHash  string `gorm:"column:token;uniqueIndex;not null"` // SHA-256 of bearer token; legacy column name retained for migration safety
+	Username   string `gorm:"not null"`
+	IPAddr     string
+	CreatedAt  time.Time
+	LastSeenAt time.Time `gorm:"index"`
+	ExpiresAt  time.Time `gorm:"index"`
 }
 
 // AuditLog records every action taken on a scan (quarantine, release, delete, learn).
 type AuditLog struct {
-	ID        uint      `gorm:"primaryKey"`
-	ScanID    uint      `gorm:"index;not null"`
-	Action    string    `gorm:"not null"` // QUARANTINE | RELEASE | DELETE | LEARN_HAM | LEARN_SPAM | RESCAN
-	Actor     string    `gorm:"not null"` // "auto" or "user:<name>"
+	ID        uint   `gorm:"primaryKey"`
+	ScanID    uint   `gorm:"index;not null"`
+	Action    string `gorm:"not null"` // QUARANTINE | RELEASE | DELETE | LEARN_HAM | LEARN_SPAM | RESCAN
+	Actor     string `gorm:"not null"` // "auto" or "user:<name>"
 	Note      string
 	CreatedAt time.Time `gorm:"index"`
 }
@@ -259,10 +260,10 @@ type AuditLog struct {
 // Whitelist entries cause matching emails to bypass or scan-and-release.
 // Entry is a full address (user@domain.com) or domain prefix (@domain.com).
 type Whitelist struct {
-	ID          uint      `gorm:"primaryKey"`
-	Entry       string    `gorm:"uniqueIndex;not null"`
-	EntryType   string    `gorm:"not null"` // "address" | "domain"
-	BypassScan  bool      // true = skip all scanning; false = scan but force INBOX
+	ID          uint   `gorm:"primaryKey"`
+	Entry       string `gorm:"uniqueIndex;not null"`
+	EntryType   string `gorm:"not null"` // "address" | "domain"
+	BypassScan  bool   // true = skip all scanning; false = scan but force INBOX
 	AddedAt     time.Time
 	AddedReason string
 }
@@ -270,9 +271,9 @@ type Whitelist struct {
 // Blocklist entries trigger immediate quarantine without scanning.
 // Entry is a full address or domain prefix.
 type Blocklist struct {
-	ID          uint      `gorm:"primaryKey"`
-	Entry       string    `gorm:"uniqueIndex;not null"`
-	EntryType   string    `gorm:"not null"` // "address" | "domain"
+	ID          uint   `gorm:"primaryKey"`
+	Entry       string `gorm:"uniqueIndex;not null"`
+	EntryType   string `gorm:"not null"` // "address" | "domain"
 	AddedAt     time.Time
 	AddedReason string
 }
@@ -303,34 +304,34 @@ type Account struct {
 	Port          int             `gorm:"not null"`
 	User          string          `gorm:"not null"`
 	Pass          EncryptedString `gorm:"not null"`
-	Mailbox       string    `gorm:"not null;default:INBOX"`
-	Quarantine    string    `gorm:"not null;default:Quarantine"`
-	TLSSkipVerify bool      `gorm:"default:false"`
-	BackfillDays  int       `gorm:"default:0"` // 0 = disabled, N = last N days, -1 = all time
+	Mailbox       string          `gorm:"not null;default:INBOX"`
+	Quarantine    string          `gorm:"not null;default:Quarantine"`
+	TLSSkipVerify bool            `gorm:"default:false"`
+	BackfillDays  int             `gorm:"default:0"` // 0 = disabled, N = last N days, -1 = all time
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
 }
 
 // SchemaVersion tracks applied migrations so AutoMigrate is not the only guard.
 type SchemaVersion struct {
-	Version   int       `gorm:"primaryKey"`
+	Version   int `gorm:"primaryKey"`
 	AppliedAt time.Time
 	Note      string
 }
 
 // CustomFeedEntry stores user-defined domain or URL threat indicators.
 type CustomFeedEntry struct {
-	ID        uint      `gorm:"primaryKey"`
-	Entry     string    `gorm:"uniqueIndex"`
-	EntryType string    // "domain" | "url"
+	ID        uint   `gorm:"primaryKey"`
+	Entry     string `gorm:"uniqueIndex"`
+	EntryType string // "domain" | "url"
 	AddedAt   time.Time
 	AddedBy   string
 }
 
 // AppSetting persists runtime-tunable configuration values (e.g. thresholds).
 type AppSetting struct {
-	Key       string    `gorm:"primaryKey"`
-	Value     string    `gorm:"not null"`
+	Key       string `gorm:"primaryKey"`
+	Value     string `gorm:"not null"`
 	UpdatedAt time.Time
 	UpdatedBy string
 }
@@ -343,13 +344,13 @@ const (
 
 // Action constants for AuditLog.Action.
 const (
-	ActionQuarantine = "QUARANTINE"
-	ActionBackfill   = "BACKFILL"
-	ActionRelease    = "RELEASE"
-	ActionDelete     = "DELETE"
-	ActionLearnHam   = "LEARN_HAM"
-	ActionLearnSpam  = "LEARN_SPAM"
-	ActionRescan     = "RESCAN"
+	ActionQuarantine      = "QUARANTINE"
+	ActionBackfill        = "BACKFILL"
+	ActionRelease         = "RELEASE"
+	ActionDelete          = "DELETE"
+	ActionLearnHam        = "LEARN_HAM"
+	ActionLearnSpam       = "LEARN_SPAM"
+	ActionRescan          = "RESCAN"
 	ActionWhitelist       = "WHITELIST"
 	ActionBlocklist       = "BLOCKLIST"
 	ActionRetroQuarantine = "RETRO_QUARANTINE"

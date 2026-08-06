@@ -22,10 +22,10 @@ import (
 	"log/slog"
 	"mime/multipart"
 	"net"
-	"os"
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -48,9 +48,9 @@ type stubActions struct{}
 func (s *stubActions) MoveToQuarantine(_ context.Context, _ string, _ uint32) (uint32, string, error) {
 	return 0, "", nil
 }
-func (s *stubActions) ReleaseToInbox(_ context.Context, _ uint32) error             { return nil }
-func (s *stubActions) DeleteMessage(_ context.Context, _ string, _ uint32) error    { return nil }
-func (s *stubActions) FlagMessage(_ context.Context, _ string, _ uint32) error      { return nil }
+func (s *stubActions) ReleaseToInbox(_ context.Context, _ uint32) error          { return nil }
+func (s *stubActions) DeleteMessage(_ context.Context, _ string, _ uint32) error { return nil }
+func (s *stubActions) FlagMessage(_ context.Context, _ string, _ uint32) error   { return nil }
 
 type stubSSE struct{}
 
@@ -200,7 +200,7 @@ func buildEmail(maliciousDomain string) []byte {
 		"Message-ID: <eicar-url-test@example.com>\r\n" +
 		"MIME-Version: 1.0\r\n" +
 		"Content-Type: text/plain; charset=utf-8\r\n" +
-		"Received: from mail.phish.example (198.51.100.42) by mx.corp.example\r\n" +
+		"Received: from mail.phish.example (8.8.4.4) by mx.corp.example\r\n" +
 		"\r\n" +
 		body
 	return []byte(raw)
@@ -361,7 +361,7 @@ func TestPipelineCleanEmail(t *testing.T) {
 		"  spf=pass smtp.mailfrom=alice@example.com;\r\n" +
 		"  dkim=pass header.d=example.com;\r\n" +
 		"  dmarc=pass header.from=example.com\r\n" +
-		"Received: from mail.example.com ([203.0.113.1]) by mx.example.com\r\n" +
+		"Received: from mail.example.com ([8.8.8.8]) by mx.example.com\r\n" +
 		"\r\n" +
 		"Hi Bob!\r\n")
 

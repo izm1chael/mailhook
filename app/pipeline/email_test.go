@@ -49,8 +49,8 @@ func TestParse_SimpleEmail(t *testing.T) {
 	}
 	if len(email.SenderIPs) == 0 {
 		t.Error("SenderIPs should not be empty")
-	} else if !email.SenderIPs[0].Equal(net.ParseIP("203.0.113.1")) {
-		t.Errorf("SenderIP = %v, want 203.0.113.1", email.SenderIPs[0])
+	} else if !email.SenderIPs[0].Equal(net.ParseIP("8.8.8.8")) {
+		t.Errorf("SenderIP = %v, want 8.8.8.8", email.SenderIPs[0])
 	}
 	if email.AccountName != "test-account" {
 		t.Errorf("AccountName = %q", email.AccountName)

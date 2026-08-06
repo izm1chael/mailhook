@@ -9,7 +9,7 @@ Authentication-Results: mx.mailhook.test;
   spf=pass smtp.mailfrom=news@example.com;
   dkim=pass header.d=example.com;
   dmarc=pass header.from=example.com
-Received: from smtp.example.com ([198.51.100.5])
+Received: from smtp.example.com ([1.1.1.1])
   by mx.mailhook.test with ESMTP; Tue, 02 Jan 2024 09:00:00 +0000
 
 --boundary01

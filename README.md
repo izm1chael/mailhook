@@ -125,7 +125,9 @@ htpasswd -nbBC 12 admin 'your-strong-password' | cut -d: -f2
 
 These map to `MAILHOOK_CSRF_SECRET`, `MAILHOOK_DB_ENCRYPTION_KEY`, and
 `MAILHOOK_ADMIN_PASSWORD_BCRYPT`. The Makefile target `make setup-password` can generate
-the bcrypt hash for you.
+the bcrypt hash for you. New installations may also assign a stable
+`MAILHOOK_DB_ENCRYPTION_KEY_ID`; otherwise MailHook derives a non-secret identifier from
+the key fingerprint.
 
 ## Installation and deployment
 
@@ -266,7 +268,9 @@ commented set. The most important variables:
 | `MAILHOOK_ADMIN_USER` | `admin` | Dashboard username |
 | `MAILHOOK_ADMIN_PASSWORD_BCRYPT` | (required) | Bcrypt hash of the admin password |
 | `MAILHOOK_CSRF_SECRET` | (required) | HMAC key for CSRF tokens, 32+ chars |
-| `MAILHOOK_DB_ENCRYPTION_KEY` | (required) | 64-hex-char AES-256 key for secrets at rest |
+| `MAILHOOK_DB_ENCRYPTION_KEY` | (required) | 64-hex-char active AES-256 key for secrets at rest |
+| `MAILHOOK_DB_ENCRYPTION_KEY_ID` | derived | Stable identifier for the active encryption key |
+| `MAILHOOK_DB_ENCRYPTION_PREVIOUS_KEYS` | empty | Comma-separated `id:64hex` keys accepted during rotation |
 | `MAILHOOK_LISTEN` | `0.0.0.0:8080` | Web listen address |
 | `MAILHOOK_RSPAMD_URL` | `http://rspamd:11333` | Rspamd endpoint |
 | `MAILHOOK_CLAMAV_ADDR` | `clamav:3310` | ClamAV (clamd) address |
@@ -303,6 +307,29 @@ accounts:
 Account passwords in `config.yaml` are migrated into the database on startup and encrypted
 at rest with `MAILHOOK_DB_ENCRYPTION_KEY`. Accounts can also be managed at runtime from
 the Settings page in the dashboard.
+
+### Rotating the database encryption key
+
+Encrypted values use a versioned AES-GCM envelope containing a key identifier. To rotate
+the key without losing stored credentials:
+
+1. Back up the data directory.
+2. Move the current key into `MAILHOOK_DB_ENCRYPTION_PREVIOUS_KEYS` as `old-id:old-key`.
+3. Set a new `MAILHOOK_DB_ENCRYPTION_KEY` and `MAILHOOK_DB_ENCRYPTION_KEY_ID`.
+4. Start MailHook once. It decrypts supported sensitive rows with the previous key and
+   writes them back with the active key.
+5. Verify accounts and integrations, take another backup, then remove the previous key.
+
+Example:
+
+```env
+MAILHOOK_DB_ENCRYPTION_KEY_ID=primary-2026-08
+MAILHOOK_DB_ENCRYPTION_KEY=<new 64-hex key>
+MAILHOOK_DB_ENCRYPTION_PREVIOUS_KEYS=primary-2026-05:<old 64-hex key>
+```
+
+The session migration intentionally invalidates existing browser sessions once because
+older releases stored bearer tokens rather than token digests. Users simply sign in again.
 
 ## The AI scanner tier (optional)
 
@@ -369,8 +396,8 @@ feeds refresh on the interval set by `MAILHOOK_FEED_REFRESH_INTERVAL` (default 6
 can be refreshed on demand from the Settings page.
 
 Backups: the SQLite database and the `emls` directory under the data dir hold all state.
-Back up `MAILHOOK_DATA_DIR` (and keep `MAILHOOK_DB_ENCRYPTION_KEY` safe, since stored
-credentials cannot be decrypted without it).
+Back up `MAILHOOK_DATA_DIR` and retain every encryption key that is still referenced by a
+backup. Stored credentials cannot be decrypted without the corresponding key.
 
 Updating a Docker deployment:
 
@@ -378,6 +405,27 @@ Updating a Docker deployment:
 git pull
 docker compose up -d --build
 ```
+
+## Repository protection
+
+The ZIP includes a recommended GitHub ruleset in `.github/rulesets/main.json`. Repository
+settings cannot be enforced by source files alone. After pushing the replacement tree, an
+owner with the GitHub CLI authenticated can apply or update it with:
+
+```bash
+./scripts/apply-github-ruleset.sh OWNER/REPOSITORY
+```
+
+The ruleset requires a pull request, one approval, resolved conversations, linear history,
+and the named CI and CodeQL checks. Automatic merging on review submission has been
+removed.
+
+## Corporate mailbox roadmap
+
+The shipped connector remains suited to a single-admin IMAP appliance. Corporate Google
+Workspace and Microsoft 365 support should use OAuth and provider event APIs rather than
+stored mailbox passwords. The proposed provider abstraction, tenant model, webhook flows,
+and delivery phases are documented in [`docs/CORPORATE-CONNECTORS.md`](docs/CORPORATE-CONNECTORS.md).
 
 ## Using the dashboard
 

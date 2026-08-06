@@ -84,7 +84,7 @@
   <div class="bg-white rounded-xl shadow-sm p-5" x-data="apiKeys"
     data-vt-ok="{{if .VTConfigured}}true{{else}}false{{end}}"
     data-ip-ok="{{if .IPRepConfigured}}true{{else}}false{{end}}"
-    data-pt-ok="false">
+    data-pt-ok="{{if .PhishTankConfigured}}true{{else}}false{{end}}">
     <h2 class="font-semibold text-gray-800 mb-1">API keys</h2>
     <p class="text-sm text-gray-500 mb-4">Stored in the database and applied immediately. Leave a field blank to keep the existing key.</p>
     <div class="space-y-4 mb-4">
@@ -112,8 +112,17 @@
           class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
         <p class="text-xs text-gray-400 mt-1">Sender IP reputation scoring. Env: MAILHOOK_ABUSEIPDB_KEY</p>
       </div>
-      <div class="bg-blue-50 border border-blue-100 rounded-lg px-3 py-2 text-xs text-blue-700">
-        Phishing feed: <strong>Phishing Army</strong> — 145k+ domains, updated daily. No API key required.
+      <div>
+        <label class="block text-sm font-medium text-gray-700 mb-1">
+          PhishTank application key
+          <span x-cloak class="ml-2 text-xs font-normal px-1.5 py-0.5 rounded"
+            :class="ptStatusClass"
+            x-text="ptStatusLabel"></span>
+        </label>
+        <input type="password" x-model="ptKey" placeholder="Enter new key to update..."
+          autocomplete="new-password"
+          class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
+        <p class="text-xs text-gray-400 mt-1">Phishing URL feed. Without a key the feed is rate-limited. Register at phishtank.com. Env: MAILHOOK_PHISHTANK_KEY</p>
       </div>
     </div>
     <div class="flex items-center gap-3">
@@ -268,22 +277,22 @@
         <div class="grid grid-cols-2 gap-3">
           <div class="col-span-2">
             <label class="block text-xs font-medium text-gray-600 mb-1">Account name <span x-show="noEditName" class="text-gray-400">(unique, no spaces)</span></label>
-            <input type="text" x-ref="nameInput" x-model="form.name" :disabled="hasEditName" placeholder="work"
+            <input type="text" x-model="form.name" :disabled="hasEditName" placeholder="work"
               class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900 disabled:bg-gray-50">
           </div>
           <div class="col-span-2 sm:col-span-1">
             <label class="block text-xs font-medium text-gray-600 mb-1">Host</label>
-            <input type="text" x-ref="hostInput" x-model="form.host" placeholder="imap.example.com"
+            <input type="text" x-model="form.host" placeholder="imap.example.com"
               class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
           </div>
           <div>
             <label class="block text-xs font-medium text-gray-600 mb-1">Port</label>
-            <input type="number" x-ref="portInput" x-model.number="form.port" placeholder="993"
+            <input type="number" x-model.number="form.port" placeholder="993"
               class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
           </div>
           <div class="col-span-2">
             <label class="block text-xs font-medium text-gray-600 mb-1">Username</label>
-            <input type="text" x-ref="userInput" x-model="form.user" autocomplete="username" placeholder="user@example.com"
+            <input type="text" x-model="form.user" autocomplete="off" placeholder="user@example.com"
               class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
           </div>
           <div class="col-span-2">
@@ -291,17 +300,17 @@
               Password
               <span x-show="hasEditName" class="text-gray-400">(leave blank to keep current)</span>
             </label>
-            <input type="password" x-ref="passInput" x-model="form.pass" autocomplete="new-password" placeholder="••••••••"
+            <input type="password" x-model="form.pass" autocomplete="new-password" placeholder="••••••••"
               class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
           </div>
           <div>
             <label class="block text-xs font-medium text-gray-600 mb-1">Mailbox</label>
-            <input type="text" x-ref="mailboxInput" x-model="form.mailbox" placeholder="INBOX"
+            <input type="text" x-model="form.mailbox" placeholder="INBOX"
               class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
           </div>
           <div>
             <label class="block text-xs font-medium text-gray-600 mb-1">Quarantine folder</label>
-            <input type="text" x-ref="quarantineInput" x-model="form.quarantine" placeholder="Quarantine"
+            <input type="text" x-model="form.quarantine" placeholder="Quarantine"
               class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
           </div>
           <div class="col-span-2">
@@ -612,16 +621,6 @@ Alpine.data('imapAccounts', () => {
     get saveButtonLabel() { return this.saving ? 'Saving...' : (this.editName ? 'Update' : 'Create'); },
     get testLabel() { return this.testing ? 'Testing...' : 'Test connection'; },
     cancelForm() { this.showForm = false; this.formErr = ''; this.formFlash = ''; },
-    syncForm() {
-      // Autofill bypasses x-model's input event — read DOM refs directly before any submit.
-      if (this.$refs.nameInput && !this.hasEditName) this.form.name = this.$refs.nameInput.value;
-      if (this.$refs.hostInput) this.form.host = this.$refs.hostInput.value;
-      if (this.$refs.portInput) { const p = parseInt(this.$refs.portInput.value, 10); if (p > 0) this.form.port = p; }
-      if (this.$refs.userInput) this.form.user = this.$refs.userInput.value;
-      if (this.$refs.passInput && this.$refs.passInput.value) this.form.pass = this.$refs.passInput.value;
-      if (this.$refs.mailboxInput && this.$refs.mailboxInput.value) this.form.mailbox = this.$refs.mailboxInput.value;
-      if (this.$refs.quarantineInput && this.$refs.quarantineInput.value) this.form.quarantine = this.$refs.quarantineInput.value;
-    },
     openEditByIdx(event) { this.openEdit(this.accounts[Number(event.currentTarget.dataset.idx)]); },
     removeByIdx(event) { this.remove(this.accounts[Number(event.currentTarget.dataset.idx)].name); },
     async init() {
@@ -639,7 +638,6 @@ Alpine.data('imapAccounts', () => {
     openAdd() { this.form = blank(); this.editName = ''; this.formErr = ''; this.formFlash = ''; this.showForm = true; },
     openEdit(a) { this.form = {...a, pass:''}; this.editName = a.name; this.formErr = ''; this.formFlash = ''; this.showForm = true; },
     async save() {
-      this.syncForm();
       this.saving = true; this.formErr = ''; this.formFlash = '';
       try {
         let r;
@@ -674,13 +672,7 @@ Alpine.data('imapAccounts', () => {
       } catch(e) { this.err = e.message; }
     },
     async testConn() {
-      this.syncForm();
-      this.formErr = ''; this.formFlash = '';
-      if (!this.form.host || !this.form.user) {
-        this.formErr = 'Host and username are required';
-        return;
-      }
-      this.testing = true;
+      this.testing = true; this.formErr = ''; this.formFlash = '';
       try {
         const r = await fetch('/api/settings/accounts/test', {
           method: 'POST',

@@ -4,10 +4,38 @@ updates:
     directory: "/app"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 5
+      day: "monday"
+      time: "06:00"
+      timezone: "Europe/London"
+    open-pull-requests-limit: 8
+    rebase-strategy: "auto"
+    commit-message:
+      prefix: "build(deps)"
+    groups:
+      routine-go-updates:
+        patterns:
+          - "*"
+        exclude-patterns:
+          - "github.com/emersion/go-imap/v2"
+        update-types:
+          - "minor"
+          - "patch"
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
-    open-pull-requests-limit: 10
+      day: "monday"
+      time: "06:30"
+      timezone: "Europe/London"
+    open-pull-requests-limit: 8
+    rebase-strategy: "auto"
+    commit-message:
+      prefix: "build(deps)"
+    groups:
+      routine-action-updates:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"

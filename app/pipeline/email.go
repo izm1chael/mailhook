@@ -58,9 +58,9 @@ type Email struct {
 	// Extracted content
 	TextBody    string
 	HTMLBody    string
-	URLs        []string  // deduplicated, normalized
+	URLs        []string // deduplicated, normalized
 	Attachments []Attachment
-	SenderIPs   []net.IP  // public IPs from Received headers, bottom-up
+	SenderIPs   []net.IP // public IP from the newest trustworthy Received boundary
 
 	HasExecutable  bool   // true if any attachment is an executable type
 	WhitelistEntry string // set by pipeline if sender is whitelisted (bypass_scan=false)
@@ -109,7 +109,7 @@ func Parse(raw []byte, accountName string, uid uint32, mailbox string, maxAttach
 	email.DKIMResult = extractAuthResult(h, "dkim", trustedAuthservID)
 	email.DMARCResult = extractAuthResult(h, "dmarc", trustedAuthservID)
 
-	// Extract sending IP from Received headers — bottom-up per plan to avoid forgery
+	// Extract the first public hop from newest Received headers to avoid trusting forged older headers
 	var receivedHeaders []string
 	fields := h.FieldsByKey("Received")
 	for fields.Next() {

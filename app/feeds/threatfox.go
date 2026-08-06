@@ -40,9 +40,8 @@ func parseThreatFox(raw []byte) ([]string, error) {
 	r := csv.NewReader(strings.NewReader(string(raw)))
 	r.Comment = '#'
 	r.FieldsPerRecord = -1
-	r.TrimLeadingSpace = true
 
-	// CSV columns: date, id, ioc, ioc_type, threat_type, malware_alias, ...
+	// CSV columns: id, ioc, threat_type, ioc_type, malware, malware_printable, ...
 	var iocs []string
 	for {
 		record, err := r.Read()
@@ -56,7 +55,7 @@ func parseThreatFox(raw []byte) ([]string, error) {
 			continue
 		}
 		iocType := strings.TrimSpace(record[3])
-		ioc := strings.TrimSpace(record[2])
+		ioc := strings.TrimSpace(record[1])
 		if ioc == "" {
 			continue
 		}

@@ -118,7 +118,7 @@ func TestRefresh_ExpiredEntriesDroppedWhenFeedRecovers(t *testing.T) {
 
 func TestContainsURL_HostMatchWithoutPath(t *testing.T) {
 	m := newTestManager([]feed{
-		&stubFeed{name: "phishingarmy", urls: []string{"http://evil.com/path/to/payload"}},
+		&stubFeed{name: "f", urls: []string{"http://evil.com/path/to/payload"}},
 	})
 	defer os.RemoveAll(m.cacheDir)
 
@@ -133,7 +133,7 @@ func TestContainsURL_HostMatchWithoutPath(t *testing.T) {
 func TestLookupURL_ReturnsFeedAndThreatType(t *testing.T) {
 	m := newTestManager([]feed{
 		&stubFeed{name: "urlhaus", urls: []string{"http://malware.example/payload"}},
-		&stubFeed{name: "phishingarmy", urls: []string{"http://phish.example/login"}},
+		&stubFeed{name: "phishtank", urls: []string{"http://phish.example/login"}},
 		&stubFeed{name: "openphish", urls: []string{"http://openphish.example/hook"}},
 	})
 	defer os.RemoveAll(m.cacheDir)
@@ -146,7 +146,7 @@ func TestLookupURL_ReturnsFeedAndThreatType(t *testing.T) {
 		wantOK     bool
 	}{
 		{"http://malware.example/payload", "urlhaus", "malware", true},
-		{"http://phish.example/login", "phishingarmy", "phishing", true},
+		{"http://phish.example/login", "phishtank", "phishing", true},
 		{"http://openphish.example/hook", "openphish", "phishing", true},
 		{"http://clean.example/", "", "", false},
 	}

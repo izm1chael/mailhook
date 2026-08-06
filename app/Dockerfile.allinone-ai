@@ -16,6 +16,7 @@
 FROM golang:1.26.3-bookworm@sha256:386d475a660466863d9f8c766fec64d7fdad3edac2c6a05020c09534d71edb4b AS builder
 
 ARG YARA_VERSION=4.5.2
+ARG YARA_COMMIT=688268d83983a0d61bb68ef3d8dfd28102b7d1b4
 # onnxruntime_go v1.30.1 requires ONNX Runtime C library v1.25.0
 ARG ONNX_VERSION=1.25.0
 
@@ -31,16 +32,18 @@ RUN apt-get update -qq && \
         libjansson-dev \
         pkg-config \
         ca-certificates \
-        wget \
+        git \
         curl \
+        jq \
     && rm -rf /var/lib/apt/lists/*
 
 RUN set -eux; \
-    cd /tmp; \
-    wget -qO yara.tar.gz \
-      "https://github.com/VirusTotal/yara/archive/refs/tags/v${YARA_VERSION}.tar.gz"; \
-    tar -xzf yara.tar.gz; \
-    cd "yara-${YARA_VERSION}"; \
+    git init /tmp/yara; \
+    cd /tmp/yara; \
+    git remote add origin https://github.com/VirusTotal/yara.git; \
+    git fetch --depth 1 origin "refs/tags/v${YARA_VERSION}:refs/tags/v${YARA_VERSION}"; \
+    test "$(git rev-list -n 1 "v${YARA_VERSION}")" = "${YARA_COMMIT}"; \
+    git checkout --detach "${YARA_COMMIT}"; \
     autoreconf -fiv; \
     ./configure \
         --enable-magic \
@@ -50,7 +53,7 @@ RUN set -eux; \
         --prefix=/usr/local; \
     make -j"$(nproc)"; \
     make install; \
-    rm -rf /tmp/yara*
+    rm -rf /tmp/yara
 
 RUN set -eux; \
     ARCH="$(uname -m)"; \
@@ -59,9 +62,17 @@ RUN set -eux; \
       aarch64) ORT_ARCH=aarch64 ;; \
       *) echo "Unsupported arch: $ARCH" && exit 1 ;; \
     esac; \
-    curl -fsSL \
-      "https://github.com/microsoft/onnxruntime/releases/download/v${ONNX_VERSION}/onnxruntime-linux-${ORT_ARCH}-${ONNX_VERSION}.tgz" \
-      | tar xz --strip-components=1 -C /usr/local
+    ASSET="onnxruntime-linux-${ORT_ARCH}-${ONNX_VERSION}.tgz"; \
+    API="https://api.github.com/repos/microsoft/onnxruntime/releases/tags/v${ONNX_VERSION}"; \
+    DIGEST="$(curl --proto '=https' --tlsv1.2 --retry 5 --fail --silent --show-error "$API" \
+      | jq -er --arg asset "$ASSET" '.assets[] | select(.name == $asset) | .digest')"; \
+    case "$DIGEST" in sha256:*) ;; *) echo "Missing SHA-256 digest for $ASSET" >&2; exit 1 ;; esac; \
+    curl --proto '=https' --tlsv1.2 --retry 5 --fail --location --silent --show-error \
+      -o "/tmp/${ASSET}" \
+      "https://github.com/microsoft/onnxruntime/releases/download/v${ONNX_VERSION}/${ASSET}"; \
+    echo "${DIGEST#sha256:}  /tmp/${ASSET}" | sha256sum -c -; \
+    tar xzf "/tmp/${ASSET}" --strip-components=1 -C /usr/local; \
+    rm -f "/tmp/${ASSET}"
 
 WORKDIR /src
 COPY app/go.mod app/go.sum ./
@@ -102,13 +113,17 @@ RUN apt-get update -qq && \
 ARG S6_VERSION=3.2.0.2
 RUN set -eux; \
     ARCH=$(uname -m); \
-    wget -qO /tmp/s6-noarch.tar.xz \
-      "https://github.com/just-containers/s6-overlay/releases/download/v${S6_VERSION}/s6-overlay-noarch.tar.xz"; \
-    wget -qO /tmp/s6-arch.tar.xz \
-      "https://github.com/just-containers/s6-overlay/releases/download/v${S6_VERSION}/s6-overlay-${ARCH}.tar.xz"; \
-    tar -C / -Jxpf /tmp/s6-noarch.tar.xz; \
-    tar -C / -Jxpf /tmp/s6-arch.tar.xz; \
-    rm /tmp/s6-noarch.tar.xz /tmp/s6-arch.tar.xz
+    BASE="https://github.com/just-containers/s6-overlay/releases/download/v${S6_VERSION}"; \
+    wget -qO /tmp/s6-overlay-noarch.tar.xz "${BASE}/s6-overlay-noarch.tar.xz"; \
+    wget -qO /tmp/s6-overlay-noarch.tar.xz.sha256 "${BASE}/s6-overlay-noarch.tar.xz.sha256"; \
+    wget -qO "/tmp/s6-overlay-${ARCH}.tar.xz" "${BASE}/s6-overlay-${ARCH}.tar.xz"; \
+    wget -qO "/tmp/s6-overlay-${ARCH}.tar.xz.sha256" "${BASE}/s6-overlay-${ARCH}.tar.xz.sha256"; \
+    cd /tmp; \
+    sha256sum -c s6-overlay-noarch.tar.xz.sha256; \
+    sha256sum -c "s6-overlay-${ARCH}.tar.xz.sha256"; \
+    tar -C / -Jxpf /tmp/s6-overlay-noarch.tar.xz; \
+    tar -C / -Jxpf "/tmp/s6-overlay-${ARCH}.tar.xz"; \
+    rm -f /tmp/s6-overlay-*.tar.xz /tmp/s6-overlay-*.tar.xz.sha256
 
 # ONNX Runtime shared library (required at runtime by the AI scanner)
 COPY --from=builder /usr/local/lib/libonnxruntime.so* /usr/local/lib/

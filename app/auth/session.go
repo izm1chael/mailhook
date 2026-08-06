@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"sync"
 	"time"
@@ -11,9 +12,9 @@ import (
 	"gorm.io/gorm"
 )
 
-// Session represents an authenticated web session.
+// Session represents an authenticated web session. The bearer token itself is
+// never retained after Create returns; sessions are indexed by SHA-256(token).
 type Session struct {
-	Token      string
 	Username   string
 	IPAddr     string
 	CreatedAt  time.Time
@@ -22,9 +23,11 @@ type Session struct {
 }
 
 // Store manages in-memory sessions with optional DB persistence across restarts.
+// Both the in-memory index and database contain only token digests, so a leaked
+// database or process dump does not disclose reusable bearer tokens.
 type Store struct {
 	mu       sync.Mutex
-	sessions map[string]*Session
+	sessions map[string]*Session // keyed by lowercase hex SHA-256 token digest
 	ttl      time.Duration
 }
 
@@ -39,12 +42,12 @@ func NewStore(ttl time.Duration) *Store {
 }
 
 // Create generates a new session for username from the given IP address.
-// Returns the session token to set as a cookie.
+// It returns the raw token exactly once for placement in the secure cookie.
 func (s *Store) Create(username, ip string) string {
 	token := generateToken()
+	digest := tokenDigest(token)
 	now := time.Now()
 	sess := &Session{
-		Token:      token,
 		Username:   username,
 		IPAddr:     ip,
 		CreatedAt:  now,
@@ -52,22 +55,27 @@ func (s *Store) Create(username, ip string) string {
 		LastSeenAt: now,
 	}
 	s.mu.Lock()
-	s.sessions[token] = sess
+	s.sessions[digest] = sess
 	s.mu.Unlock()
 	return token
 }
 
-// Get returns the session for the given token if it exists and has not expired or gone idle.
+// Get returns the session for the given bearer token if it exists and has not
+// expired or gone idle.
 func (s *Store) Get(token string) (*Session, bool) {
+	if token == "" {
+		return nil, false
+	}
+	digest := tokenDigest(token)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	sess, ok := s.sessions[token]
+	sess, ok := s.sessions[digest]
 	if !ok {
 		return nil, false
 	}
 	now := time.Now()
 	if now.After(sess.ExpiresAt) || now.Sub(sess.LastSeenAt) > defaultIdleTimeout {
-		delete(s.sessions, token)
+		delete(s.sessions, digest)
 		return nil, false
 	}
 	return sess, true
@@ -75,8 +83,12 @@ func (s *Store) Get(token string) (*Session, bool) {
 
 // Touch updates the LastSeenAt timestamp for the session, preventing idle expiry.
 func (s *Store) Touch(token string) {
+	if token == "" {
+		return
+	}
+	digest := tokenDigest(token)
 	s.mu.Lock()
-	if sess, ok := s.sessions[token]; ok {
+	if sess, ok := s.sessions[digest]; ok {
 		sess.LastSeenAt = time.Now()
 	}
 	s.mu.Unlock()
@@ -91,8 +103,11 @@ func (s *Store) DeleteAll() {
 
 // Delete removes the session (logout).
 func (s *Store) Delete(token string) {
+	if token == "" {
+		return
+	}
 	s.mu.Lock()
-	delete(s.sessions, token)
+	delete(s.sessions, tokenDigest(token))
 	s.mu.Unlock()
 }
 
@@ -101,9 +116,9 @@ func (s *Store) Sweep() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
-	for token, sess := range s.sessions {
+	for digest, sess := range s.sessions {
 		if now.After(sess.ExpiresAt) || now.Sub(sess.LastSeenAt) > defaultIdleTimeout {
-			delete(s.sessions, token)
+			delete(s.sessions, digest)
 		}
 	}
 }
@@ -125,25 +140,29 @@ func (s *Store) SweepLoop(ctx context.Context) {
 	}
 }
 
-// PersistToDB saves all unexpired sessions to the database.
+// PersistToDB saves all unexpired sessions to the database. TokenHash contains
+// only SHA-256(token), never the reusable cookie value.
 func (s *Store) PersistToDB(gdb *db.DB) error {
 	s.mu.Lock()
-	var valid []db.Session
+	valid := make([]db.Session, 0, len(s.sessions))
 	now := time.Now()
-	for _, sess := range s.sessions {
-		if now.Before(sess.ExpiresAt) {
+	for digest, sess := range s.sessions {
+		if now.Before(sess.ExpiresAt) && now.Sub(sess.LastSeenAt) <= defaultIdleTimeout {
 			valid = append(valid, db.Session{
-				Token:     sess.Token,
-				Username:  sess.Username,
-				IPAddr:    sess.IPAddr,
-				CreatedAt: sess.CreatedAt,
-				ExpiresAt: sess.ExpiresAt,
+				TokenHash:  digest,
+				Username:   sess.Username,
+				IPAddr:     sess.IPAddr,
+				CreatedAt:  sess.CreatedAt,
+				LastSeenAt: sess.LastSeenAt,
+				ExpiresAt:  sess.ExpiresAt,
 			})
 		}
 	}
 	s.mu.Unlock()
 	return gdb.Write(func(tx *gorm.DB) error {
-		tx.Where("1 = 1").Delete(&db.Session{})
+		if err := tx.Where("1 = 1").Delete(&db.Session{}).Error; err != nil {
+			return err
+		}
 		if len(valid) > 0 {
 			return tx.CreateInBatches(valid, 100).Error
 		}
@@ -151,24 +170,41 @@ func (s *Store) PersistToDB(gdb *db.DB) error {
 	})
 }
 
-// LoadFromDB restores unexpired sessions from the database on startup.
+// LoadFromDB restores unexpired session digests from the database on startup.
 func (s *Store) LoadFromDB(gdb *db.DB) {
 	var dbSessions []db.Session
-	gdb.Where("expires_at > ?", time.Now()).Find(&dbSessions)
+	now := time.Now()
+	if err := gdb.Where("expires_at > ? AND last_seen_at > ?", now, now.Add(-defaultIdleTimeout)).Find(&dbSessions).Error; err != nil {
+		return
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now()
 	for _, dbs := range dbSessions {
-		s.sessions[dbs.Token] = &Session{
-			Token:      dbs.Token,
+		if !validTokenDigest(dbs.TokenHash) {
+			continue
+		}
+		s.sessions[dbs.TokenHash] = &Session{
 			Username:   dbs.Username,
 			IPAddr:     dbs.IPAddr,
 			CreatedAt:  dbs.CreatedAt,
 			ExpiresAt:  dbs.ExpiresAt,
-			LastSeenAt: now,
+			LastSeenAt: dbs.LastSeenAt,
 		}
 	}
+}
+
+func tokenDigest(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+func validTokenDigest(digest string) bool {
+	if len(digest) != sha256.Size*2 {
+		return false
+	}
+	_, err := hex.DecodeString(digest)
+	return err == nil
 }
 
 func generateToken() string {

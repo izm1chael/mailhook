@@ -180,10 +180,9 @@ func parsePhishTankJSON(raw []byte) ([]string, error) {
 func parsePhishTankJSONStream(r io.Reader) ([]string, error) {
 	// PhishTank JSON is an array of objects: [{"url":"...","verified":true,...},...]
 	// Use json.Decoder streaming to avoid loading the entire feed into memory.
-	// The "verified" field has been observed as both bool and string across API versions.
 	type entry struct {
-		URL      string          `json:"url"`
-		Verified json.RawMessage `json:"verified"`
+		URL      string `json:"url"`
+		Verified bool   `json:"verified"`
 	}
 
 	dec := json.NewDecoder(r)
@@ -201,30 +200,11 @@ func parsePhishTankJSONStream(r io.Reader) ([]string, error) {
 		if err := dec.Decode(&e); err != nil {
 			return nil, fmt.Errorf("phishtank: decode entry: %w", err)
 		}
-		if e.URL != "" && phishTankVerified(e.Verified) {
+		if e.Verified && e.URL != "" {
 			urls = append(urls, e.URL)
 		}
 	}
 	return urls, nil
-}
-
-// phishTankVerified parses the "verified" field which PhishTank has served as
-// both a JSON boolean and a JSON string across different API versions.
-func phishTankVerified(raw json.RawMessage) bool {
-	if len(raw) == 0 {
-		return false
-	}
-	// Try bool
-	var b bool
-	if json.Unmarshal(raw, &b) == nil {
-		return b
-	}
-	// Try string ("true", "1", etc.)
-	var s string
-	if json.Unmarshal(raw, &s) == nil {
-		return s == "true" || s == "1"
-	}
-	return false
 }
 
 // httpGet performs a GET request with the given user-agent and a 30s timeout.

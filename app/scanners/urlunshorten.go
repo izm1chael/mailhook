@@ -23,16 +23,16 @@ import (
 // applies SSRF protection, then scans the resolved final URL against threat feeds.
 // It runs after urlcheck so it only processes URLs that required redirect resolution.
 type URLUnshorten struct {
-	mu            sync.RWMutex
-	enabled       bool
-	feeds         feedManager
-	client        *http.Client
-	limiter        *rate.Limiter
-	maxHops       int
-	perURLTO      time.Duration
-	log           *slog.Logger
+	mu       sync.RWMutex
+	enabled  bool
+	feeds    feedManager
+	client   *http.Client
+	limiter  *rate.Limiter
+	maxHops  int
+	perURLTO time.Duration
+	log      *slog.Logger
 	// ssrfBlocked is the SSRF guard hook. It is swappable for testing.
-	ssrfBlocked   func(hostname string) bool
+	ssrfBlocked func(hostname string) bool
 }
 
 // newSSRFSafeHTTPClient returns an HTTP client whose DialContext resolves each
@@ -184,8 +184,8 @@ func (u *URLUnshorten) Scan(ctx context.Context, email *pipeline.Email) pipeline
 // addresses to prevent SSRF. Only HEAD requests are made; response bodies
 // are never read.
 //
-// IPv6 destinations are treated as non-public (blocked) because util.IsPublicIP
-// only validates IPv4. This is the safe default.
+// IPv4 and IPv6 are accepted only when they are globally routable unicast
+// addresses outside the explicitly blocked IANA special-use ranges.
 func (u *URLUnshorten) followRedirects(ctx context.Context, rawURL string) (finalURL string, hops int, blocked bool, err error) {
 	// Guard the initial URL before making any request — the loop below only
 	// guards redirect *targets*, leaving the first hop unprotected otherwise.

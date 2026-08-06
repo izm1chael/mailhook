@@ -37,6 +37,8 @@ func setupEnv(t *testing.T, cfgPath string) {
 		os.Unsetenv("MAILHOOK_CONFIG")
 		os.Unsetenv("MAILHOOK_ADMIN_PASSWORD_BCRYPT")
 		os.Unsetenv("MAILHOOK_DB_ENCRYPTION_KEY")
+		os.Unsetenv("MAILHOOK_DB_ENCRYPTION_KEY_ID")
+		os.Unsetenv("MAILHOOK_DB_ENCRYPTION_PREVIOUS_KEYS")
 		os.Unsetenv("MAILHOOK_CSRF_SECRET")
 	})
 }
@@ -535,5 +537,45 @@ func TestLoad_DBKeyChangemePrefixRejected(t *testing.T) {
 	_, err := Load()
 	if err == nil {
 		t.Error("expected error for changeme DB encryption key, got nil")
+	}
+}
+
+func TestEncryptionKeyring_DerivesActiveID(t *testing.T) {
+	cfg := &Config{DBEncryptionKey: "1111111111111111111111111111111111111111111111111111111111111111"}
+	id, active, previous, err := cfg.EncryptionKeyring()
+	if err != nil {
+		t.Fatalf("EncryptionKeyring: %v", err)
+	}
+	if len(id) != 12 {
+		t.Fatalf("derived key ID length = %d, want 12", len(id))
+	}
+	if len(active) != 32 || len(previous) != 0 {
+		t.Fatalf("unexpected keyring sizes: active=%d previous=%d", len(active), len(previous))
+	}
+}
+
+func TestEncryptionKeyring_ParsesPreviousKeys(t *testing.T) {
+	cfg := &Config{
+		DBEncryptionKey:          "2222222222222222222222222222222222222222222222222222222222222222",
+		DBEncryptionKeyID:        "new-key",
+		DBEncryptionPreviousKeys: "old-key:1111111111111111111111111111111111111111111111111111111111111111",
+	}
+	id, _, previous, err := cfg.EncryptionKeyring()
+	if err != nil {
+		t.Fatalf("EncryptionKeyring: %v", err)
+	}
+	if id != "new-key" || len(previous["old-key"]) != 32 {
+		t.Fatalf("unexpected keyring: id=%q previous=%v", id, previous)
+	}
+}
+
+func TestEncryptionKeyring_RejectsDuplicateActiveID(t *testing.T) {
+	cfg := &Config{
+		DBEncryptionKey:          "2222222222222222222222222222222222222222222222222222222222222222",
+		DBEncryptionKeyID:        "same",
+		DBEncryptionPreviousKeys: "same:1111111111111111111111111111111111111111111111111111111111111111",
+	}
+	if _, _, _, err := cfg.EncryptionKeyring(); err == nil {
+		t.Fatal("expected duplicate active key ID to be rejected")
 	}
 }

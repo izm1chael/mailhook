@@ -164,19 +164,19 @@ func (s *session) Select(mailbox string, _ *imap.SelectOptions) (*imap.SelectDat
 	n := uint32(len(s.server.msgs))
 	s.server.mu.RUnlock()
 	return &imap.SelectData{
-		Flags:       []imap.Flag{imap.FlagSeen, imap.FlagAnswered, imap.FlagFlagged, imap.FlagDeleted},
+		Flags:          []imap.Flag{imap.FlagSeen, imap.FlagAnswered, imap.FlagFlagged, imap.FlagDeleted},
 		PermanentFlags: []imap.Flag{imap.FlagSeen},
-		NumMessages: n,
-		UIDValidity: 1,
-		UIDNext:     imap.UID(n + 1),
+		NumMessages:    n,
+		UIDValidity:    1,
+		UIDNext:        imap.UID(n + 1),
 	}, nil
 }
 
-func (s *session) Create(_ string, _ *imap.CreateOptions) error { return nil }
-func (s *session) Delete(_ string) error                        { return nil }
-func (s *session) Rename(_, _ string) error                     { return nil }
-func (s *session) Subscribe(_ string) error                     { return nil }
-func (s *session) Unsubscribe(_ string) error                   { return nil }
+func (s *session) Create(_ string, _ *imap.CreateOptions) error    { return nil }
+func (s *session) Delete(_ string) error                           { return nil }
+func (s *session) Rename(_, _ string, _ *imap.RenameOptions) error { return nil }
+func (s *session) Subscribe(_ string) error                        { return nil }
+func (s *session) Unsubscribe(_ string) error                      { return nil }
 
 func (s *session) List(w *imapserver.ListWriter, _ string, patterns []string, _ *imap.ListOptions) error {
 	return w.WriteList(&imap.ListData{Mailbox: "INBOX", Delim: '/'})

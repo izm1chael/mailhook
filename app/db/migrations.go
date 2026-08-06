@@ -25,6 +25,17 @@ var migrations = []versionedMigration{
 	{5, "add scanned_urls column to scans for retrospective scanning", nil},
 	{6, "rebuild account_uid as account:mailbox:uid (F-056)", migrateV6AccountUIDMailboxScoped},
 	{7, "add source column to scans and backfill_days to accounts", nil},
+	{8, "invalidate legacy plaintext bearer sessions before storing token digests", migrateV8InvalidateLegacySessions},
+}
+
+// migrateV8InvalidateLegacySessions deliberately expires sessions created by
+// older releases because the legacy sessions.token column stored a reusable
+// bearer token. New releases keep the same physical column for compatibility
+// but store SHA-256(token) instead. Existing values cannot be distinguished
+// safely from digests because both are 64 hex characters, so invalidation is
+// the secure migration.
+func migrateV8InvalidateLegacySessions(tx *gorm.DB) error {
+	return tx.Exec("DELETE FROM sessions").Error
 }
 
 // migrateV6AccountUIDMailboxScoped rewrites existing scans.account_uid from the

@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
@@ -26,7 +28,7 @@ type AccountConfig struct {
 	TLSSkipVerify bool   `yaml:"tls_skip_verify"`
 	// BackfillDays controls the one-shot historical scan run at startup.
 	// 0 = disabled, N = scan last N days, -1 = scan all messages.
-	BackfillDays  int    `yaml:"backfill_days"`
+	BackfillDays int `yaml:"backfill_days"`
 }
 
 // Config is the complete runtime configuration for MailHook.
@@ -78,11 +80,13 @@ type Config struct {
 	MaxConcurrentScans int
 
 	// Security
-	TrustedProxies   []string // CIDRs whose X-Forwarded-For headers are honoured
-	CSRFSecret       string   // HMAC key for signing CSRF tokens (MAILHOOK_CSRF_SECRET)
-	InsecureCookies  bool     // disable Secure flag on cookies (dev/HTTP-only environments)
-	DBEncryptionKey  string   // hex-encoded 32-byte AES-256 key for at-rest credential encryption
-	RedactWebhookPII bool     // mask From/Subject in ntfy and webhook payloads
+	TrustedProxies           []string // CIDRs whose X-Forwarded-For headers are honoured
+	CSRFSecret               string   // HMAC key for signing CSRF tokens (MAILHOOK_CSRF_SECRET)
+	InsecureCookies          bool     // disable Secure flag on cookies (dev/HTTP-only environments)
+	DBEncryptionKey          string   // hex-encoded 32-byte active AES-256 key
+	DBEncryptionKeyID        string   // non-secret key identifier written into ciphertext envelopes
+	DBEncryptionPreviousKeys string   // comma-separated key-id:hex-key pairs accepted during rotation
+	RedactWebhookPII         bool     // mask From/Subject in ntfy and webhook payloads
 
 	// Limits
 	MaxEmailSizeMB int // total attachment bytes per email before truncation (0 = unlimited)
@@ -205,6 +209,8 @@ func Load() (*Config, error) {
 		return nil, parseErr
 	}
 	cfg.DBEncryptionKey = getEnv("MAILHOOK_DB_ENCRYPTION_KEY", "")
+	cfg.DBEncryptionKeyID = getEnv("MAILHOOK_DB_ENCRYPTION_KEY_ID", "")
+	cfg.DBEncryptionPreviousKeys = getEnv("MAILHOOK_DB_ENCRYPTION_PREVIOUS_KEYS", "")
 
 	if cfg.URLUnshortenEnabled, parseErr = getEnvBool("MAILHOOK_URLUNSHORTEN_ENABLED", true); parseErr != nil {
 		return nil, parseErr
@@ -385,6 +391,9 @@ func (c *Config) validate() error {
 	if c.DBEncryptionKey == "REPLACE_WITH_HEX_KEY" || strings.HasPrefix(c.DBEncryptionKey, "changeme") {
 		return fmt.Errorf("MAILHOOK_DB_ENCRYPTION_KEY is still set to a placeholder — replace it before running")
 	}
+	if _, _, _, err := c.EncryptionKeyring(); err != nil {
+		return err
+	}
 
 	if c.CSRFSecret == "" {
 		return fmt.Errorf("MAILHOOK_CSRF_SECRET is required; generate with: openssl rand -hex 32")
@@ -397,6 +406,61 @@ func (c *Config) validate() error {
 	}
 
 	return nil
+}
+
+// EncryptionKeyring parses the active and previous database encryption keys.
+// Previous keys are accepted only for decrypting and re-encrypting existing
+// records; all new writes use the active key and ID.
+func (c *Config) EncryptionKeyring() (string, []byte, map[string][]byte, error) {
+	active, err := hex.DecodeString(c.DBEncryptionKey)
+	if err != nil || len(active) != 32 {
+		return "", nil, nil, fmt.Errorf("MAILHOOK_DB_ENCRYPTION_KEY must be exactly 64 hexadecimal characters")
+	}
+	activeID := strings.TrimSpace(c.DBEncryptionKeyID)
+	if activeID == "" {
+		sum := sha256.Sum256(active)
+		activeID = hex.EncodeToString(sum[:6])
+	}
+	if !validKeyID(activeID) {
+		return "", nil, nil, fmt.Errorf("MAILHOOK_DB_ENCRYPTION_KEY_ID must contain only letters, digits, dot, underscore, or hyphen (1-32 chars)")
+	}
+
+	previous := make(map[string][]byte)
+	for _, item := range strings.Split(c.DBEncryptionPreviousKeys, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		parts := strings.SplitN(item, ":", 2)
+		if len(parts) != 2 || !validKeyID(parts[0]) {
+			return "", nil, nil, fmt.Errorf("MAILHOOK_DB_ENCRYPTION_PREVIOUS_KEYS entry %q must be key-id:64-hex-key", item)
+		}
+		if parts[0] == activeID {
+			return "", nil, nil, fmt.Errorf("previous encryption key ID %q duplicates the active key ID", activeID)
+		}
+		key, decodeErr := hex.DecodeString(parts[1])
+		if decodeErr != nil || len(key) != 32 {
+			return "", nil, nil, fmt.Errorf("previous encryption key %q must contain exactly 64 hexadecimal characters", parts[0])
+		}
+		if _, exists := previous[parts[0]]; exists {
+			return "", nil, nil, fmt.Errorf("duplicate previous encryption key ID %q", parts[0])
+		}
+		previous[parts[0]] = key
+	}
+	return activeID, active, previous, nil
+}
+
+func validKeyID(value string) bool {
+	if len(value) < 1 || len(value) > 32 {
+		return false
+	}
+	for _, r := range value {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func getEnv(key, def string) string {

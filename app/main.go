@@ -63,6 +63,17 @@ func main() {
 		}
 	}
 
+	keyID, activeKey, previousKeys, err := cfg.EncryptionKeyring()
+	if err != nil {
+		log.Error("database encryption keyring is invalid", "err", err)
+		os.Exit(1)
+	}
+	if err := db.SetEncryptionKeyring(keyID, activeKey, previousKeys); err != nil {
+		log.Error("database encryption keyring setup failed", "err", err)
+		os.Exit(1)
+	}
+	log.Info("at-rest credential encryption enabled", "key_id", keyID, "previous_keys", len(previousKeys))
+
 	gdb, err := db.Open(cfg.DBPath)
 	if err != nil {
 		log.Error("db open failed", "err", err)
@@ -79,15 +90,16 @@ func main() {
 	if err := gdb.IntegrityCheck(); err != nil {
 		log.Warn("db integrity check failed", "err", err)
 	}
-
-	// DBEncryptionKey is required (enforced by config.validate()).
-	key, err := hex.DecodeString(cfg.DBEncryptionKey)
-	if err != nil || len(key) != 32 {
-		log.Error("MAILHOOK_DB_ENCRYPTION_KEY must be a 64-character hex string (32 bytes)", "err", err)
+	// Rewrite plaintext, legacy enc:<base64>, and previous-key envelopes using
+	// the active versioned key. The protected row set is deliberately small, so
+	// doing this on startup also completes upgrades without a separate command.
+	if err := rotateEncryptedData(gdb); err != nil {
+		log.Error("database encryption migration/rotation failed", "err", err)
 		os.Exit(1)
 	}
-	db.SetEncryptionKey(key)
-	log.Info("at-rest credential encryption enabled")
+	if len(previousKeys) > 0 {
+		log.Info("database secrets re-encrypted with active key", "key_id", keyID)
+	}
 
 	loadPersistedSettings(gdb, cfg, log)
 	if cfg.NtfyURL != "" {
@@ -344,23 +356,6 @@ func main() {
 		}
 	}()
 
-	// backfillTrigger is a factory used by BackfillTriggerHandler for on-demand
-	// backfill scans launched from the UI. Each call creates its own pipeline so
-	// triggered scans are independent of the startup backfill goroutines.
-	backfillTrigger := handlers.BackfillTriggerFn(func(trigCtx context.Context, acfg config.AccountConfig, days int) {
-		pipelineAct := imaplib.NewActions(acfg, log)
-		p := pipeline.New(allScanners, store, gdb, pipelineAct, hub, notifier, cfg, log, globalScanSem)
-		onEmail := func(ectx context.Context, accountName string, raw []byte, uid uint32, mailbox string) {
-			pipelineWg.Add(1)
-			defer pipelineWg.Done()
-			p.ProcessBackfill(ectx, accountName, raw, uid, mailbox)
-		}
-		bf := imaplib.NewBackfillScanner(acfg, gdb, onEmail, log)
-		if err := bf.ScanNow(trigCtx, days); err != nil {
-			log.Warn("manual backfill failed", "account", acfg.Name, "err", err)
-		}
-	})
-
 	healthHandler := handlers.NewHealthHandler(gdb, rspamd, clamav, feedManager, yaraScanner, version, log)
 	metricsHandler, err := handlers.NewMetricsHandler(cfg.MetricsAllowedCIDRs, authMiddleware)
 	if err != nil {
@@ -374,7 +369,6 @@ func main() {
 	allowlistsHandler := handlers.NewAllowlistsHandler(gdb, authMiddleware, log)
 	settingsHandler := handlers.NewSettingsHandler(gdb, cfg, feedManager, feedManager, yaraScanner, notifier, vt, ipRep, settingsScanners, rspamd, clamav, accountMgr, makeOnEmail, registry, sessions, authMiddleware, log)
 	sseHandler := handlers.NewSSEHandler(hub)
-	backfillTriggerHandler := handlers.NewBackfillTriggerHandler(gdb, ctx, backfillTrigger, log)
 
 	scanHandler, err := handlers.NewScanHandler(allScanners, cfg, cfg.MetricsAllowedCIDRs, authMiddleware)
 	if err != nil {
@@ -448,8 +442,6 @@ func main() {
 	mux.HandleFunc("POST /api/settings/accounts", authMiddleware.Require(csrf(settingsHandler.CreateAccount)))
 	mux.HandleFunc("PUT /api/settings/accounts/", authMiddleware.Require(csrf(settingsHandler.UpdateAccount)))
 	mux.HandleFunc("DELETE /api/settings/accounts/", authMiddleware.Require(csrf(settingsHandler.DeleteAccount)))
-	mux.HandleFunc("POST /api/backfill/trigger", authMiddleware.Require(csrf(backfillTriggerHandler.Trigger)))
-	mux.HandleFunc("GET /api/backfill/status", authMiddleware.Require(backfillTriggerHandler.Status))
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -644,6 +636,47 @@ func updateMetricGauges(gdb *db.DB, store *storage.Store, yara *scanners.YARA, f
 	var mbCount int64
 	gdb.Model(&db.MalwareBazaarHash{}).Count(&mbCount)
 	metrics.FeedEntriesTotal.WithLabelValues("malwarebazaar").Set(float64(mbCount))
+}
+
+var encryptedSettingKeys = []string{
+	"ntfy_url",
+	"ntfy_token",
+	"vt_api_key",
+	"abuseipdb_key",
+	"phishtank_key",
+}
+
+// rotateEncryptedData rewrites every encrypted account credential and secret
+// setting using the currently active key. Running it at startup migrates legacy
+// plaintext/envelopes and makes configured key rotation restart-safe.
+func rotateEncryptedData(gdb *db.DB) error {
+	return gdb.Write(func(tx *gorm.DB) error {
+		var accounts []db.Account
+		if err := tx.Find(&accounts).Error; err != nil {
+			return fmt.Errorf("load encrypted accounts: %w", err)
+		}
+		for i := range accounts {
+			if err := tx.Save(&accounts[i]).Error; err != nil {
+				return fmt.Errorf("re-encrypt account %q: %w", accounts[i].Name, err)
+			}
+		}
+
+		var settings []db.AppSetting
+		if err := tx.Where("key IN ?", encryptedSettingKeys).Find(&settings).Error; err != nil {
+			return fmt.Errorf("load encrypted settings: %w", err)
+		}
+		for i := range settings {
+			rotated, err := db.ReencryptValue(settings[i].Value)
+			if err != nil {
+				return fmt.Errorf("re-encrypt setting %q: %w", settings[i].Key, err)
+			}
+			settings[i].Value = rotated
+			if err := tx.Save(&settings[i]).Error; err != nil {
+				return fmt.Errorf("save re-encrypted setting %q: %w", settings[i].Key, err)
+			}
+		}
+		return nil
+	})
 }
 
 // loadPersistedSettings overrides config values from AppSetting DB rows if present.

@@ -2,29 +2,51 @@ package util
 
 import (
 	"net"
+	"net/netip"
 	"regexp"
+	"strings"
 )
 
-var receivedIPv4 = regexp.MustCompile(`\[(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})\]`)
+var receivedIP = regexp.MustCompile(`\[((?:IPv6:)?[0-9A-Fa-f:.]+)\]`)
 
-// ExtractSendingIP returns the public IP that actually sent the email to Purelymail.
-//
-// Received headers are added outermost-first (index 0 = most recent hop added by
-// Purelymail's own edge). We parse them innermost-first (highest index first) to
-// find the first external hop that Purelymail accepted from. This correctly ignores
-// forged Received headers injected by an attacker inside the email body.
+// Prefixes that are syntactically unicast but are not suitable as public
+// Internet destinations. This supplements netip.Addr.IsPrivate and
+// IsGlobalUnicast, which intentionally do not reject every IANA special-use
+// block (for example documentation and benchmarking networks).
+var nonPublicPrefixes = mustPrefixes(
+	"0.0.0.0/8",
+	"100.64.0.0/10",
+	"192.0.0.0/24",
+	"192.0.2.0/24",
+	"192.88.99.0/24",
+	"198.18.0.0/15",
+	"198.51.100.0/24",
+	"203.0.113.0/24",
+	"240.0.0.0/4",
+	"2001:db8::/32",
+	"2001:10::/28",
+	"2001:20::/28",
+)
+
+func mustPrefixes(values ...string) []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(values))
+	for _, value := range values {
+		out = append(out, netip.MustParsePrefix(value))
+	}
+	return out
+}
+
+// ExtractSendingIP returns the public IP that actually sent the email to the
+// receiving provider. Received headers are prepended by each relay, so the
+// newest headers are the trustworthy boundary. Walking newest-to-oldest and
+// selecting the first public hop avoids trusting attacker-injected older headers.
 func ExtractSendingIP(receivedHeaders []string) net.IP {
-	// Walk from the innermost (oldest) header outward.
-	// Stop at the first public IP — that is the true sender's IP as seen by Purelymail.
-	for i := len(receivedHeaders) - 1; i >= 0; i-- {
-		matches := receivedIPv4.FindStringSubmatch(receivedHeaders[i])
+	for i := 0; i < len(receivedHeaders); i++ {
+		matches := receivedIP.FindStringSubmatch(receivedHeaders[i])
 		if len(matches) < 2 {
 			continue
 		}
-		ip := net.ParseIP(matches[1])
-		if ip == nil {
-			continue
-		}
+		ip := net.ParseIP(strings.TrimPrefix(matches[1], "IPv6:"))
 		if IsPublicIP(ip) {
 			return ip
 		}
@@ -32,27 +54,22 @@ func ExtractSendingIP(receivedHeaders []string) net.IP {
 	return nil
 }
 
-// IsPublicIP reports whether ip is a publicly routable address.
-// Returns false for loopback, link-local, private RFC1918, and special-use ranges.
+// IsPublicIP reports whether ip is a globally routable unicast address suitable
+// for reputation lookups and outbound connections. IPv4 and IPv6 are supported.
 func IsPublicIP(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
-	ip = ip.To4()
-	if ip == nil {
-		return false // IPv6 not supported for reputation checks yet
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
 	}
-	private := []net.IPNet{
-		{IP: net.IP{10, 0, 0, 0}, Mask: net.CIDRMask(8, 32)},
-		{IP: net.IP{172, 16, 0, 0}, Mask: net.CIDRMask(12, 32)},
-		{IP: net.IP{192, 168, 0, 0}, Mask: net.CIDRMask(16, 32)},
-		{IP: net.IP{127, 0, 0, 0}, Mask: net.CIDRMask(8, 32)},
-		{IP: net.IP{169, 254, 0, 0}, Mask: net.CIDRMask(16, 32)},
-		{IP: net.IP{100, 64, 0, 0}, Mask: net.CIDRMask(10, 32)},
-		{IP: net.IP{0, 0, 0, 0}, Mask: net.CIDRMask(8, 32)},
+	addr = addr.Unmap()
+	if !addr.IsValid() || !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() {
+		return false
 	}
-	for _, block := range private {
-		if block.Contains(ip) {
+	for _, prefix := range nonPublicPrefixes {
+		if prefix.Contains(addr) {
 			return false
 		}
 	}
