@@ -161,10 +161,10 @@ func (h *HiddenTextDetect) Scan(ctx context.Context, email *pipeline.Email) pipe
 }
 
 var (
-	htColorNamedRe  = regexp.MustCompile(`(?i)(?:^|[;\s])color\s*:\s*([a-zA-Z]+)`)
+	htColorNamedRe   = regexp.MustCompile(`(?i)(?:^|[;\s])color\s*:\s*([a-zA-Z]+)`)
 	htBgColorNamedRe = regexp.MustCompile(`(?i)background(?:-color)?\s*:\s*([a-zA-Z]+)`)
-	htColorRGBRe    = regexp.MustCompile(`(?i)(?:^|[;\s])color\s*:\s*(rgba?\([^)]+\))`)
-	htBgColorRGBRe  = regexp.MustCompile(`(?i)background(?:-color)?\s*:\s*(rgba?\([^)]+\))`)
+	htColorRGBRe     = regexp.MustCompile(`(?i)(?:^|[;\s])color\s*:\s*(rgba?\([^)]+\))`)
+	htBgColorRGBRe   = regexp.MustCompile(`(?i)background(?:-color)?\s*:\s*(rgba?\([^)]+\))`)
 )
 
 // namedColorHex maps common named colors to their hex equivalent for comparison.
@@ -220,4 +220,3 @@ func normalizeHex(hex string) string {
 	}
 	return hex
 }
-

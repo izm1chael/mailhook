@@ -169,4 +169,3 @@ func (c *ClamAV) dial(ctx context.Context) (net.Conn, error) {
 	conn.SetDeadline(time.Now().Add(c.timeout)) //nolint:errcheck
 	return conn, nil
 }
-

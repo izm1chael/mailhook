@@ -26,8 +26,8 @@ type Notifier struct {
 	log    *slog.Logger
 
 	// Debounce: track last engine-down notification to avoid spam
-	lastEngineDown  map[string]time.Time
-	engineDownMu    sync.Mutex
+	lastEngineDown map[string]time.Time
+	engineDownMu   sync.Mutex
 
 	webhookURL      string
 	webhookVerdicts []string

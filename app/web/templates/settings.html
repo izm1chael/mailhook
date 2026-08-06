@@ -27,6 +27,57 @@
     <p x-show="loadErr" x-text="loadErr" class="text-sm text-red-500 mt-2" x-cloak></p>
   </div>
 
+  <!-- 1b. Mailbox connectors -->
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-5" x-data="connectorStatus">
+    <div class="flex items-start justify-between gap-3 mb-1">
+      <div>
+        <h2 class="font-semibold text-gray-800 dark:text-gray-200">Mailbox connectors</h2>
+        <p class="text-sm text-gray-500 dark:text-gray-400 mt-1">Provider API and IMAP ingestion health. Credentials and provider cursors are never exposed here.</p>
+      </div>
+      <button @click="load" :disabled="loading"
+        class="px-3 py-1.5 border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-200 text-xs rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700 disabled:opacity-50">
+        <span x-text="refreshLabel"></span>
+      </button>
+    </div>
+
+    <div x-show="loading && rows.length === 0" class="text-sm text-gray-400 mt-4">Loading connectors...</div>
+    <div x-show="!loading && rows.length === 0 && !err" class="mt-4 rounded-lg border border-dashed border-gray-300 dark:border-gray-600 p-4 text-sm text-gray-500 dark:text-gray-400" x-cloak>
+      No mailbox connectors are provisioned. IMAP accounts remain available below; Microsoft 365 is provisioned through the documented environment variables.
+    </div>
+    <p x-show="err" x-text="err" class="text-sm text-red-600 dark:text-red-400 mt-3" x-cloak></p>
+
+    <div class="space-y-3 mt-4" x-show="rows.length > 0" x-cloak>
+      <template x-for="row in rows" :key="row.id">
+        <div class="rounded-lg border border-gray-200 dark:border-gray-700 p-4">
+          <div class="flex flex-col sm:flex-row sm:items-start gap-3">
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="w-2.5 h-2.5 rounded-full" :class="statusDot(row)"></span>
+                <span class="font-medium text-gray-900 dark:text-gray-100" x-text="row.name"></span>
+                <span class="text-xs px-2 py-0.5 rounded-full bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300" x-text="providerLabel(row.provider)"></span>
+                <span x-show="!row.enabled" class="text-xs px-2 py-0.5 rounded-full bg-gray-100 dark:bg-gray-700 text-gray-500">disabled</span>
+              </div>
+              <div class="text-xs text-gray-500 dark:text-gray-400 mt-1">
+                <span x-text="row.organization || 'Default organisation'"></span>
+                <span class="mx-1">·</span>
+                <span x-text="row.mailbox_count + (row.mailbox_count === 1 ? ' mailbox' : ' mailboxes')"></span>
+                <span class="mx-1">·</span>
+                <span x-text="row.mode || 'managed'"></span>
+              </div>
+              <p x-show="row.message" x-text="row.message" class="text-xs text-amber-700 dark:text-amber-300 mt-2 break-words"></p>
+            </div>
+            <div class="text-xs text-gray-500 dark:text-gray-400 sm:text-right space-y-1">
+              <div><span class="font-medium text-gray-700 dark:text-gray-300">Status:</span> <span x-text="statusLabel(row)"></span></div>
+              <div><span class="font-medium text-gray-700 dark:text-gray-300">Last sync:</span> <span x-text="formatTime(row.last_sync_at)"></span></div>
+              <div x-show="row.subscription_expiry"><span class="font-medium text-gray-700 dark:text-gray-300">Webhook expires:</span> <span x-text="formatTime(row.subscription_expiry)"></span></div>
+              <div x-show="row.throttled_until"><span class="font-medium text-gray-700 dark:text-gray-300">Throttled until:</span> <span x-text="formatTime(row.throttled_until)"></span></div>
+            </div>
+          </div>
+        </div>
+      </template>
+    </div>
+  </div>
+
   <!-- 2. Scanners -->
   <div class="bg-white rounded-xl shadow-sm p-5" x-data="scannerToggles">
     <h2 class="font-semibold text-gray-800 mb-1">Scanners</h2>
@@ -458,6 +509,49 @@ Alpine.data('integrationStatus', () => ({
       this.cards = cards;
       this.loaded = true;
     }).catch(e => { this.loadErr = 'Failed: '+e.message; this.loaded = true; });
+  }
+}))
+
+Alpine.data('connectorStatus', () => ({
+  rows: [], loading: true, err: '',
+  get refreshLabel() { return this.loading ? 'Refreshing...' : 'Refresh'; },
+  async init() { await this.load(); },
+  async load() {
+    this.loading = true; this.err = '';
+    try {
+      const r = await fetch('/api/connectors', {headers: {'Accept':'application/json'}});
+      if (!r.ok) {
+        let msg = 'failed to load connector status';
+        try { msg = (await r.json()).error || msg; } catch (_) {}
+        throw new Error(msg);
+      }
+      const data = await r.json();
+      this.rows = Array.isArray(data) ? data : [];
+    } catch (e) {
+      this.err = 'Connector status unavailable: ' + e.message;
+    } finally {
+      this.loading = false;
+    }
+  },
+  providerLabel(provider) {
+    const names = {microsoft365: 'Microsoft 365', google: 'Google Workspace', imap: 'IMAP'};
+    return names[provider] || provider || 'Unknown';
+  },
+  statusLabel(row) {
+    if (!row.enabled) return 'disabled';
+    return row.status || 'pending';
+  },
+  statusDot(row) {
+    if (!row.enabled || row.status === 'disabled') return 'bg-gray-400';
+    if (row.status === 'active' || row.status === 'healthy') return 'bg-green-500';
+    if (row.status === 'degraded' || row.status === 'throttled') return 'bg-amber-500';
+    return 'bg-blue-400';
+  },
+  formatTime(value) {
+    if (!value) return 'never';
+    const d = new Date(value);
+    if (Number.isNaN(d.getTime())) return 'unknown';
+    return d.toLocaleString();
   }
 }))
 

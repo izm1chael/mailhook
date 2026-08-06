@@ -34,10 +34,10 @@ var blobAPIs = []struct {
 // HTMLSmuggling detects HTML smuggling payloads — large Base64 blobs combined with
 // Blob-reconstruction JavaScript — inside HTML attachments and the HTML email body.
 type HTMLSmuggling struct {
-	mu        sync.RWMutex
-	enabled   bool
-	minB64KB  int
-	log       *slog.Logger
+	mu       sync.RWMutex
+	enabled  bool
+	minB64KB int
+	log      *slog.Logger
 }
 
 // NewHTMLSmuggling creates an HTMLSmuggling scanner.

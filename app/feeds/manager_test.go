@@ -25,12 +25,12 @@ func (s *stubFeed) Fetch(_ context.Context, _ string) ([]string, error) {
 func newTestManager(feeds []feed) *Manager {
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
 	m := &Manager{
-		index:    make(map[string]struct{}),
-		feedURLs: make(map[string]map[string]struct{}),
+		index:      make(map[string]struct{}),
+		feedURLs:   make(map[string]map[string]struct{}),
 		feedCounts: make(map[string]int),
-		cacheDir: t_tempDir(),
-		feeds:    feeds,
-		log:      log,
+		cacheDir:   t_tempDir(),
+		feeds:      feeds,
+		log:        log,
 	}
 	return m
 }

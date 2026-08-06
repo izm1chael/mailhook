@@ -27,10 +27,10 @@ func TestDetectEntryType(t *testing.T) {
 	}
 
 	invalid := []string{
-		"notanemail",        // no dot, not a valid domain or email
-		"spaces in it",     // whitespace
-		"http://bad.com",   // scheme prefix
-		"@",                // bare @ only
+		"notanemail",     // no dot, not a valid domain or email
+		"spaces in it",   // whitespace
+		"http://bad.com", // scheme prefix
+		"@",              // bare @ only
 	}
 	for _, entry := range invalid {
 		_, err := detectEntryType(entry)

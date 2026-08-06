@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"bytes"
+	"fmt"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/emersion/go-message/mail"
+	"github.com/izm1chael/mailhook/connectors"
 	"github.com/izm1chael/mailhook/util"
 	"github.com/makiuchi-d/gozxing"
 	"github.com/makiuchi-d/gozxing/qrcode"
@@ -36,7 +38,11 @@ type Attachment struct {
 // Email is the in-flight representation of a message as it moves through the pipeline.
 // It is constructed once by Parse and is read-only during the scanner fan-out phase.
 type Email struct {
-	// IMAP context
+	// Provider-neutral source identity. Legacy IMAP fields below remain
+	// populated so existing scanners, templates and reports stay compatible.
+	Ref connectors.MessageRef
+
+	// Legacy IMAP context
 	AccountName string
 	IMAPUID     uint32
 	IMAPMailbox string
@@ -72,9 +78,25 @@ var trackingParams = []string{
 	"fbclid", "gclid", "mc_eid", "yclid", "twclid",
 }
 
-// Parse builds an Email from raw RFC822 bytes and IMAP context metadata.
-// maxAttachmentBytes caps total in-memory attachment bytes; 0 means unlimited.
+// Parse builds an Email from raw RFC822 bytes and legacy IMAP metadata.
+// It is retained as a compatibility wrapper around ParseMessage.
 func Parse(raw []byte, accountName string, uid uint32, mailbox string, maxAttachmentBytes int64, trustedAuthservID string) (*Email, error) {
+	ref := connectors.MessageRef{
+		Provider:    connectors.ProviderIMAP,
+		AccountName: accountName,
+		FolderID:    mailbox,
+		ExternalID:  fmt.Sprintf("%d", uid),
+		LegacyUID:   uid,
+	}
+	return ParseMessage(raw, ref, maxAttachmentBytes, trustedAuthservID)
+}
+
+// ParseMessage builds an Email from raw RFC822 bytes and provider-neutral metadata.
+// maxAttachmentBytes caps total in-memory attachment bytes; 0 means unlimited.
+func ParseMessage(raw []byte, ref connectors.MessageRef, maxAttachmentBytes int64, trustedAuthservID string) (*Email, error) {
+	if err := ref.Validate(); err != nil {
+		return nil, err
+	}
 	mr, err := mail.CreateReader(bytes.NewReader(raw))
 	if err != nil {
 		return nil, err
@@ -82,10 +104,11 @@ func Parse(raw []byte, accountName string, uid uint32, mailbox string, maxAttach
 
 	h := mr.Header
 	email := &Email{
+		Ref:         ref,
 		Raw:         raw,
-		AccountName: accountName,
-		IMAPUID:     uid,
-		IMAPMailbox: mailbox,
+		AccountName: ref.AccountName,
+		IMAPUID:     ref.LegacyUID,
+		IMAPMailbox: ref.FolderID,
 		SizeBytes:   int64(len(raw)),
 	}
 
@@ -129,7 +152,7 @@ func Parse(raw []byte, accountName string, uid uint32, mailbox string, maxAttach
 			break
 		}
 		if err != nil {
-			slog.Debug("MIME part error — skipping part", "uid", uid, "err", err)
+			slog.Debug("MIME part error — skipping part", "message", ref.SafeLogID(), "err", err)
 			email.HadMIMEErrors = true
 			continue
 		}
@@ -139,7 +162,7 @@ func Parse(raw []byte, accountName string, uid uint32, mailbox string, maxAttach
 			ct, _, _ := ph.ContentType()
 			remaining := maxTotalBodyBytes - totalBodyBytes
 			if remaining <= 0 {
-				slog.Debug("inline body aggregate cap reached, skipping part", "uid", uid)
+				slog.Debug("inline body aggregate cap reached, skipping part", "message", ref.SafeLogID())
 				continue
 			}
 			body, _ := io.ReadAll(io.LimitReader(part.Body, min(10*1024*1024, remaining)))
@@ -157,7 +180,7 @@ func Parse(raw []byte, accountName string, uid uint32, mailbox string, maxAttach
 			if maxAttachmentBytes > 0 {
 				remaining := maxAttachmentBytes - totalAttachmentBytes
 				if remaining <= 0 {
-					slog.Debug("attachment total size cap reached, skipping remaining", "uid", uid)
+					slog.Debug("attachment total size cap reached, skipping remaining", "message", ref.SafeLogID())
 					continue
 				}
 				if remaining < budget {

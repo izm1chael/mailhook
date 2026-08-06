@@ -14,11 +14,21 @@ type Scan struct {
 	CreatedAt time.Time `gorm:"index"`
 	UpdatedAt time.Time
 
-	// IMAP context
-	AccountName string `gorm:"index;not null"` // which account this arrived on
+	// Provider-neutral ownership and identity. The legacy IMAP fields remain
+	// populated for existing deployments and compatibility with older reports.
+	OrganizationID    uint   `gorm:"index"`
+	ConnectorID       uint   `gorm:"index"`
+	MailboxID         uint   `gorm:"index"`
+	Provider          string `gorm:"index;not null;default:imap"`
+	ProviderMessageID string `gorm:"index"`
+	ProviderFolderID  string
+
+	// Legacy IMAP context. AccountUID is now the provider-neutral dedup key;
+	// its physical name is retained to avoid a destructive table rebuild.
+	AccountName string `gorm:"index;not null"`
 	IMAPMailbox string
 	IMAPUID     uint32 `gorm:"uniqueIndex:idx_account_uid,priority:2"`
-	AccountUID  string `gorm:"uniqueIndex:idx_account_uid,priority:1"` // AccountName+":"+IMAPMailbox+":"+IMAPUID
+	AccountUID  string `gorm:"uniqueIndex:idx_account_uid,priority:1"`
 
 	// Message identity
 	MessageID string
@@ -310,6 +320,137 @@ type Account struct {
 	BackfillDays  int             `gorm:"default:0"` // 0 = disabled, N = last N days, -1 = all time
 	CreatedAt     time.Time
 	UpdatedAt     time.Time
+}
+
+// Organization is the top-level isolation boundary. The first enterprise
+// release creates one default organization so existing single-user installs
+// upgrade without changing behaviour.
+type Organization struct {
+	ID        uint   `gorm:"primaryKey"`
+	Slug      string `gorm:"uniqueIndex;not null"`
+	Name      string `gorm:"not null"`
+	Enabled   bool   `gorm:"not null;default:true"`
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+// Connector stores one provider connection belonging to an organization.
+type Connector struct {
+	ID             uint   `gorm:"primaryKey"`
+	OrganizationID uint   `gorm:"uniqueIndex:idx_org_provider_name,priority:1;index;not null"`
+	Provider       string `gorm:"uniqueIndex:idx_org_provider_name,priority:2;index;not null"`
+	Name           string `gorm:"uniqueIndex:idx_org_provider_name,priority:3;not null"`
+	Mode           string `gorm:"not null;default:delegated"` // legacy | delegated | application
+	Enabled        bool   `gorm:"not null;default:true"`
+	Status         string `gorm:"index;not null;default:pending"`
+	LastError      string
+	LastSyncAt     *time.Time
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
+// ManagedMailbox is a mailbox explicitly placed under MailHook management.
+type ManagedMailbox struct {
+	ID                 uint   `gorm:"primaryKey"`
+	OrganizationID     uint   `gorm:"index;not null"`
+	ConnectorID        uint   `gorm:"uniqueIndex:idx_connector_external_mailbox,priority:1;index;not null"`
+	ExternalID         string `gorm:"uniqueIndex:idx_connector_external_mailbox,priority:2;not null"`
+	Address            string `gorm:"index;not null"`
+	DisplayName        string
+	InboxFolderID      string
+	QuarantineFolderID string
+	Enabled            bool `gorm:"not null;default:true"`
+	SyncFrom           time.Time
+	LastSyncAt         *time.Time
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+}
+
+// OAuthCredential stores provider authorization material encrypted at rest.
+// App-only Microsoft 365 deployments populate TenantID, ClientID and
+// ClientSecret; delegated providers may additionally use refresh/access tokens.
+type OAuthCredential struct {
+	ConnectorID    uint `gorm:"primaryKey"`
+	TenantID       string
+	ClientID       string
+	ClientSecret   EncryptedString
+	AccessToken    EncryptedString
+	RefreshToken   EncryptedString
+	TokenExpiresAt *time.Time
+	Scopes         string
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
+// SyncCursor stores an opaque provider continuation token or delta/history URL.
+type SyncCursor struct {
+	ID          uint   `gorm:"primaryKey"`
+	ConnectorID uint   `gorm:"uniqueIndex:idx_sync_cursor_scope,priority:1;index;not null"`
+	MailboxID   uint   `gorm:"uniqueIndex:idx_sync_cursor_scope,priority:2;index;not null"`
+	Scope       string `gorm:"uniqueIndex:idx_sync_cursor_scope,priority:3;not null"`
+	Cursor      EncryptedString
+	UpdatedAt   time.Time
+}
+
+// ProviderSubscription tracks webhook/watch registrations and their renewal state.
+type ProviderSubscription struct {
+	ID            uint   `gorm:"primaryKey"`
+	ConnectorID   uint   `gorm:"index;not null"`
+	MailboxID     uint   `gorm:"index;not null"`
+	ExternalID    string `gorm:"uniqueIndex;not null"`
+	Resource      string
+	ClientState   EncryptedString
+	ExpiresAt     time.Time `gorm:"index"`
+	Status        string    `gorm:"index;not null;default:active"`
+	LastRenewedAt *time.Time
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+}
+
+// IngestionEvent is the durable webhook/dead-letter queue. Webhook handlers
+// acknowledge quickly after inserting an event; workers perform provider sync.
+type IngestionEvent struct {
+	ID              uint   `gorm:"primaryKey"`
+	ConnectorID     uint   `gorm:"index;not null"`
+	MailboxID       uint   `gorm:"index"`
+	Provider        string `gorm:"index;not null"`
+	ExternalEventID string `gorm:"uniqueIndex;not null"`
+	EventType       string `gorm:"index;not null"`
+	Payload         datatypes.JSON
+	Status          string `gorm:"index;not null;default:pending"`
+	Attempts        int
+	NextAttemptAt   time.Time `gorm:"index"`
+	LastError       string
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+	CompletedAt     *time.Time
+}
+
+// MessageReceipt is the provider-neutral ingestion dedup ledger.
+type MessageReceipt struct {
+	ID                uint   `gorm:"primaryKey"`
+	ConnectorID       uint   `gorm:"uniqueIndex:idx_provider_message_receipt,priority:1;index;not null"`
+	MailboxID         uint   `gorm:"uniqueIndex:idx_provider_message_receipt,priority:2;index;not null"`
+	ProviderMessageID string `gorm:"uniqueIndex:idx_provider_message_receipt,priority:3;not null"`
+	InternetMessageID string `gorm:"index"`
+	ScanID            uint   `gorm:"index"`
+	Status            string `gorm:"index;not null;default:processing"`
+	Attempts          int
+	LastError         string
+	FirstSeenAt       time.Time
+	LastSeenAt        time.Time
+	CompletedAt       *time.Time
+}
+
+// ConnectorHealth stores the latest operational snapshot for dashboards and alerts.
+type ConnectorHealth struct {
+	ConnectorID    uint   `gorm:"primaryKey"`
+	Status         string `gorm:"index;not null"`
+	Message        string
+	LastSuccessAt  *time.Time
+	LastFailureAt  *time.Time
+	ThrottledUntil *time.Time
+	UpdatedAt      time.Time
 }
 
 // SchemaVersion tracks applied migrations so AutoMigrate is not the only guard.

@@ -26,6 +26,60 @@ var migrations = []versionedMigration{
 	{6, "rebuild account_uid as account:mailbox:uid (F-056)", migrateV6AccountUIDMailboxScoped},
 	{7, "add source column to scans and backfill_days to accounts", nil},
 	{8, "invalidate legacy plaintext bearer sessions before storing token digests", migrateV8InvalidateLegacySessions},
+	{9, "add enterprise organizations, connectors, mailboxes, oauth, cursors, subscriptions, queue and dedup ledger", migrateV9EnterpriseFoundation},
+}
+
+// migrateV9EnterpriseFoundation creates a default organization and maps every
+// existing IMAP account into the provider-neutral connector/mailbox model. The
+// legacy account rows remain the source of IMAP credentials for compatibility.
+func migrateV9EnterpriseFoundation(tx *gorm.DB) error {
+	org := Organization{Slug: "default", Name: "Default Organization", Enabled: true}
+	if err := tx.Where("slug = ?", org.Slug).FirstOrCreate(&org).Error; err != nil {
+		return fmt.Errorf("create default organization: %w", err)
+	}
+
+	var accounts []Account
+	if err := tx.Find(&accounts).Error; err != nil {
+		return fmt.Errorf("load legacy accounts: %w", err)
+	}
+	for _, account := range accounts {
+		connector := Connector{
+			OrganizationID: org.ID,
+			Provider:       "imap",
+			Name:           account.Name,
+			Mode:           "legacy",
+			Enabled:        true,
+			Status:         "active",
+		}
+		if err := tx.Where("organization_id = ? AND provider = ? AND name = ?", org.ID, "imap", account.Name).
+			FirstOrCreate(&connector).Error; err != nil {
+			return fmt.Errorf("create connector %q: %w", account.Name, err)
+		}
+		mailbox := ManagedMailbox{
+			OrganizationID:     org.ID,
+			ConnectorID:        connector.ID,
+			ExternalID:         account.Name,
+			Address:            account.User,
+			InboxFolderID:      account.Mailbox,
+			QuarantineFolderID: account.Quarantine,
+			Enabled:            true,
+		}
+		if err := tx.Where("connector_id = ? AND external_id = ?", connector.ID, account.Name).
+			FirstOrCreate(&mailbox).Error; err != nil {
+			return fmt.Errorf("create mailbox %q: %w", account.Name, err)
+		}
+		if err := tx.Model(&Scan{}).Where("account_name = ?", account.Name).Updates(map[string]any{
+			"organization_id":     org.ID,
+			"connector_id":        connector.ID,
+			"mailbox_id":          mailbox.ID,
+			"provider":            "imap",
+			"provider_message_id": gorm.Expr("CAST(imap_uid AS TEXT)"),
+			"provider_folder_id":  gorm.Expr("imap_mailbox"),
+		}).Error; err != nil {
+			return fmt.Errorf("migrate scans for account %q: %w", account.Name, err)
+		}
+	}
+	return nil
 }
 
 // migrateV8InvalidateLegacySessions deliberately expires sessions created by
@@ -67,6 +121,15 @@ func (d *DB) Migrate() error {
 		&DailyStat{},
 		&AppSetting{},
 		&Account{},
+		&Organization{},
+		&Connector{},
+		&ManagedMailbox{},
+		&OAuthCredential{},
+		&SyncCursor{},
+		&ProviderSubscription{},
+		&IngestionEvent{},
+		&MessageReceipt{},
+		&ConnectorHealth{},
 		&CustomFeedEntry{},
 		&NRDCache{},
 		&MalwareBazaarHash{},
@@ -85,21 +148,22 @@ func (d *DB) Migrate() error {
 		if m.version <= current.Version {
 			continue
 		}
-		if m.fn != nil {
-			if err := m.fn(d.DB); err != nil {
-				return fmt.Errorf("migration v%d (%s): %w", m.version, m.note, err)
-			}
-		}
-		// NOTE: future non-nil fn migrations should wrap both m.fn and this Save
-		// in a single Begin()/Commit() for true atomicity.
+		// Apply the data transform and its schema-version marker in the same
+		// serialized transaction. A crash can therefore never leave a partially
+		// applied enterprise ownership migration recorded as complete.
 		if err := d.Write(func(tx *gorm.DB) error {
+			if m.fn != nil {
+				if err := m.fn(tx); err != nil {
+					return err
+				}
+			}
 			return tx.Save(&SchemaVersion{
 				Version:   m.version,
 				AppliedAt: time.Now(),
 				Note:      m.note,
 			}).Error
 		}); err != nil {
-			return fmt.Errorf("migration v%d: version save: %w", m.version, err)
+			return fmt.Errorf("migration v%d (%s): %w", m.version, m.note, err)
 		}
 		current.Version = m.version
 	}

@@ -5,11 +5,13 @@ import (
 	"crypto/tls"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"time"
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
 	"github.com/izm1chael/mailhook/config"
+	"github.com/izm1chael/mailhook/connectors"
 )
 
 // Actions performs IMAP mutations (move, delete, flag) on messages.
@@ -23,6 +25,115 @@ type Actions struct {
 // NewActions returns an Actions bound to the given account.
 func NewActions(account config.AccountConfig, log *slog.Logger) *Actions {
 	return &Actions{account: account, log: log}
+}
+
+func imapUID(ref connectors.MessageRef) (uint32, error) {
+	if ref.Provider != "" && ref.Provider != connectors.ProviderIMAP {
+		return 0, fmt.Errorf("imap actions cannot handle provider %q", ref.Provider)
+	}
+	if ref.LegacyUID > 0 {
+		return ref.LegacyUID, nil
+	}
+	n, err := strconv.ParseUint(ref.ExternalID, 10, 32)
+	if err != nil || n == 0 {
+		return 0, fmt.Errorf("invalid imap uid %q", ref.ExternalID)
+	}
+	return uint32(n), nil
+}
+
+// MoveToQuarantine implements connectors.Actions.
+func (a *Actions) MoveToQuarantine(ctx context.Context, ref connectors.MessageRef) (connectors.MessageRef, error) {
+	uid, err := imapUID(ref)
+	if err != nil {
+		return ref, err
+	}
+	mailbox := ref.FolderID
+	if mailbox == "" {
+		mailbox = a.account.Mailbox
+	}
+	newUID, folder, err := a.moveToQuarantine(ctx, mailbox, uid)
+	if err != nil {
+		return ref, err
+	}
+	ref.FolderID = folder
+	if newUID > 0 {
+		ref.LegacyUID = newUID
+		ref.ExternalID = strconv.FormatUint(uint64(newUID), 10)
+	}
+	return ref, nil
+}
+
+// ReleaseToInbox implements connectors.Actions.
+func (a *Actions) ReleaseToInbox(ctx context.Context, ref connectors.MessageRef) (connectors.MessageRef, error) {
+	uid, err := imapUID(ref)
+	if err != nil {
+		return ref, err
+	}
+	newUID, folder, err := a.releaseToInbox(ctx, uid)
+	if err != nil {
+		return ref, err
+	}
+	ref.FolderID = folder
+	if newUID > 0 {
+		ref.LegacyUID = newUID
+		ref.ExternalID = strconv.FormatUint(uint64(newUID), 10)
+	}
+	return ref, nil
+}
+
+func (a *Actions) DeleteMessage(ctx context.Context, ref connectors.MessageRef) error {
+	uid, err := imapUID(ref)
+	if err != nil {
+		return err
+	}
+	mailbox := ref.FolderID
+	if mailbox == "" {
+		mailbox = a.account.Mailbox
+	}
+	return a.deleteMessage(ctx, mailbox, uid)
+}
+
+func (a *Actions) FlagMessage(ctx context.Context, ref connectors.MessageRef) error {
+	uid, err := imapUID(ref)
+	if err != nil {
+		return err
+	}
+	mailbox := ref.FolderID
+	if mailbox == "" {
+		mailbox = a.account.Mailbox
+	}
+	return a.flagMessage(ctx, mailbox, uid)
+}
+
+func (a *Actions) BulkReleaseToInbox(ctx context.Context, refs []connectors.MessageRef) error {
+	uids := make([]uint32, 0, len(refs))
+	for _, ref := range refs {
+		uid, err := imapUID(ref)
+		if err != nil {
+			return err
+		}
+		uids = append(uids, uid)
+	}
+	return a.bulkReleaseToInbox(ctx, uids)
+}
+
+func (a *Actions) BulkDeleteMessages(ctx context.Context, refs []connectors.MessageRef) error {
+	if len(refs) == 0 {
+		return nil
+	}
+	mailbox := refs[0].FolderID
+	uids := make([]uint32, 0, len(refs))
+	for _, ref := range refs {
+		if ref.FolderID != mailbox {
+			return fmt.Errorf("bulk imap delete requires one mailbox")
+		}
+		uid, err := imapUID(ref)
+		if err != nil {
+			return err
+		}
+		uids = append(uids, uid)
+	}
+	return a.bulkDeleteMessages(ctx, mailbox, uids)
 }
 
 // freshClient dials a new authenticated IMAP connection for the account.
@@ -62,7 +173,7 @@ func (a *Actions) freshClient(ctx context.Context) (*imapclient.Client, error) {
 // a malformed COPYUID response (e.g. GreenMail) but the message left the source
 // (F-054 fallback). Callers should persist newUID and the returned mailbox name
 // to keep the DB in sync (F-056).
-func (a *Actions) MoveToQuarantine(ctx context.Context, mailbox string, uid uint32) (newUID uint32, newMailbox string, err error) {
+func (a *Actions) moveToQuarantine(ctx context.Context, mailbox string, uid uint32) (newUID uint32, newMailbox string, err error) {
 	err = withRetry(ctx, 3, 500*time.Millisecond, func() error {
 		return a.withSelectedMailbox(ctx, mailbox, func(c *imapclient.Client) error {
 			uidSet := imap.UIDSetNum(imap.UID(uid))
@@ -113,20 +224,32 @@ func (a *Actions) MessageExists(ctx context.Context, mailbox string, uid uint32)
 }
 
 // ReleaseToInbox moves uid from the quarantine folder back to INBOX.
-func (a *Actions) ReleaseToInbox(ctx context.Context, uid uint32) error {
-	return withRetry(ctx, 3, 500*time.Millisecond, func() error {
+func (a *Actions) releaseToInbox(ctx context.Context, uid uint32) (newUID uint32, newMailbox string, err error) {
+	err = withRetry(ctx, 3, 500*time.Millisecond, func() error {
 		return a.withSelectedMailbox(ctx, a.account.Quarantine, func(c *imapclient.Client) error {
 			uidSet := imap.UIDSetNum(imap.UID(uid))
-			_, err := c.Move(uidSet, a.account.Mailbox).Wait()
-			return err
+			moveData, moveErr := c.Move(uidSet, a.account.Mailbox).Wait()
+			if moveErr != nil {
+				return moveErr
+			}
+			if moveData != nil && moveData.DestUIDs != nil {
+				if destUIDs, ok := moveData.DestUIDs.(imap.UIDSet); ok && len(destUIDs) > 0 {
+					newUID = uint32(destUIDs[0].Start)
+				}
+			}
+			return nil
 		})
 	})
+	if err != nil {
+		return 0, "", err
+	}
+	return newUID, a.account.Mailbox, nil
 }
 
 // DeleteMessage permanently removes uid from mailbox via \Deleted + UID EXPUNGE.
 // UID EXPUNGE (RFC 4315 UIDPLUS) scopes the expunge to the target UID only,
 // preventing accidental deletion of other \Deleted messages in the mailbox.
-func (a *Actions) DeleteMessage(ctx context.Context, mailbox string, uid uint32) error {
+func (a *Actions) deleteMessage(ctx context.Context, mailbox string, uid uint32) error {
 	return withRetry(ctx, 3, 500*time.Millisecond, func() error {
 		return a.withSelectedMailbox(ctx, mailbox, func(c *imapclient.Client) error {
 			uidSet := imap.UIDSetNum(imap.UID(uid))
@@ -144,7 +267,7 @@ func (a *Actions) DeleteMessage(ctx context.Context, mailbox string, uid uint32)
 }
 
 // FlagMessage sets the \Flagged flag on uid without moving it.
-func (a *Actions) FlagMessage(ctx context.Context, mailbox string, uid uint32) error {
+func (a *Actions) flagMessage(ctx context.Context, mailbox string, uid uint32) error {
 	return withRetry(ctx, 3, 500*time.Millisecond, func() error {
 		return a.withSelectedMailbox(ctx, mailbox, func(c *imapclient.Client) error {
 			uidSet := imap.UIDSetNum(imap.UID(uid))
@@ -160,7 +283,7 @@ func (a *Actions) FlagMessage(ctx context.Context, mailbox string, uid uint32) e
 
 // BulkReleaseToInbox moves all uids from the quarantine folder to INBOX in a single
 // authenticated IMAP session, amortizing the TLS handshake + LOGIN cost.
-func (a *Actions) BulkReleaseToInbox(ctx context.Context, uids []uint32) error {
+func (a *Actions) bulkReleaseToInbox(ctx context.Context, uids []uint32) error {
 	if len(uids) == 0 {
 		return nil
 	}
@@ -175,7 +298,7 @@ func (a *Actions) BulkReleaseToInbox(ctx context.Context, uids []uint32) error {
 
 // BulkDeleteMessages flags all uids in mailbox as \Deleted and UID EXPUNGEs them
 // in a single authenticated IMAP session.
-func (a *Actions) BulkDeleteMessages(ctx context.Context, mailbox string, uids []uint32) error {
+func (a *Actions) bulkDeleteMessages(ctx context.Context, mailbox string, uids []uint32) error {
 	if len(uids) == 0 {
 		return nil
 	}

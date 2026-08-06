@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"github.com/izm1chael/mailhook/config"
+	"github.com/izm1chael/mailhook/connectors"
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/feeds"
 	"github.com/izm1chael/mailhook/notify"
@@ -45,12 +46,22 @@ import (
 
 type stubActions struct{}
 
-func (s *stubActions) MoveToQuarantine(_ context.Context, _ string, _ uint32) (uint32, string, error) {
-	return 0, "", nil
+func (s *stubActions) MoveToQuarantine(_ context.Context, ref connectors.MessageRef) (connectors.MessageRef, error) {
+	ref.FolderID = "Quarantine"
+	return ref, nil
 }
-func (s *stubActions) ReleaseToInbox(_ context.Context, _ uint32) error          { return nil }
-func (s *stubActions) DeleteMessage(_ context.Context, _ string, _ uint32) error { return nil }
-func (s *stubActions) FlagMessage(_ context.Context, _ string, _ uint32) error   { return nil }
+func (s *stubActions) ReleaseToInbox(_ context.Context, ref connectors.MessageRef) (connectors.MessageRef, error) {
+	ref.FolderID = "INBOX"
+	return ref, nil
+}
+func (s *stubActions) DeleteMessage(_ context.Context, _ connectors.MessageRef) error { return nil }
+func (s *stubActions) FlagMessage(_ context.Context, _ connectors.MessageRef) error   { return nil }
+func (s *stubActions) BulkReleaseToInbox(_ context.Context, _ []connectors.MessageRef) error {
+	return nil
+}
+func (s *stubActions) BulkDeleteMessages(_ context.Context, _ []connectors.MessageRef) error {
+	return nil
+}
 
 type stubSSE struct{}
 
@@ -472,20 +483,27 @@ func TestPipelineRescanUpsert(t *testing.T) {
 // countingActions counts IMAP action calls.
 type countingActions struct{ count int }
 
-func (c *countingActions) MoveToQuarantine(_ context.Context, _ string, _ uint32) (uint32, string, error) {
+func (c *countingActions) MoveToQuarantine(_ context.Context, ref connectors.MessageRef) (connectors.MessageRef, error) {
 	c.count++
-	return 0, "", nil
+	ref.FolderID = "Quarantine"
+	return ref, nil
 }
-func (c *countingActions) ReleaseToInbox(_ context.Context, _ uint32) error {
+func (c *countingActions) ReleaseToInbox(_ context.Context, ref connectors.MessageRef) (connectors.MessageRef, error) {
+	c.count++
+	return ref, nil
+}
+func (c *countingActions) DeleteMessage(_ context.Context, _ connectors.MessageRef) error {
 	c.count++
 	return nil
 }
-func (c *countingActions) DeleteMessage(_ context.Context, _ string, _ uint32) error {
+func (c *countingActions) FlagMessage(_ context.Context, _ connectors.MessageRef) error {
 	c.count++
 	return nil
 }
-func (c *countingActions) FlagMessage(_ context.Context, _ string, _ uint32) error {
-	c.count++
+func (c *countingActions) BulkReleaseToInbox(_ context.Context, _ []connectors.MessageRef) error {
+	return nil
+}
+func (c *countingActions) BulkDeleteMessages(_ context.Context, _ []connectors.MessageRef) error {
 	return nil
 }
 

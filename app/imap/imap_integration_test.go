@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/izm1chael/mailhook/config"
+	"github.com/izm1chael/mailhook/connectors"
 	imaplib "github.com/izm1chael/mailhook/imap"
 	"github.com/izm1chael/mailhook/imap/testserver"
 )
@@ -328,18 +329,18 @@ func TestMoveToQuarantineReturnsNewUID(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	t.Cleanup(cancel)
 
-	newUID, newMailbox, err := actions.MoveToQuarantine(ctx, "INBOX", originalUID)
+	updated, err := actions.MoveToQuarantine(ctx, connectors.MessageRef{Provider: connectors.ProviderIMAP, AccountName: acfg.Name, FolderID: "INBOX", ExternalID: "1", LegacyUID: originalUID})
 	if err != nil {
 		t.Fatalf("MoveToQuarantine: unexpected error: %v", err)
 	}
-	if newUID == 0 {
+	if updated.LegacyUID == 0 {
 		t.Error("MoveToQuarantine: expected newUID > 0, got 0 (COPYUID not captured)")
 	}
-	if newUID == originalUID {
-		t.Errorf("MoveToQuarantine: newUID (%d) == originalUID (%d); MOVE should reassign UIDs", newUID, originalUID)
+	if updated.LegacyUID == originalUID {
+		t.Errorf("MoveToQuarantine: newUID (%d) == originalUID (%d); MOVE should reassign UIDs", updated.LegacyUID, originalUID)
 	}
-	if newMailbox != "Quarantine" {
-		t.Errorf("MoveToQuarantine: newMailbox = %q, want \"Quarantine\"", newMailbox)
+	if updated.FolderID != "Quarantine" {
+		t.Errorf("MoveToQuarantine: newMailbox = %q, want \"Quarantine\"", updated.FolderID)
 	}
 
 	// Message must have left the source — MessageExists(INBOX, originalUID) should be false.

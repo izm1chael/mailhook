@@ -27,13 +27,14 @@ func New(dataDir string, log *slog.Logger) (*Store, error) {
 	return &Store{dataDir: dataDir, log: log}, nil
 }
 
-// Write persists raw EML bytes to disk and returns the relative path.
-// Path scheme: emls/YYYY/MM/DD/<sha256-of-"accountName:messageID:uid">.eml
-// The account name and IMAP UID are included in the hash key so that:
-//   - Reused Message-IDs (common in spam) produce distinct filenames per UID.
-//   - The same UID on different accounts (UID counters are per-mailbox, not global)
-//     produces distinct filenames, preventing cross-account file collisions.
+// Write persists raw EML bytes using legacy IMAP identity.
 func (s *Store) Write(accountName, messageID string, uid uint32, raw []byte) (string, error) {
+	return s.WriteKey(accountName, messageID, fmt.Sprintf("%s:%d", accountName, uid), raw)
+}
+
+// WriteKey persists raw EML bytes using a provider-neutral dedup key.
+// Path scheme: emls/YYYY/MM/DD/<sha256-of-source:messageID:dedupKey>.eml.
+func (s *Store) WriteKey(sourceName, messageID, dedupKey string, raw []byte) (string, error) {
 	now := time.Now()
 	dir := filepath.Join(s.dataDir, "emls",
 		now.Format("2006"), now.Format("01"), now.Format("02"))
@@ -42,7 +43,7 @@ func (s *Store) Write(accountName, messageID string, uid uint32, raw []byte) (st
 		return "", fmt.Errorf("create date dir: %w", err)
 	}
 
-	filename := util.SHA256Hex([]byte(fmt.Sprintf("%s:%s:%d", accountName, messageID, uid))) + ".eml"
+	filename := util.SHA256Hex([]byte(fmt.Sprintf("%s:%s:%s", sourceName, messageID, dedupKey))) + ".eml"
 	absPath := filepath.Join(dir, filename)
 	relPath := filepath.Join("emls", now.Format("2006"), now.Format("01"), now.Format("02"), filename)
 

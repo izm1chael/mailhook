@@ -28,15 +28,15 @@ var dangerousExtensions = map[string]bool{
 
 // executableMIMETypes is the set of MIME types associated with executable content.
 var executableMIMETypes = map[string]bool{
-	"application/x-msdownload":                true,
-	"application/x-executable":                true,
-	"application/x-msdos-program":             true,
-	"application/x-ms-installer":              true,
+	"application/x-msdownload":                      true,
+	"application/x-executable":                      true,
+	"application/x-msdos-program":                   true,
+	"application/x-ms-installer":                    true,
 	"application/vnd.microsoft.portable-executable": true,
-	"application/x-dosexec":                   true,
-	"application/x-sh":                        true,
-	"application/x-bat":                       true,
-	"application/x-jar":                       true,
+	"application/x-dosexec":                         true,
+	"application/x-sh":                              true,
+	"application/x-bat":                             true,
+	"application/x-jar":                             true,
 }
 
 // DangerousExtension reports whether filename has a dangerous extension.

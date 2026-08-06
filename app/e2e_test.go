@@ -20,6 +20,7 @@ import (
 
 	"github.com/izm1chael/mailhook/auth"
 	"github.com/izm1chael/mailhook/config"
+	"github.com/izm1chael/mailhook/connectors"
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/notify"
 	"github.com/izm1chael/mailhook/storage"
@@ -36,7 +37,7 @@ func (m *mockPinger) Ping(_ context.Context) error { return m.err }
 // mockRspamd satisfies both handlers.Pinger (via health) and handlers.RspamdLearner (via actions).
 type mockRspamd struct{ pingErr error }
 
-func (m *mockRspamd) Ping(_ context.Context) error            { return m.pingErr }
+func (m *mockRspamd) Ping(_ context.Context) error                { return m.pingErr }
 func (m *mockRspamd) LearnSpam(_ context.Context, _ []byte) error { return nil }
 func (m *mockRspamd) LearnHam(_ context.Context, _ []byte) error  { return nil }
 
@@ -44,6 +45,8 @@ func (m *mockRspamd) LearnHam(_ context.Context, _ []byte) error  { return nil }
 type mockProcessor struct{}
 
 func (m *mockProcessor) Process(_ context.Context, _ string, _ []byte, _ uint32, _ string) {}
+
+func (m *mockProcessor) ProcessMessage(_ context.Context, _ connectors.InboundMessage) {}
 
 // mockFeeds satisfies both handlers.FeedStatsProvider and handlers.FeedRefresher.
 type mockFeeds struct{}

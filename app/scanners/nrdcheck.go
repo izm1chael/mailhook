@@ -28,7 +28,6 @@ func isValidDomain(d string) bool {
 	return len(d) > 0 && len(d) <= 253 && ldhDomain.MatchString(d)
 }
 
-
 // rdapResponse is the subset of the RDAP domain object we need.
 // RDAP is defined in RFC 7483; the events array always uses this structure.
 type rdapResponse struct {
@@ -104,7 +103,6 @@ func newSSRFSafeClient() *http.Client {
 		},
 	}
 }
-
 
 func (n *NRDCheck) Name() string { return "nrdcheck" }
 

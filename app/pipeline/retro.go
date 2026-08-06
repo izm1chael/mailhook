@@ -10,9 +10,10 @@ import (
 	"sync"
 	"time"
 
-	imaplib "github.com/izm1chael/mailhook/imap"
 	"github.com/izm1chael/mailhook/config"
+	"github.com/izm1chael/mailhook/connectors"
 	"github.com/izm1chael/mailhook/db"
+	imaplib "github.com/izm1chael/mailhook/imap"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
@@ -28,6 +29,11 @@ type RetroNotifier interface {
 	NotifyRetroClawback(ctx context.Context, scan *db.Scan, hits []db.URLHit)
 }
 
+// ActionResolver finds the live provider action client for a stored scan.
+type ActionResolver interface {
+	GetActions(string) (connectors.Actions, bool)
+}
+
 // RetroScanner re-evaluates CLEAN INBOX emails from the past N hours against
 // the live in-memory threat feed index and claws them back when new hits are found.
 type RetroScanner struct {
@@ -37,6 +43,7 @@ type RetroScanner struct {
 	hub      SSEBroadcaster
 	cfg      *config.Config
 	log      *slog.Logger
+	actions  ActionResolver
 
 	lookbackHours   int
 	intervalMinutes int
@@ -53,7 +60,12 @@ func NewRetroScanner(
 	hub SSEBroadcaster,
 	cfg *config.Config,
 	log *slog.Logger,
+	actionResolvers ...ActionResolver,
 ) *RetroScanner {
+	var actions ActionResolver
+	if len(actionResolvers) > 0 {
+		actions = actionResolvers[0]
+	}
 	return &RetroScanner{
 		gdb:             gdb,
 		feeds:           feeds,
@@ -61,6 +73,7 @@ func NewRetroScanner(
 		hub:             hub,
 		cfg:             cfg,
 		log:             log,
+		actions:         actions,
 		lookbackHours:   72,
 		intervalMinutes: 30,
 	}
@@ -184,36 +197,41 @@ func (r *RetroScanner) evaluate(ctx context.Context, scan *db.Scan) {
 }
 
 func (r *RetroScanner) clawback(ctx context.Context, scan *db.Scan, hits []db.URLHit) {
-	var account db.Account
-	if err := r.gdb.DB.Where("name = ?", scan.AccountName).First(&account).Error; err != nil {
-		r.log.Error("retro clawback: account not found",
-			"account", scan.AccountName, "scan_id", scan.ID, "err", err)
+	ref, err := r.messageRef(scan)
+	if err != nil {
+		r.log.Error("retro clawback: provider identity unavailable", "scan_id", scan.ID, "err", err)
 		return
 	}
 
-	accCfg := config.AccountConfig{
-		Name:          account.Name,
-		Host:          account.Host,
-		Port:          account.Port,
-		User:          account.User,
-		Pass:          string(account.Pass),
-		Quarantine:    account.Quarantine,
-		Mailbox:       account.Mailbox,
-		TLSSkipVerify: account.TLSSkipVerify,
+	var actions connectors.Actions
+	if r.actions != nil {
+		actions, _ = r.actions.GetActions(ref.RegistryKey())
 	}
-	if accCfg.Port == 0 {
-		accCfg.Port = 993
+	if actions == nil && ref.Provider == connectors.ProviderIMAP {
+		// Compatibility fallback for tests and callers that do not provide a live
+		// registry. Production passes the provider registry.
+		var account db.Account
+		if err := r.gdb.DB.Where("name = ?", scan.AccountName).First(&account).Error; err != nil {
+			r.log.Error("retro clawback: account not found", "account", scan.AccountName, "scan_id", scan.ID, "err", err)
+			return
+		}
+		accCfg := config.AccountConfig{Name: account.Name, Host: account.Host, Port: account.Port, User: account.User, Pass: string(account.Pass), Quarantine: account.Quarantine, Mailbox: account.Mailbox, TLSSkipVerify: account.TLSSkipVerify}
+		if accCfg.Port == 0 {
+			accCfg.Port = 993
+		}
+		if accCfg.Quarantine == "" {
+			accCfg.Quarantine = "Quarantine"
+		}
+		actions = imaplib.NewActions(accCfg, r.log)
 	}
-	if accCfg.Quarantine == "" {
-		accCfg.Quarantine = "Quarantine"
+	if actions == nil {
+		r.log.Error("retro clawback: live provider action client unavailable", "scan_id", scan.ID, "connector", ref.RegistryKey())
+		return
 	}
 
-	actions := imaplib.NewActions(accCfg, r.log)
-	qUID, qMailbox, moveErr := actions.MoveToQuarantine(ctx, scan.IMAPMailbox, scan.IMAPUID)
+	updatedRef, moveErr := actions.MoveToQuarantine(ctx, ref)
 	if moveErr != nil {
-		r.log.Error("retro clawback: IMAP move failed",
-			"scan_id", scan.ID, "uid", scan.IMAPUID,
-			"mailbox", scan.IMAPMailbox, "err", moveErr)
+		r.log.Error("retro clawback: provider move failed", "scan_id", scan.ID, "message", ref.SafeLogID(), "err", moveErr)
 		return
 	}
 
@@ -232,17 +250,19 @@ func (r *RetroScanner) clawback(ctx context.Context, scan *db.Scan, hits []db.UR
 
 	if err := r.gdb.Write(func(tx *gorm.DB) error {
 		updates := map[string]interface{}{
-			"verdict":        verdict,
-			"verdict_reason": reason,
-			"status":         db.StatusQuarantined,
-			"url_hits":       datatypes.JSON(hitsJSON),
-			"actioned_by":    "retro",
-			"actioned_at":    &now,
-			"imap_mailbox":   qMailbox,
+			"verdict":             verdict,
+			"verdict_reason":      reason,
+			"status":              db.StatusQuarantined,
+			"url_hits":            datatypes.JSON(hitsJSON),
+			"actioned_by":         "retro",
+			"actioned_at":         &now,
+			"imap_mailbox":        updatedRef.FolderID,
+			"provider_folder_id":  updatedRef.FolderID,
+			"provider_message_id": updatedRef.ExternalID,
+			"account_uid":         updatedRef.DedupKey(),
 		}
-		if qUID > 0 {
-			updates["imap_uid"] = qUID
-			updates["account_uid"] = db.MakeAccountUID(scan.AccountName, qMailbox, qUID)
+		if updatedRef.LegacyUID > 0 {
+			updates["imap_uid"] = updatedRef.LegacyUID
 		}
 		if err := tx.Model(scan).
 			Where("status = ?", db.StatusInbox).
@@ -281,6 +301,32 @@ func (r *RetroScanner) clawback(ctx context.Context, scan *db.Scan, hits []db.UR
 }
 
 // retroExtractDomain extracts the lowercased host from rawURL, stripping www. prefix.
+func (r *RetroScanner) messageRef(scan *db.Scan) (connectors.MessageRef, error) {
+	provider := scan.Provider
+	if provider == "" {
+		provider = connectors.ProviderIMAP
+	}
+	externalID := scan.ProviderMessageID
+	folderID := scan.ProviderFolderID
+	if provider == connectors.ProviderIMAP {
+		if externalID == "" {
+			externalID = fmt.Sprintf("%d", scan.IMAPUID)
+		}
+		if folderID == "" {
+			folderID = scan.IMAPMailbox
+		}
+		return connectors.MessageRef{OrganizationID: scan.OrganizationID, ConnectorID: scan.ConnectorID, MailboxID: scan.MailboxID, Provider: provider, AccountName: scan.AccountName, FolderID: folderID, ExternalID: externalID, LegacyUID: scan.IMAPUID}, nil
+	}
+	if scan.MailboxID == 0 || externalID == "" {
+		return connectors.MessageRef{}, fmt.Errorf("stored provider identity is incomplete")
+	}
+	var mailbox db.ManagedMailbox
+	if err := r.gdb.First(&mailbox, scan.MailboxID).Error; err != nil {
+		return connectors.MessageRef{}, err
+	}
+	return connectors.MessageRef{OrganizationID: scan.OrganizationID, ConnectorID: scan.ConnectorID, MailboxID: scan.MailboxID, Provider: provider, AccountName: scan.AccountName, MailboxAddress: mailbox.ExternalID, FolderID: folderID, InboxFolderID: mailbox.InboxFolderID, QuarantineFolderID: mailbox.QuarantineFolderID, ExternalID: externalID}, nil
+}
+
 func retroExtractDomain(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil {

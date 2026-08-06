@@ -20,10 +20,10 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"flag"
-	"net/url"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -57,8 +57,8 @@ func (p *prng) next() uint64 {
 	return p.state
 }
 
-func (p *prng) Intn(n int) int   { return int(p.next() % uint64(n)) }
-func (p *prng) Float64() float64 { return float64(p.next()>>11) / (1 << 53) }
+func (p *prng) Intn(n int) int         { return int(p.next() % uint64(n)) }
+func (p *prng) Float64() float64       { return float64(p.next()>>11) / (1 << 53) }
 func (p *prng) pick(s []string) string { return s[p.Intn(len(s))] }
 
 // ─── EML builder ─────────────────────────────────────────────────────────────
@@ -89,11 +89,11 @@ func buildEML(from, to, subject, spf, dkim, dmarc, body string, urls []string) [
 // ─── Email generators ─────────────────────────────────────────────────────────
 
 var (
-	firstNames    = []string{"Michael", "Sarah", "James", "Emily", "Robert", "Jennifer", "David", "Lisa"}
-	lastNames     = []string{"Chen", "Williams", "Johnson", "Smith", "Brown", "Jones", "Garcia", "Miller"}
-	companyNames  = []string{"Acme Corp", "GlobalTech Inc", "Meridian Holdings", "Apex Solutions", "Sterling Group"}
-	execTitles    = []string{"CEO", "CFO", "CTO", "VP Finance", "Managing Director"}
-	becUrgency    = []string{
+	firstNames   = []string{"Michael", "Sarah", "James", "Emily", "Robert", "Jennifer", "David", "Lisa"}
+	lastNames    = []string{"Chen", "Williams", "Johnson", "Smith", "Brown", "Jones", "Garcia", "Miller"}
+	companyNames = []string{"Acme Corp", "GlobalTech Inc", "Meridian Holdings", "Apex Solutions", "Sterling Group"}
+	execTitles   = []string{"CEO", "CFO", "CTO", "VP Finance", "Managing Director"}
+	becUrgency   = []string{
 		"This must be completed before close of business today.",
 		"I am in back-to-back meetings and cannot take calls.",
 		"Do not discuss this with anyone else.",
@@ -293,12 +293,12 @@ func waitHealthy(baseURL string, timeout time.Duration) error {
 // ─── Result types ─────────────────────────────────────────────────────────────
 
 type runRow struct {
-	email    benchEmail
+	email      benchEmail
 	stdVerdict string
 	aiVerdict  string
-	stdMs    int64
-	aiMs     int64
-	err      string
+	stdMs      int64
+	aiMs       int64
+	err        string
 }
 
 type jsonOut struct {

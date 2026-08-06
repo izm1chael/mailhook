@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -21,7 +22,9 @@ import (
 
 	"github.com/izm1chael/mailhook/auth"
 	"github.com/izm1chael/mailhook/config"
+	"github.com/izm1chael/mailhook/connectors"
 	"github.com/izm1chael/mailhook/db"
+	"github.com/izm1chael/mailhook/enterprise"
 	"github.com/izm1chael/mailhook/feeds"
 	imaplib "github.com/izm1chael/mailhook/imap"
 	"github.com/izm1chael/mailhook/metrics"
@@ -114,6 +117,13 @@ func main() {
 		os.Exit(1)
 	}
 	migrateAccountsToDB(gdb, cfg, log)
+	if err := enterprise.ProvisionFromConfig(gdb, cfg, log); err != nil {
+		log.Error("enterprise connector provisioning failed", "err", err)
+		os.Exit(1)
+	}
+	// The bootstrap secret is encrypted in SQLite; avoid retaining a duplicate
+	// plaintext copy in the long-lived runtime configuration.
+	cfg.M365ClientSecret = ""
 
 	if err := web.InitTemplates(); err != nil {
 		log.Error("template init failed", "err", err)
@@ -236,9 +246,24 @@ func main() {
 	// race-free, and newly created accounts are immediately available for actions.
 	registry := handlers.NewAccountRegistry()
 
+	enterpriseMgr := enterprise.NewManager(gdb, log, enterprise.ManagerConfig{
+		PublicBaseURL: cfg.PublicBaseURL,
+		SyncInterval:  cfg.EnterpriseSyncInterval,
+		PipelineFactory: func(_ db.Connector, actions connectors.Actions) enterprise.Processor {
+			return pipeline.New(allScanners, store, gdb, actions, hub, notifier, cfg, log, globalScanSem)
+		},
+		Register: func(key string, actions connectors.Actions, processor enterprise.Processor) {
+			registry.Add(key, actions, processor)
+		},
+		Unregister: registry.Remove,
+	})
+
 	accountMgr := imaplib.NewManager(ctx, gdb, log)
 
 	makeOnEmail := func(account config.AccountConfig) imaplib.OnEmailFn {
+		if err := enterprise.EnsureIMAPAccount(gdb, account); err != nil {
+			log.Warn("IMAP enterprise identity reconciliation failed", "account", account.Name, "err", err)
+		}
 		// pipelineAct is used by the pipeline for automatic IMAP moves/deletes.
 		pipelineAct := imaplib.NewActions(account, log)
 		p := pipeline.New(allScanners, store, gdb, pipelineAct, hub, notifier, cfg, log, globalScanSem)
@@ -248,7 +273,8 @@ func main() {
 		return func(ctx context.Context, accountName string, raw []byte, uid uint32, mailbox string) {
 			pipelineWg.Add(1)
 			defer pipelineWg.Done()
-			p.Process(ctx, accountName, raw, uid, mailbox)
+			ref := enterprise.IMAPMessageRef(gdb, accountName, mailbox, uid)
+			p.ProcessMessage(ctx, connectors.InboundMessage{Ref: ref, Raw: raw})
 		}
 	}
 
@@ -274,7 +300,8 @@ func main() {
 				return func(ctx context.Context, accountName string, raw []byte, uid uint32, mailbox string) {
 					pipelineWg.Add(1)
 					defer pipelineWg.Done()
-					p.ProcessBackfill(ctx, accountName, raw, uid, mailbox)
+					ref := enterprise.IMAPMessageRef(gdb, accountName, mailbox, uid)
+					p.ProcessMessageBackfill(ctx, connectors.InboundMessage{Ref: ref, Raw: raw, Source: db.SourceBackfill})
 				}
 			}
 			bf := imaplib.NewBackfillScanner(acfg, gdb, makeBackfillEmail(acfg), log)
@@ -295,7 +322,7 @@ func main() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		pipeline.NewRetroScanner(gdb, feedManager, notifier, hub, cfg, log).Run(bgCtx)
+		pipeline.NewRetroScanner(gdb, feedManager, notifier, hub, cfg, log, registry).Run(bgCtx)
 	}()
 
 	wg.Add(1)
@@ -366,6 +393,8 @@ func main() {
 	dashHandler := handlers.NewDashboardHandler(gdb, authMiddleware, log)
 	emailsHandler := handlers.NewEmailsHandler(gdb, store)
 	actionsHandler := handlers.NewActionsHandler(gdb, store, registry, rspamd, log)
+	microsoftWebhook := enterprise.NewMicrosoftWebhookHandler(gdb, log, enterpriseMgr.Wake)
+	connectorStatusHandler := handlers.NewConnectorStatusHandler(gdb)
 	allowlistsHandler := handlers.NewAllowlistsHandler(gdb, authMiddleware, log)
 	settingsHandler := handlers.NewSettingsHandler(gdb, cfg, feedManager, feedManager, yaraScanner, notifier, vt, ipRep, settingsScanners, rspamd, clamav, accountMgr, makeOnEmail, registry, sessions, authMiddleware, log)
 	sseHandler := handlers.NewSSEHandler(hub)
@@ -388,6 +417,10 @@ func main() {
 	mux.HandleFunc("GET /login", authHandler.GetLogin)
 	mux.HandleFunc("POST /login", authHandler.PostLogin)
 	mux.HandleFunc("POST /logout", authMiddleware.Require(authHandler.PostLogout))
+	// Microsoft Graph validates and delivers notifications to these public endpoints.
+	// The handler durably queues authenticated subscription events before returning.
+	mux.Handle("POST /api/connectors/microsoft365/webhook", microsoftWebhook)
+	mux.Handle("POST /api/connectors/microsoft365/lifecycle", microsoftWebhook)
 
 	// Protected pages
 	mux.HandleFunc("GET /", authMiddleware.Require(dashHandler.GetDashboard))
@@ -409,6 +442,7 @@ func main() {
 	mux.HandleFunc("GET /api/whitelist", authMiddleware.Require(allowlistsHandler.ListWhitelist))
 	mux.HandleFunc("GET /api/blocklist", authMiddleware.Require(allowlistsHandler.ListBlocklist))
 	mux.HandleFunc("GET /api/export", authMiddleware.Require(emailsHandler.Export))
+	mux.HandleFunc("GET /api/connectors", authMiddleware.Require(connectorStatusHandler.List))
 
 	// API — mutating (CSRF required)
 	csrf := authMiddleware.CSRF
@@ -452,6 +486,26 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
+	listener, err := net.Listen("tcp", cfg.ListenAddr)
+	if err != nil {
+		log.Error("HTTP listener bind failed", "addr", cfg.ListenAddr, "err", err)
+		os.Exit(1)
+	}
+
+	// Bind the public listener before provider workers create Graph subscriptions.
+	// Microsoft validates notification URLs during subscription creation, so a
+	// bound listener avoids a predictable first-attempt validation race.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := enterpriseMgr.Start(bgCtx); err != nil {
+			log.Error("enterprise connector manager failed", "err", err)
+			return
+		}
+		<-bgCtx.Done()
+		enterpriseMgr.Wait()
+	}()
+
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -473,7 +527,7 @@ func main() {
 	}()
 
 	log.Info("HTTP server listening", "addr", cfg.ListenAddr)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if err := srv.Serve(listener); err != nil && err != http.ErrServerClosed {
 		log.Error("server error", "err", err)
 	}
 
@@ -658,6 +712,36 @@ func rotateEncryptedData(gdb *db.DB) error {
 		for i := range accounts {
 			if err := tx.Save(&accounts[i]).Error; err != nil {
 				return fmt.Errorf("re-encrypt account %q: %w", accounts[i].Name, err)
+			}
+		}
+
+		var oauth []db.OAuthCredential
+		if err := tx.Find(&oauth).Error; err != nil {
+			return fmt.Errorf("load encrypted oauth credentials: %w", err)
+		}
+		for i := range oauth {
+			if err := tx.Save(&oauth[i]).Error; err != nil {
+				return fmt.Errorf("re-encrypt oauth credential %d: %w", oauth[i].ConnectorID, err)
+			}
+		}
+
+		var cursors []db.SyncCursor
+		if err := tx.Find(&cursors).Error; err != nil {
+			return fmt.Errorf("load encrypted sync cursors: %w", err)
+		}
+		for i := range cursors {
+			if err := tx.Save(&cursors[i]).Error; err != nil {
+				return fmt.Errorf("re-encrypt sync cursor %d: %w", cursors[i].ID, err)
+			}
+		}
+
+		var subscriptions []db.ProviderSubscription
+		if err := tx.Find(&subscriptions).Error; err != nil {
+			return fmt.Errorf("load encrypted provider subscriptions: %w", err)
+		}
+		for i := range subscriptions {
+			if err := tx.Save(&subscriptions[i]).Error; err != nil {
+				return fmt.Errorf("re-encrypt provider subscription %d: %w", subscriptions[i].ID, err)
 			}
 		}
 

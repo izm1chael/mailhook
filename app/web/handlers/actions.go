@@ -10,20 +10,13 @@ import (
 	"time"
 
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/izm1chael/mailhook/auth"
+	"github.com/izm1chael/mailhook/connectors"
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/storage"
 )
-
-// IMAPActions is the per-account interface for IMAP mutations.
-type IMAPActions interface {
-	MoveToQuarantine(ctx context.Context, mailbox string, uid uint32) (uint32, string, error)
-	ReleaseToInbox(ctx context.Context, uid uint32) error
-	DeleteMessage(ctx context.Context, mailbox string, uid uint32) error
-	BulkReleaseToInbox(ctx context.Context, uids []uint32) error
-	BulkDeleteMessages(ctx context.Context, mailbox string, uids []uint32) error
-}
 
 // RspamdLearner can submit EML bytes to Rspamd's Bayes classifier.
 type RspamdLearner interface {
@@ -33,7 +26,7 @@ type RspamdLearner interface {
 
 // EmailProcessor re-runs the full pipeline on an existing EML.
 type EmailProcessor interface {
-	Process(ctx context.Context, accountName string, raw []byte, uid uint32, mailbox string)
+	ProcessMessage(context.Context, connectors.InboundMessage)
 }
 
 // ActionsHandler handles all state-changing operations on scan records.
@@ -66,17 +59,23 @@ func NewActionsHandler(
 // POST /api/release/{id}
 func (h *ActionsHandler) Release(w http.ResponseWriter, r *http.Request) {
 	h.withScan(w, r, func(scan *db.Scan) {
-		act, ok := h.registry.GetActions(scan.AccountName)
-		if !ok {
-			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown account"})
+		ref, err := h.refForScan(scan)
+		if err != nil {
+			respondJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		if err := act.ReleaseToInbox(r.Context(), scan.IMAPUID); err != nil {
+		act, ok := h.registry.GetActions(ref.RegistryKey())
+		if !ok {
+			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown connector"})
+			return
+		}
+		updatedRef, err := act.ReleaseToInbox(r.Context(), ref)
+		if err != nil {
 			h.log.Error("release failed", "scan_id", scan.ID, "err", err)
 			respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "release failed"})
 			return
 		}
-		if err := h.updateStatus(scan, db.StatusReleased, actorFromRequest(r)); err != nil {
+		if err := h.updateStatusWithRef(scan, db.StatusReleased, actorFromRequest(r), &updatedRef); err != nil {
 			h.log.Error("updateStatus failed after release", "scan_id", scan.ID, "err", err)
 			respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "status update failed"})
 			return
@@ -89,12 +88,18 @@ func (h *ActionsHandler) Release(w http.ResponseWriter, r *http.Request) {
 // POST /api/release-learn/{id}
 func (h *ActionsHandler) ReleaseAndLearn(w http.ResponseWriter, r *http.Request) {
 	h.withScan(w, r, func(scan *db.Scan) {
-		act, ok := h.registry.GetActions(scan.AccountName)
-		if !ok {
-			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown account"})
+		ref, err := h.refForScan(scan)
+		if err != nil {
+			respondJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		if err := act.ReleaseToInbox(r.Context(), scan.IMAPUID); err != nil {
+		act, ok := h.registry.GetActions(ref.RegistryKey())
+		if !ok {
+			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown connector"})
+			return
+		}
+		updatedRef, err := act.ReleaseToInbox(r.Context(), ref)
+		if err != nil {
 			h.log.Error("release failed", "scan_id", scan.ID, "err", err)
 			respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "release failed"})
 			return
@@ -105,7 +110,7 @@ func (h *ActionsHandler) ReleaseAndLearn(w http.ResponseWriter, r *http.Request)
 				h.log.Warn("learn ham failed", "scan_id", scan.ID, "err", lerr)
 			}
 		}
-		if err := h.updateStatus(scan, db.StatusLearnedHam, actorFromRequest(r)); err != nil {
+		if err := h.updateStatusWithRef(scan, db.StatusLearnedHam, actorFromRequest(r), &updatedRef); err != nil {
 			h.log.Error("updateStatus failed after release-learn", "scan_id", scan.ID, "err", err)
 			respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "status update failed"})
 			return
@@ -118,12 +123,17 @@ func (h *ActionsHandler) ReleaseAndLearn(w http.ResponseWriter, r *http.Request)
 // POST /api/delete/{id}
 func (h *ActionsHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	h.withScan(w, r, func(scan *db.Scan) {
-		act, ok := h.registry.GetActions(scan.AccountName)
-		if !ok {
-			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown account"})
+		ref, err := h.refForScan(scan)
+		if err != nil {
+			respondJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		if err := act.DeleteMessage(r.Context(), scan.IMAPMailbox, scan.IMAPUID); err != nil {
+		act, ok := h.registry.GetActions(ref.RegistryKey())
+		if !ok {
+			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown connector"})
+			return
+		}
+		if err := act.DeleteMessage(r.Context(), ref); err != nil {
 			h.log.Error("delete failed", "scan_id", scan.ID, "err", err)
 			respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "delete failed"})
 			return
@@ -142,41 +152,24 @@ func (h *ActionsHandler) Delete(w http.ResponseWriter, r *http.Request) {
 // POST /api/quarantine/{id}
 func (h *ActionsHandler) Quarantine(w http.ResponseWriter, r *http.Request) {
 	h.withScan(w, r, func(scan *db.Scan) {
-		act, ok := h.registry.GetActions(scan.AccountName)
-		if !ok {
-			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown account"})
+		ref, err := h.refForScan(scan)
+		if err != nil {
+			respondJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		newUID, newMailbox, err := act.MoveToQuarantine(r.Context(), scan.IMAPMailbox, scan.IMAPUID)
+		act, ok := h.registry.GetActions(ref.RegistryKey())
+		if !ok {
+			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown connector"})
+			return
+		}
+		updatedRef, err := act.MoveToQuarantine(r.Context(), ref)
 		if err != nil {
 			h.log.Error("quarantine failed", "scan_id", scan.ID, "err", err)
 			respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "quarantine failed"})
 			return
 		}
 		actor := actorFromRequest(r)
-		now := time.Now()
-		if writeErr := h.gdb.Write(func(tx *gorm.DB) error {
-			updates := map[string]interface{}{
-				"status":       db.StatusQuarantined,
-				"actioned_by":  actor,
-				"actioned_at":  now,
-				"imap_mailbox": newMailbox,
-			}
-			if newUID > 0 {
-				updates["imap_uid"] = newUID
-				updates["account_uid"] = db.MakeAccountUID(scan.AccountName, newMailbox, newUID)
-			}
-			if err := tx.Model(scan).Updates(updates).Error; err != nil {
-				return err
-			}
-			return tx.Create(&db.AuditLog{
-				ScanID:    scan.ID,
-				Action:    db.ActionQuarantine,
-				Actor:     actor,
-				Note:      "user-triggered quarantine",
-				CreatedAt: now,
-			}).Error
-		}); writeErr != nil {
+		if writeErr := h.updateStatusWithRef(scan, db.StatusQuarantined, actor, &updatedRef); writeErr != nil {
 			h.log.Error("updateStatus failed after quarantine", "scan_id", scan.ID, "err", writeErr)
 			respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "status update failed"})
 			return
@@ -220,7 +213,12 @@ func (h *ActionsHandler) Rescan(w http.ResponseWriter, r *http.Request) {
 			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "no EML stored for this scan"})
 			return
 		}
-		proc, ok := h.registry.GetProcessor(scan.AccountName)
+		ref, refErr := h.refForScan(scan)
+		if refErr != nil {
+			respondJSON(w, http.StatusBadRequest, map[string]string{"error": refErr.Error()})
+			return
+		}
+		proc, ok := h.registry.GetProcessor(ref.RegistryKey())
 		if !ok {
 			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "no pipeline for account"})
 			return
@@ -242,8 +240,83 @@ func (h *ActionsHandler) Rescan(w http.ResponseWriter, r *http.Request) {
 		// context.WithoutCancel inherits values (trace IDs) from the request but is not cancelled
 		// when the HTTP response is written — without this, r.Context() would cancel immediately
 		// and abort the scan before it does any work.
-		go proc.Process(context.WithoutCancel(r.Context()), scan.AccountName, raw, scan.IMAPUID, scan.IMAPMailbox)
+		go proc.ProcessMessage(context.WithoutCancel(r.Context()), connectors.InboundMessage{Ref: ref, Raw: raw})
 		respondJSON(w, http.StatusAccepted, map[string]string{"status": "rescan_queued"})
+	})
+}
+
+func (h *ActionsHandler) refForScan(scan *db.Scan) (connectors.MessageRef, error) {
+	provider := scan.Provider
+	if provider == "" {
+		provider = connectors.ProviderIMAP
+	}
+	externalID := scan.ProviderMessageID
+	folderID := scan.ProviderFolderID
+	if provider == connectors.ProviderIMAP {
+		if externalID == "" {
+			externalID = fmt.Sprintf("%d", scan.IMAPUID)
+		}
+		if folderID == "" {
+			folderID = scan.IMAPMailbox
+		}
+		return connectors.MessageRef{OrganizationID: scan.OrganizationID, ConnectorID: scan.ConnectorID, MailboxID: scan.MailboxID, Provider: provider, AccountName: scan.AccountName, FolderID: folderID, ExternalID: externalID, LegacyUID: scan.IMAPUID}, nil
+	}
+	var mailbox db.ManagedMailbox
+	if scan.MailboxID == 0 || h.gdb.First(&mailbox, scan.MailboxID).Error != nil {
+		return connectors.MessageRef{}, fmt.Errorf("managed mailbox not found")
+	}
+	if externalID == "" {
+		return connectors.MessageRef{}, fmt.Errorf("provider message id is missing")
+	}
+	return connectors.MessageRef{OrganizationID: scan.OrganizationID, ConnectorID: scan.ConnectorID, MailboxID: scan.MailboxID, Provider: provider, AccountName: scan.AccountName, MailboxAddress: mailbox.ExternalID, FolderID: folderID, InboxFolderID: mailbox.InboxFolderID, QuarantineFolderID: mailbox.QuarantineFolderID, ExternalID: externalID}, nil
+}
+
+func (h *ActionsHandler) updateStatusWithRef(scan *db.Scan, status, actor string, ref *connectors.MessageRef) error {
+	now := time.Now()
+	return h.gdb.Write(func(tx *gorm.DB) error {
+		updates := map[string]interface{}{"status": status, "actioned_by": actor, "actioned_at": now}
+		if ref != nil {
+			updates["provider_message_id"] = ref.ExternalID
+			updates["provider_folder_id"] = ref.FolderID
+			updates["account_uid"] = ref.DedupKey()
+			if ref.Provider == connectors.ProviderIMAP {
+				updates["imap_mailbox"] = ref.FolderID
+				if ref.LegacyUID > 0 {
+					updates["imap_uid"] = ref.LegacyUID
+				}
+			}
+		}
+		if err := tx.Model(scan).Updates(updates).Error; err != nil {
+			return err
+		}
+		// Graph requests use immutable IDs, but a provider move may still surface as
+		// a created delta event. Mark the returned identity complete before returning
+		// so an analyst release is not immediately ingested and re-quarantined.
+		if ref != nil && ref.Provider != connectors.ProviderIMAP &&
+			(status == db.StatusReleased || status == db.StatusLearnedHam) &&
+			ref.ConnectorID != 0 && ref.MailboxID != 0 && ref.ExternalID != "" {
+			receipt := db.MessageReceipt{
+				ConnectorID:       ref.ConnectorID,
+				MailboxID:         ref.MailboxID,
+				ProviderMessageID: ref.ExternalID,
+				ScanID:            scan.ID,
+				Status:            "completed",
+				Attempts:          1,
+				FirstSeenAt:       now,
+				LastSeenAt:        now,
+				CompletedAt:       &now,
+			}
+			if err := tx.Clauses(clause.OnConflict{
+				Columns: []clause.Column{{Name: "connector_id"}, {Name: "mailbox_id"}, {Name: "provider_message_id"}},
+				DoUpdates: clause.Assignments(map[string]any{
+					"scan_id": scan.ID, "status": "completed", "last_error": "",
+					"last_seen_at": now, "completed_at": now,
+				}),
+			}).Create(&receipt).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Create(&db.AuditLog{ScanID: scan.ID, Action: status, Actor: actor, CreatedAt: now}).Error
 	})
 }
 
@@ -264,22 +337,7 @@ func (h *ActionsHandler) withScan(w http.ResponseWriter, r *http.Request, fn fun
 // updateStatus persists the new lifecycle status and records an audit log entry.
 // Returns any DB error so callers can detect DB inconsistency after a successful IMAP action.
 func (h *ActionsHandler) updateStatus(scan *db.Scan, status, actor string) error {
-	now := time.Now()
-	return h.gdb.Write(func(tx *gorm.DB) error {
-		if err := tx.Model(scan).Updates(map[string]interface{}{
-			"status":      status,
-			"actioned_by": actor,
-			"actioned_at": now,
-		}).Error; err != nil {
-			return err
-		}
-		return tx.Create(&db.AuditLog{
-			ScanID:    scan.ID,
-			Action:    status,
-			Actor:     actor,
-			CreatedAt: now,
-		}).Error
-	})
+	return h.updateStatusWithRef(scan, status, actor, nil)
 }
 
 // updateStatus is a tx-scoped helper used by BulkAction to mutate status inside an existing write lock.
@@ -318,7 +376,7 @@ func (h *ActionsHandler) BulkAction(w http.ResponseWriter, r *http.Request) {
 		Action string `json:"action"`
 		IDs    []uint `json:"ids"`
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 8<<10) // 8 KB — plenty for 200 IDs
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
@@ -327,174 +385,91 @@ func (h *ActionsHandler) BulkAction(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "ids must be 1–200", http.StatusBadRequest)
 		return
 	}
+	if req.Action != "release" && req.Action != "delete" && req.Action != "learn-spam" {
+		http.Error(w, "unknown action", http.StatusBadRequest)
+		return
+	}
 	actor := actorFromRequest(r)
-	failed := 0
-	var errs []string
-
-	// imapSem limits concurrent IMAP sessions (one per account group, not per message).
-	const imapConcurrency = 5
-	imapSem := make(chan struct{}, imapConcurrency)
-	outcomes := make(chan imapOutcome, len(req.IDs))
+	type result struct {
+		id  uint
+		err error
+	}
+	jobs := make(chan uint)
+	results := make(chan result, len(req.IDs))
 	var wg sync.WaitGroup
-
-	// scansByAccount groups loaded scan rows by account name for bulk IMAP batching.
-	type scanGroup struct {
-		act   IMAPActions
-		scans []db.Scan
-	}
-	accountGroups := make(map[string]*scanGroup)
-
-	// mailboxGroups groups delete targets by (account, mailbox) pair.
-	type mailboxKey struct{ account, mailbox string }
-	mailboxGroups := make(map[mailboxKey]*scanGroup)
-
-	for _, id := range req.IDs {
-		var scan db.Scan
-		if err := h.gdb.First(&scan, id).Error; err != nil {
-			failed++
-			errs = append(errs, fmt.Sprintf("id %d not found", id))
-			continue
-		}
-		switch req.Action {
-		case "release":
-			act, ok := h.registry.GetActions(scan.AccountName)
-			if !ok {
-				failed++
-				errs = append(errs, fmt.Sprintf("id %d: unknown account %q", id, scan.AccountName))
-				continue
-			}
-			g, exists := accountGroups[scan.AccountName]
-			if !exists {
-				g = &scanGroup{act: act}
-				accountGroups[scan.AccountName] = g
-			}
-			g.scans = append(g.scans, scan)
-
-		case "delete":
-			act, ok := h.registry.GetActions(scan.AccountName)
-			if !ok {
-				failed++
-				errs = append(errs, fmt.Sprintf("id %d: unknown account %q", id, scan.AccountName))
-				continue
-			}
-			key := mailboxKey{scan.AccountName, scan.IMAPMailbox}
-			g, exists := mailboxGroups[key]
-			if !exists {
-				g = &scanGroup{act: act}
-				mailboxGroups[key] = g
-			}
-			g.scans = append(g.scans, scan)
-
-		case "learn-spam":
-			if scan.EMLPath == "" {
-				failed++
-				errs = append(errs, fmt.Sprintf("id %d: no EML stored", id))
-				continue
-			}
-			raw, err := h.store.Read(scan.EMLPath)
-			if err != nil {
-				failed++
-				errs = append(errs, fmt.Sprintf("id %d: read EML: %v", id, err))
-				continue
-			}
-			// Best-effort Rspamd training — status update proceeds even if Rspamd is down.
-			if lerr := h.rspamd.LearnSpam(r.Context(), raw); lerr != nil {
-				h.log.Warn("bulk learn-spam rspamd failed", "scan_id", scan.ID, "err", lerr)
-			}
-			if err := h.gdb.Write(func(tx *gorm.DB) error {
-				return updateStatus(tx, &scan, db.StatusLearnedSpam, actor, "bulk learn spam")
-			}); err != nil {
-				failed++
-				errs = append(errs, fmt.Sprintf("id %d: %v", id, err))
-				continue
-			}
-			outcomes <- imapOutcome{id: scan.ID, action: "learn-spam"}
-
-		default:
-			http.Error(w, "unknown action", http.StatusBadRequest)
-			return
-		}
-	}
-
-	// Dispatch one goroutine per account-group for release (amortizes TLS+LOGIN).
-	for _, g := range accountGroups {
-		gCopy := g
+	for i := 0; i < 5; i++ {
 		wg.Add(1)
-		imapSem <- struct{}{}
-		go func() { // #nosec G118 -- async bulk action outlives the HTTP request; uses its own timeout context
-			defer func() { <-imapSem; wg.Done() }()
-			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-			defer cancel()
-			uids := make([]uint32, len(gCopy.scans))
-			for i, s := range gCopy.scans {
-				uids[i] = s.IMAPUID
-			}
-			if err := gCopy.act.BulkReleaseToInbox(ctx, uids); err != nil {
-				h.log.Warn("bulk release IMAP failed", "account", gCopy.scans[0].AccountName, "err", err)
-				for _, s := range gCopy.scans {
-					outcomes <- imapOutcome{id: s.ID, action: "release", err: err}
+		go func() {
+			defer wg.Done()
+			for id := range jobs {
+				var scan db.Scan
+				if err := h.gdb.First(&scan, id).Error; err != nil {
+					results <- result{id, fmt.Errorf("not found")}
+					continue
 				}
-				return
-			}
-			for i := range gCopy.scans {
-				s := gCopy.scans[i]
-				h.gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
-					return updateStatus(tx, &s, db.StatusReleased, actor, "bulk release")
-				})
-				outcomes <- imapOutcome{id: s.ID, action: "release"}
+				if req.Action == "learn-spam" {
+					if scan.EMLPath == "" {
+						results <- result{id, fmt.Errorf("no EML stored")}
+						continue
+					}
+					raw, err := h.store.Read(scan.EMLPath)
+					if err != nil {
+						results <- result{id, err}
+						continue
+					}
+					if err := h.rspamd.LearnSpam(context.Background(), raw); err != nil {
+						h.log.Warn("bulk learn-spam failed", "scan_id", id, "err", err)
+					}
+					results <- result{id, h.updateStatus(&scan, db.StatusLearnedSpam, actor)}
+					continue
+				}
+				ref, err := h.refForScan(&scan)
+				if err != nil {
+					results <- result{id, err}
+					continue
+				}
+				act, ok := h.registry.GetActions(ref.RegistryKey())
+				if !ok {
+					results <- result{id, fmt.Errorf("unknown connector")}
+					continue
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+				if req.Action == "release" {
+					var updated connectors.MessageRef
+					updated, err = act.ReleaseToInbox(ctx, ref)
+					if err == nil {
+						err = h.updateStatusWithRef(&scan, db.StatusReleased, actor, &updated)
+					}
+				} else {
+					err = act.DeleteMessage(ctx, ref)
+					if err == nil {
+						err = h.updateStatus(&scan, db.StatusDeleted, actor)
+					}
+				}
+				cancel()
+				results <- result{id, err}
 			}
 		}()
 	}
-
-	// Dispatch one goroutine per account+mailbox group for delete.
-	for key, g := range mailboxGroups {
-		gCopy := g
-		mailbox := key.mailbox
-		wg.Add(1)
-		imapSem <- struct{}{}
-		go func() { // #nosec G118 -- async bulk action outlives the HTTP request; uses its own timeout context
-			defer func() { <-imapSem; wg.Done() }()
-			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-			defer cancel()
-			uids := make([]uint32, len(gCopy.scans))
-			for i, s := range gCopy.scans {
-				uids[i] = s.IMAPUID
-			}
-			if err := gCopy.act.BulkDeleteMessages(ctx, mailbox, uids); err != nil {
-				h.log.Warn("bulk delete IMAP failed", "mailbox", mailbox, "err", err)
-				for _, s := range gCopy.scans {
-					outcomes <- imapOutcome{id: s.ID, action: "delete", err: err}
-				}
-				return
-			}
-			for i := range gCopy.scans {
-				s := gCopy.scans[i]
-				h.gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
-					return updateStatus(tx, &s, db.StatusDeleted, actor, "bulk delete")
-				})
-				outcomes <- imapOutcome{id: s.ID, action: "delete"}
-			}
-		}()
-	}
-
-	// Wait for all IMAP goroutines to finish before tallying results.
-	wg.Wait()
-	close(outcomes)
-
-	succeeded := 0
-	for o := range outcomes {
-		if o.err != nil {
+	go func() {
+		for _, id := range req.IDs {
+			jobs <- id
+		}
+		close(jobs)
+		wg.Wait()
+		close(results)
+	}()
+	succeeded, failed := 0, 0
+	var errs []string
+	for out := range results {
+		if out.err != nil {
 			failed++
-			errs = append(errs, fmt.Sprintf("id %d %s: %v", o.id, o.action, o.err))
+			errs = append(errs, fmt.Sprintf("id %d: %v", out.id, out.err))
 		} else {
 			succeeded++
 		}
 	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{ // nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
-		"succeeded": succeeded, "failed": failed, "errors": errs,
-	}) //nolint:errcheck
+	respondJSON(w, http.StatusOK, map[string]interface{}{"succeeded": succeeded, "failed": failed, "errors": errs})
 }
 
 // actorFromRequest extracts the authenticated username from the request context.

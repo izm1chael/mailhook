@@ -1,3 +1,5 @@
+# IMAP is optional. Leave accounts empty for a Microsoft 365 API-only deployment.
+# Microsoft 365 provisioning uses MAILHOOK_M365_* environment variables.
 accounts:
   - name: primary
     host: mail.example.com

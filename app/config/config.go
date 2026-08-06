@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	netmail "net/mail"
 	"net/url"
 	"os"
 	"strconv"
@@ -124,6 +125,20 @@ type Config struct {
 	ONNXBERTThreshold float64
 	ONNXDGAThreshold  float64
 
+	// Enterprise provider connectors. Microsoft 365 is seeded from environment
+	// variables for the first corporate pilot; credentials are then encrypted in DB.
+	PublicBaseURL          string
+	EnterpriseSyncInterval time.Duration
+	M365Enabled            bool
+	M365OrganizationSlug   string
+	M365OrganizationName   string
+	M365ConnectorName      string
+	M365TenantID           string
+	M365ClientID           string
+	M365ClientSecret       string
+	M365Mailboxes          []string
+	M365InitialLookback    time.Duration
+
 	// Email authentication
 	// TrustedAuthservID is the authserv-id whose Authentication-Results headers
 	// are trusted. If empty, all Authentication-Results headers are accepted
@@ -171,6 +186,19 @@ func Load() (*Config, error) {
 		LogFormat:           getEnv("MAILHOOK_LOG_FORMAT", "json"),
 	}
 
+	cfg.PublicBaseURL = strings.TrimRight(getEnv("MAILHOOK_PUBLIC_BASE_URL", ""), "/")
+	cfg.M365OrganizationSlug = getEnv("MAILHOOK_M365_ORGANIZATION_SLUG", "default")
+	cfg.M365OrganizationName = getEnv("MAILHOOK_M365_ORGANIZATION_NAME", "Default Organization")
+	cfg.M365ConnectorName = getEnv("MAILHOOK_M365_CONNECTOR_NAME", "Microsoft 365")
+	cfg.M365TenantID = getEnv("MAILHOOK_M365_TENANT_ID", "")
+	cfg.M365ClientID = getEnv("MAILHOOK_M365_CLIENT_ID", "")
+	cfg.M365ClientSecret = getEnv("MAILHOOK_M365_CLIENT_SECRET", "")
+	for _, mailbox := range strings.Split(getEnv("MAILHOOK_M365_MAILBOXES", ""), ",") {
+		if mailbox = strings.TrimSpace(mailbox); mailbox != "" {
+			cfg.M365Mailboxes = append(cfg.M365Mailboxes, mailbox)
+		}
+	}
+
 	var parseErr error
 	if cfg.SpamScore, parseErr = getEnvFloat("MAILHOOK_SPAM_SCORE", 5.0); parseErr != nil {
 		return nil, parseErr
@@ -206,6 +234,15 @@ func Load() (*Config, error) {
 		return nil, parseErr
 	}
 	if cfg.RedactWebhookPII, parseErr = getEnvBool("MAILHOOK_REDACT_WEBHOOK_PII", true); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.M365Enabled, parseErr = getEnvBool("MAILHOOK_M365_ENABLED", false); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.EnterpriseSyncInterval, parseErr = getEnvDuration("MAILHOOK_ENTERPRISE_SYNC_INTERVAL", time.Minute); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.M365InitialLookback, parseErr = getEnvDuration("MAILHOOK_M365_INITIAL_LOOKBACK", 15*time.Minute); parseErr != nil {
 		return nil, parseErr
 	}
 	cfg.DBEncryptionKey = getEnv("MAILHOOK_DB_ENCRYPTION_KEY", "")
@@ -403,6 +440,33 @@ func (c *Config) validate() error {
 	}
 	if len(c.CSRFSecret) < 32 {
 		return fmt.Errorf("MAILHOOK_CSRF_SECRET must be at least 32 characters; generate with: openssl rand -hex 32")
+	}
+
+	if c.M365Enabled {
+		if c.M365TenantID == "" || c.M365ClientID == "" || c.M365ClientSecret == "" {
+			return fmt.Errorf("Microsoft 365 connector requires MAILHOOK_M365_TENANT_ID, MAILHOOK_M365_CLIENT_ID and MAILHOOK_M365_CLIENT_SECRET")
+		}
+		if len(c.M365Mailboxes) == 0 {
+			return fmt.Errorf("Microsoft 365 connector requires MAILHOOK_M365_MAILBOXES")
+		}
+		for _, mailbox := range c.M365Mailboxes {
+			parsed, err := netmail.ParseAddress(mailbox)
+			if err != nil || !strings.EqualFold(parsed.Address, mailbox) {
+				return fmt.Errorf("MAILHOOK_M365_MAILBOXES contains invalid mailbox address %q", mailbox)
+			}
+		}
+		if c.M365InitialLookback <= 0 || c.M365InitialLookback > 30*24*time.Hour {
+			return fmt.Errorf("MAILHOOK_M365_INITIAL_LOOKBACK must be greater than zero and no more than 30d")
+		}
+		if c.PublicBaseURL != "" {
+			u, err := url.Parse(c.PublicBaseURL)
+			if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+				return fmt.Errorf("MAILHOOK_PUBLIC_BASE_URL must be an absolute HTTPS origin without credentials, path, query, or fragment")
+			}
+		}
+		if c.EnterpriseSyncInterval < 15*time.Second {
+			return fmt.Errorf("MAILHOOK_ENTERPRISE_SYNC_INTERVAL must be at least 15s")
+		}
 	}
 
 	return nil

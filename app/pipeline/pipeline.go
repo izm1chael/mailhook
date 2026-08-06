@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/izm1chael/mailhook/config"
+	"github.com/izm1chael/mailhook/connectors"
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/metrics"
 	"github.com/izm1chael/mailhook/storage"
@@ -24,14 +25,14 @@ import (
 // but is bounded by the stage-specific limit to prevent a slow service from
 // blocking the whole pipeline.
 var stageTimeouts = map[string]time.Duration{
-	"rspamd":       2 * time.Second,
-	"clamav":       5 * time.Second,
-	"yara":         5 * time.Second,
-	"urlcheck":     500 * time.Millisecond,
-	"urlunshorten": 20 * time.Second,
-	"nrdcheck":     15 * time.Second,
-	"ipreputation":    2 * time.Second,
-	"virustotal":      3 * time.Second,
+	"rspamd":           2 * time.Second,
+	"clamav":           5 * time.Second,
+	"yara":             5 * time.Second,
+	"urlcheck":         500 * time.Millisecond,
+	"urlunshorten":     20 * time.Second,
+	"nrdcheck":         15 * time.Second,
+	"ipreputation":     2 * time.Second,
+	"virustotal":       3 * time.Second,
 	"htmlsmuggling":    500 * time.Millisecond,
 	"hiddentextdetect": 500 * time.Millisecond,
 	"malwarebazaar":    500 * time.Millisecond,
@@ -44,16 +45,7 @@ type Scanner interface {
 	Scan(ctx context.Context, email *Email) ScanResult
 }
 
-// IMAPActions is the interface the pipeline uses to move/delete messages.
-type IMAPActions interface {
-	// MoveToQuarantine returns the new UID assigned in the quarantine folder
-	// (from the COPYUID response) and the quarantine folder name so callers
-	// can persist them in the scan record (F-056).
-	MoveToQuarantine(ctx context.Context, mailbox string, uid uint32) (uint32, string, error)
-	ReleaseToInbox(ctx context.Context, uid uint32) error
-	DeleteMessage(ctx context.Context, mailbox string, uid uint32) error
-	FlagMessage(ctx context.Context, mailbox string, uid uint32) error
-}
+// Message actions are provider-neutral; IMAP and Graph implementations satisfy connectors.Actions.
 
 // Notifier sends push notifications.
 type Notifier interface {
@@ -72,7 +64,7 @@ type Pipeline struct {
 	scanners  []Scanner
 	store     *storage.Store
 	gdb       *db.DB
-	actions   IMAPActions
+	actions   connectors.Actions
 	hub       SSEBroadcaster
 	notifier  Notifier
 	cfg       *config.Config
@@ -86,7 +78,7 @@ func New(
 	scanners []Scanner,
 	store *storage.Store,
 	gdb *db.DB,
-	actions IMAPActions,
+	actions connectors.Actions,
 	hub SSEBroadcaster,
 	notifier Notifier,
 	cfg *config.Config,
@@ -113,19 +105,38 @@ func New(
 	}
 }
 
-// Process handles one email end-to-end. Designed to be called as a goroutine.
+// Process handles one legacy IMAP email end-to-end.
 func (p *Pipeline) Process(ctx context.Context, accountName string, raw []byte, uid uint32, mailbox string) {
-	p.process(ctx, accountName, raw, uid, mailbox, db.SourceLive)
+	ref := connectors.MessageRef{Provider: connectors.ProviderIMAP, AccountName: accountName, FolderID: mailbox, ExternalID: fmt.Sprintf("%d", uid), LegacyUID: uid}
+	p.ProcessMessage(ctx, connectors.InboundMessage{Ref: ref, Raw: raw})
 }
 
-// ProcessBackfill is like Process but skips all IMAP actions (no quarantine, no delete,
-// no flag, no \Seen mark). The scan record is stored with source="backfill" and
-// status="INBOX" so the user can review and act manually from the web UI.
+// ProcessBackfill retains the legacy IMAP backfill API.
 func (p *Pipeline) ProcessBackfill(ctx context.Context, accountName string, raw []byte, uid uint32, mailbox string) {
-	p.process(ctx, accountName, raw, uid, mailbox, db.SourceBackfill)
+	ref := connectors.MessageRef{Provider: connectors.ProviderIMAP, AccountName: accountName, FolderID: mailbox, ExternalID: fmt.Sprintf("%d", uid), LegacyUID: uid}
+	p.ProcessMessageBackfill(ctx, connectors.InboundMessage{Ref: ref, Raw: raw, Source: db.SourceBackfill})
 }
 
-func (p *Pipeline) process(ctx context.Context, accountName string, raw []byte, uid uint32, mailbox, source string) {
+// ProcessMessage handles a provider-neutral message from IMAP, Microsoft 365,
+// Gmail, or a future connector.
+func (p *Pipeline) ProcessMessage(ctx context.Context, message connectors.InboundMessage) {
+	p.process(ctx, message, db.SourceLive)
+}
+
+// ProcessMessageBackfill records findings without provider mutations.
+func (p *Pipeline) ProcessMessageBackfill(ctx context.Context, message connectors.InboundMessage) {
+	p.process(ctx, message, db.SourceBackfill)
+}
+
+func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessage, source string) {
+	ref := message.Ref
+	raw := message.Raw
+	accountName := ref.AccountName
+	if accountName == "" {
+		accountName = ref.RegistryKey()
+	}
+	uid := ref.LegacyUID
+	mailbox := ref.FolderID
 	// Top-level panic recovery: Parse() runs attacker-controlled bytes through
 	// image.Decode, gozxing QR, and goquery — any of which can panic on a crafted
 	// message. Without this, a single malicious email crashes the daemon.
@@ -142,18 +153,24 @@ func (p *Pipeline) process(ctx context.Context, accountName string, raw []byte, 
 				status = db.StatusInbox
 			}
 			rec := &db.Scan{
-				AccountName:   accountName,
-				AccountUID:    db.MakeAccountUID(accountName, mailbox, uid),
-				IMAPMailbox:   mailbox,
-				IMAPUID:       uid,
-				Verdict:       db.VerdictSuspicious,
-				VerdictReason: fmt.Sprintf("process panic: %v", r),
-				Confidence:    1.0,
-				Status:        status,
-				Source:        source,
-				ActionedBy:    "auto",
-				CreatedAt:     now,
-				ActionedAt:    &now,
+				OrganizationID:    ref.OrganizationID,
+				ConnectorID:       ref.ConnectorID,
+				MailboxID:         ref.MailboxID,
+				Provider:          ref.Provider,
+				ProviderMessageID: ref.ExternalID,
+				ProviderFolderID:  ref.FolderID,
+				AccountName:       accountName,
+				AccountUID:        ref.DedupKey(),
+				IMAPMailbox:       mailbox,
+				IMAPUID:           uid,
+				Verdict:           db.VerdictSuspicious,
+				VerdictReason:     fmt.Sprintf("process panic: %v", r),
+				Confidence:        1.0,
+				Status:            status,
+				Source:            source,
+				ActionedBy:        "auto",
+				CreatedAt:         now,
+				ActionedAt:        &now,
 			}
 			if err := p.gdb.Write(func(tx *gorm.DB) error { return tx.Create(rec).Error }); err != nil {
 				p.log.Error("panic recovery: scan record create failed", "err", err)
@@ -165,18 +182,18 @@ func (p *Pipeline) process(ctx context.Context, accountName string, raw []byte, 
 			// Use a fresh context: the original ctx may be expired after a panic.
 			imapCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			qUID, qMailbox, imapErr := p.takeIMAPAction(imapCtx, "quarantine", mailbox, uid)
+			updatedRef, imapErr := p.takeMessageAction(imapCtx, "quarantine", ref)
 			if imapErr != nil {
-				p.log.Error("panic recovery: imap quarantine failed — message left in inbox",
+				p.log.Error("panic recovery: provider quarantine failed — message left in inbox",
 					"uid", uid, "account", accountName, "err", imapErr)
 				p.gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
 					tx.Model(rec).Update("status", db.StatusInbox)
-					tx.Create(&db.AuditLog{ScanID: rec.ID, Action: "IMAP_FAIL", Actor: "auto",
+					tx.Create(&db.AuditLog{ScanID: rec.ID, Action: "PROVIDER_FAIL", Actor: "auto",
 						Note: fmt.Sprintf("panic-recovery quarantine failed: %v", imapErr)})
 					return nil
 				})
 			} else {
-				p.auditQuarantineDesync(rec, p.log, p.updateQuarantineUID(rec, accountName, qUID, qMailbox))
+				p.auditQuarantineDesync(rec, p.log, p.updateMessageRef(rec, updatedRef))
 			}
 		}
 	}()
@@ -196,7 +213,7 @@ func (p *Pipeline) process(ctx context.Context, accountName string, raw []byte, 
 	// Scoped logger carries identity fields for every log line in this email's lifecycle.
 	log := p.log.With("account", accountName, "uid", uid, "mailbox", mailbox)
 
-	email, err := Parse(raw, accountName, uid, mailbox, int64(p.cfg.MaxEmailSizeMB)*1024*1024, p.cfg.TrustedAuthservID)
+	email, err := ParseMessage(raw, ref, int64(p.cfg.MaxEmailSizeMB)*1024*1024, p.cfg.TrustedAuthservID)
 	if err != nil {
 		log.Error("email parse failed — quarantining unparseable message", "err", err)
 		metrics.ScansTotal.WithLabelValues(db.VerdictSuspicious).Inc()
@@ -206,18 +223,24 @@ func (p *Pipeline) process(ctx context.Context, accountName string, raw []byte, 
 			parseStatus = db.StatusInbox
 		}
 		rec := &db.Scan{
-			AccountName:   accountName,
-			AccountUID:    db.MakeAccountUID(accountName, mailbox, uid),
-			IMAPMailbox:   mailbox,
-			IMAPUID:       uid,
-			Verdict:       db.VerdictSuspicious,
-			VerdictReason: fmt.Sprintf("unparseable message: %v", err),
-			Confidence:    1.0,
-			Status:        parseStatus,
-			Source:        source,
-			ActionedBy:    "auto",
-			CreatedAt:     now,
-			ActionedAt:    &now,
+			OrganizationID:    ref.OrganizationID,
+			ConnectorID:       ref.ConnectorID,
+			MailboxID:         ref.MailboxID,
+			Provider:          ref.Provider,
+			ProviderMessageID: ref.ExternalID,
+			ProviderFolderID:  ref.FolderID,
+			AccountName:       accountName,
+			AccountUID:        ref.DedupKey(),
+			IMAPMailbox:       mailbox,
+			IMAPUID:           uid,
+			Verdict:           db.VerdictSuspicious,
+			VerdictReason:     fmt.Sprintf("unparseable message: %v", err),
+			Confidence:        1.0,
+			Status:            parseStatus,
+			Source:            source,
+			ActionedBy:        "auto",
+			CreatedAt:         now,
+			ActionedAt:        &now,
 		}
 		if dbErr := p.gdb.Write(func(tx *gorm.DB) error { return tx.Create(rec).Error }); dbErr != nil {
 			log.Error("parse-failure scan record create failed", "err", dbErr)
@@ -226,17 +249,17 @@ func (p *Pipeline) process(ctx context.Context, accountName string, raw []byte, 
 		if isBackfill {
 			return
 		}
-		qUID, qMailbox, imapErr := p.takeIMAPAction(ctx, "quarantine", mailbox, uid)
+		updatedRef, imapErr := p.takeMessageAction(ctx, "quarantine", ref)
 		if imapErr != nil {
-			log.Error("parse-failure imap quarantine failed", "err", imapErr)
+			log.Error("parse-failure provider quarantine failed", "err", imapErr)
 			p.gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
 				tx.Model(rec).Update("status", db.StatusInbox)
-				tx.Create(&db.AuditLog{ScanID: rec.ID, Action: "IMAP_FAIL", Actor: "auto",
+				tx.Create(&db.AuditLog{ScanID: rec.ID, Action: "PROVIDER_FAIL", Actor: "auto",
 					Note: fmt.Sprintf("parse-failure quarantine failed: %v", imapErr)})
 				return nil
 			})
 		} else {
-			p.auditQuarantineDesync(rec, log, p.updateQuarantineUID(rec, accountName, qUID, qMailbox))
+			p.auditQuarantineDesync(rec, log, p.updateMessageRef(rec, updatedRef))
 		}
 		return
 	}
@@ -246,32 +269,32 @@ func (p *Pipeline) process(ctx context.Context, accountName string, raw []byte, 
 	// by a whitelist entry. Immediate quarantine without scanning.
 	if bl := p.matchBlocklist(email); bl != nil {
 		vd := decided("quarantine", "SPAM", "blocklisted: "+bl.Entry, 1.0, nil)
-		emlPath, _ := p.store.Write(accountName, email.MessageID, email.IMAPUID, raw)
+		emlPath, _ := p.store.WriteKey(accountName, email.MessageID, ref.DedupKey(), raw)
 		rec := p.buildScanRecord(email, vd, emlPath)
 		rec.Source = source
 		if isBackfill {
 			rec.Status = db.StatusInbox
 		}
 		if err := p.gdb.Write(func(tx *gorm.DB) error { return tx.Create(rec).Error }); err != nil {
-			log.Error("blocklist scan record create failed — skipping IMAP action", "err", err)
+			log.Error("blocklist scan record create failed — skipping provider action", "err", err)
 			return
 		}
 		if !isBackfill {
-			qUID, qMailbox, imapErr := p.takeIMAPAction(ctx, "quarantine", mailbox, uid)
+			updatedRef, imapErr := p.takeMessageAction(ctx, "quarantine", ref)
 			if imapErr != nil {
-				log.Error("imap action failed after retries — reverting scan status", "decision", "quarantine", "err", imapErr)
+				log.Error("provider action failed after retries — reverting scan status", "decision", "quarantine", "err", imapErr)
 				p.gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
 					tx.Model(rec).Update("status", db.StatusInbox)
 					tx.Create(&db.AuditLog{
 						ScanID: rec.ID,
-						Action: "IMAP_FAIL",
+						Action: "PROVIDER_FAIL",
 						Actor:  "auto",
-						Note:   fmt.Sprintf("imap quarantine failed: %v", imapErr),
+						Note:   fmt.Sprintf("provider quarantine failed: %v", imapErr),
 					})
 					return nil
 				})
 			} else {
-				p.updateQuarantineUID(rec, email.AccountName, qUID, qMailbox)
+				p.updateMessageRef(rec, updatedRef)
 			}
 		}
 		metrics.ScansTotal.WithLabelValues("SPAM").Inc()
@@ -287,7 +310,7 @@ func (p *Pipeline) process(ctx context.Context, accountName string, raw []byte, 
 	if wl := p.matchWhitelist(email); wl != nil {
 		if wl.BypassScan && senderAuthAligned(email) {
 			vd := decided("pass", "CLEAN", "whitelisted (bypass): "+wl.Entry, 1.0, nil)
-			emlPath, _ := p.store.Write(accountName, email.MessageID, email.IMAPUID, raw)
+			emlPath, _ := p.store.WriteKey(accountName, email.MessageID, ref.DedupKey(), raw)
 			if !p.cfg.EMLCleanRetain && emlPath != "" {
 				p.store.Delete(emlPath) //nolint:errcheck
 				emlPath = ""
@@ -310,7 +333,7 @@ func (p *Pipeline) process(ctx context.Context, accountName string, raw []byte, 
 	}
 
 	// Persist EML before scanning so we have it even if the scan panics
-	emlPath, err := p.store.Write(accountName, email.MessageID, email.IMAPUID, raw)
+	emlPath, err := p.store.WriteKey(accountName, email.MessageID, ref.DedupKey(), raw)
 	if err != nil {
 		log.Warn("eml store failed", "err", err)
 	}
@@ -399,30 +422,30 @@ func (p *Pipeline) process(ctx context.Context, accountName string, raw []byte, 
 			}),
 		}).Create(scanRecord).Error
 	}); err != nil {
-		log.Error("scan record upsert failed — skipping IMAP action", "err", err)
+		log.Error("scan record upsert failed — skipping provider action", "err", err)
 		return
 	}
 
 	if !isBackfill {
-		// Take IMAP action; revert DB status if action fails after retries.
+		// Take provider action; revert DB status if action fails after retries.
 		// On successful quarantine, persist the new UID assigned in the destination
 		// folder (F-056) so Release/Delete operate on the correct UID.
-		qUID, qMailbox, imapErr := p.takeIMAPAction(ctx, vd.Decision, mailbox, uid)
+		updatedRef, imapErr := p.takeMessageAction(ctx, vd.Decision, ref)
 		if imapErr != nil {
-			log.Error("imap action failed after retries — reverting scan status",
+			log.Error("provider action failed after retries — reverting scan status",
 				"decision", vd.Decision, "err", imapErr)
 			p.gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
 				tx.Model(scanRecord).Update("status", db.StatusInbox)
 				tx.Create(&db.AuditLog{
 					ScanID: scanRecord.ID,
-					Action: "IMAP_FAIL",
+					Action: "PROVIDER_FAIL",
 					Actor:  "auto",
-					Note:   fmt.Sprintf("imap %s failed: %v", vd.Decision, imapErr),
+					Note:   fmt.Sprintf("provider %s failed: %v", vd.Decision, imapErr),
 				})
 				return nil
 			})
 		} else if vd.Decision == "quarantine" {
-			p.auditQuarantineDesync(scanRecord, log, p.updateQuarantineUID(scanRecord, email.AccountName, qUID, qMailbox))
+			p.auditQuarantineDesync(scanRecord, log, p.updateMessageRef(scanRecord, updatedRef))
 		}
 	}
 
@@ -478,105 +501,107 @@ func (p *Pipeline) process(ctx context.Context, accountName string, raw []byte, 
 	)
 }
 
-// takeIMAPAction executes the IMAP side-effect for the given verdict decision.
-// For quarantine actions it returns the new UID in the destination folder and
-// the destination folder name so callers can update the scan record (F-056).
-// Returns (0, "", nil) for non-quarantine decisions.
-func (p *Pipeline) takeIMAPAction(ctx context.Context, decision, mailbox string, uid uint32) (quarantineUID uint32, quarantineMailbox string, err error) {
+// takeMessageAction executes the provider side-effect for a verdict decision.
+// A move can change both the provider message ID and folder ID, so the updated
+// reference is returned and persisted.
+func (p *Pipeline) takeMessageAction(ctx context.Context, decision string, ref connectors.MessageRef) (connectors.MessageRef, error) {
 	delays := []time.Duration{0, time.Second, 2 * time.Second, 4 * time.Second}
-
+	if p.actions == nil && decision != "pass" {
+		return ref, fmt.Errorf("no provider action handler is configured")
+	}
+	var err error
 	switch decision {
 	case "delete":
 		for _, d := range delays {
 			if d > 0 {
 				select {
 				case <-ctx.Done():
-					return 0, "", ctx.Err()
+					return ref, ctx.Err()
 				case <-time.After(d):
 				}
 			}
-			if err = p.actions.DeleteMessage(ctx, mailbox, uid); err == nil {
-				return 0, "", nil
+			if err = p.actions.DeleteMessage(ctx, ref); err == nil {
+				return ref, nil
 			}
-			p.log.Warn("imap action attempt failed", "decision", decision, "uid", uid, "err", err)
+			p.log.Warn("provider action attempt failed", "decision", decision, "message", ref.SafeLogID(), "err", err)
 		}
-		return 0, "", err
-
+		return ref, err
 	case "quarantine":
-		var qUID uint32
-		var qMailbox string
+		var updated connectors.MessageRef
 		for _, d := range delays {
 			if d > 0 {
 				select {
 				case <-ctx.Done():
-					return 0, "", ctx.Err()
+					return ref, ctx.Err()
 				case <-time.After(d):
 				}
 			}
-			qUID, qMailbox, err = p.actions.MoveToQuarantine(ctx, mailbox, uid)
+			updated, err = p.actions.MoveToQuarantine(ctx, ref)
 			if err == nil {
-				return qUID, qMailbox, nil
+				return updated, nil
 			}
-			p.log.Warn("imap action attempt failed", "decision", decision, "uid", uid, "err", err)
+			p.log.Warn("provider action attempt failed", "decision", decision, "message", ref.SafeLogID(), "err", err)
 		}
-		return 0, "", err
-
+		return ref, err
 	case "flag":
 		for _, d := range delays {
 			if d > 0 {
 				select {
 				case <-ctx.Done():
-					return 0, "", ctx.Err()
+					return ref, ctx.Err()
 				case <-time.After(d):
 				}
 			}
-			if err = p.actions.FlagMessage(ctx, mailbox, uid); err == nil {
-				return 0, "", nil
+			if err = p.actions.FlagMessage(ctx, ref); err == nil {
+				return ref, nil
 			}
-			p.log.Warn("imap action attempt failed", "decision", decision, "uid", uid, "err", err)
+			p.log.Warn("provider action attempt failed", "decision", decision, "message", ref.SafeLogID(), "err", err)
 		}
-		return 0, "", err
-
+		return ref, err
 	default:
-		return 0, "", nil
+		return ref, nil
 	}
 }
 
-// updateQuarantineUID persists the new IMAP UID and mailbox assigned after a
-// successful quarantine MOVE. The server assigns a new UID in the destination
-// folder; without this update Release/Delete would address a non-existent UID
-// (F-056). When newUID is 0 (server emitted malformed COPYUID), only the mailbox
-// column is updated so operators can at least see the correct folder.
-func (p *Pipeline) updateQuarantineUID(scanRecord *db.Scan, accountName string, newUID uint32, newMailbox string) error {
-	if newMailbox == "" {
+// updateMessageRef persists provider identity changes after a move. Microsoft
+// MailHook requests immutable Graph IDs, but still persists any identity returned
+// by a provider move. IMAP assigns a new UID in the destination folder.
+func (p *Pipeline) updateMessageRef(scanRecord *db.Scan, ref connectors.MessageRef) error {
+	if ref.ExternalID == "" || ref.FolderID == "" {
 		return nil
 	}
 	return p.gdb.Write(func(tx *gorm.DB) error {
-		updates := map[string]any{"imap_mailbox": newMailbox}
-		if newUID > 0 {
-			updates["imap_uid"] = newUID
-			updates["account_uid"] = db.MakeAccountUID(accountName, newMailbox, newUID)
+		updates := map[string]any{
+			"provider_message_id": ref.ExternalID,
+			"provider_folder_id":  ref.FolderID,
+			"account_uid":         ref.DedupKey(),
+		}
+		if ref.Provider == connectors.ProviderIMAP {
+			updates["imap_mailbox"] = ref.FolderID
+			if ref.LegacyUID > 0 {
+				updates["imap_uid"] = ref.LegacyUID
+			}
 		}
 		return tx.Model(scanRecord).Updates(updates).Error
 	})
 }
 
 // auditQuarantineDesync logs and records a failed quarantine-UID persist so the
-// DB/IMAP divergence is never silent (F-056). The message is genuinely in the
+// database/provider divergence is never silent (F-056). The message is genuinely in the
 // quarantine folder, so we do not revert status — we surface the inconsistency
-// for operator reconciliation, mirroring the IMAP_FAIL audit pattern.
+// for operator reconciliation, mirroring the PROVIDER_FAIL audit pattern.
 func (p *Pipeline) auditQuarantineDesync(scanRecord *db.Scan, log *slog.Logger, err error) {
 	if err == nil {
 		return
 	}
-	log.Error("quarantine UID persist failed — release/delete will target stale UID",
+	log.Error("quarantine identity persist failed — release/delete will target stale UID",
 		"scan_id", scanRecord.ID, "err", err)
 	p.gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
 		return tx.Create(&db.AuditLog{
 			ScanID: scanRecord.ID,
 			Action: "QUAR_DESYNC",
 			Actor:  "auto",
-			Note:   fmt.Sprintf("quarantine UID persist failed: %v", err),
+			Note:   fmt.Sprintf("quarantine identity persist failed: %v", err),
 		}).Error
 	})
 }
@@ -676,29 +701,34 @@ func verdictToStatCol(verdict string) string {
 }
 
 func (p *Pipeline) buildScanRecord(email *Email, vd VerdictDecision, emlPath string) *db.Scan {
-	accountUID := db.MakeAccountUID(email.AccountName, email.IMAPMailbox, email.IMAPUID)
-
+	ref := email.Ref
 	s := &db.Scan{
-		AccountName:  email.AccountName,
-		AccountUID:   accountUID,
-		IMAPMailbox:  email.IMAPMailbox,
-		IMAPUID:      email.IMAPUID,
-		MessageID:    email.MessageID,
-		Subject:      email.Subject,
-		From:         email.From,
-		To:           email.To,
-		Date:         email.Date,
-		SizeBytes:    email.SizeBytes,
-		EMLPath:      emlPath,
-		SPFResult:    email.SPFResult,
-		DKIMResult:   email.DKIMResult,
-		DMARCResult:  email.DMARCResult,
-		AttachmentCount: len(email.Attachments),
-		Verdict:      vd.Verdict,
-		VerdictReason: vd.Reason,
-		Confidence:   vd.Confidence,
-		ActionedBy:   "auto",
-		CreatedAt:    time.Now(),
+		OrganizationID:    ref.OrganizationID,
+		ConnectorID:       ref.ConnectorID,
+		MailboxID:         ref.MailboxID,
+		Provider:          ref.Provider,
+		ProviderMessageID: ref.ExternalID,
+		ProviderFolderID:  ref.FolderID,
+		AccountName:       email.AccountName,
+		AccountUID:        ref.DedupKey(),
+		IMAPMailbox:       email.IMAPMailbox,
+		IMAPUID:           email.IMAPUID,
+		MessageID:         email.MessageID,
+		Subject:           email.Subject,
+		From:              email.From,
+		To:                email.To,
+		Date:              email.Date,
+		SizeBytes:         email.SizeBytes,
+		EMLPath:           emlPath,
+		SPFResult:         email.SPFResult,
+		DKIMResult:        email.DKIMResult,
+		DMARCResult:       email.DMARCResult,
+		AttachmentCount:   len(email.Attachments),
+		Verdict:           vd.Verdict,
+		VerdictReason:     vd.Reason,
+		Confidence:        vd.Confidence,
+		ActionedBy:        "auto",
+		CreatedAt:         time.Now(),
 	}
 
 	if len(email.SenderIPs) > 0 {

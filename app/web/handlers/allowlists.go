@@ -24,7 +24,7 @@ var (
 	domainRe = regexp.MustCompile(`^@?[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)*\.[a-zA-Z]{2,}$`)
 )
 
-const bulkImportMaxBytes = 1 << 20  // 1 MB
+const bulkImportMaxBytes = 1 << 20 // 1 MB
 const bulkImportMaxLines = 10_000
 
 // AllowlistsHandler manages whitelist and blocklist CRUD operations.

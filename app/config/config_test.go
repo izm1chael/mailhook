@@ -40,6 +40,17 @@ func setupEnv(t *testing.T, cfgPath string) {
 		os.Unsetenv("MAILHOOK_DB_ENCRYPTION_KEY_ID")
 		os.Unsetenv("MAILHOOK_DB_ENCRYPTION_PREVIOUS_KEYS")
 		os.Unsetenv("MAILHOOK_CSRF_SECRET")
+		os.Unsetenv("MAILHOOK_M365_ENABLED")
+		os.Unsetenv("MAILHOOK_M365_ORGANIZATION_SLUG")
+		os.Unsetenv("MAILHOOK_M365_ORGANIZATION_NAME")
+		os.Unsetenv("MAILHOOK_M365_CONNECTOR_NAME")
+		os.Unsetenv("MAILHOOK_M365_TENANT_ID")
+		os.Unsetenv("MAILHOOK_M365_CLIENT_ID")
+		os.Unsetenv("MAILHOOK_M365_CLIENT_SECRET")
+		os.Unsetenv("MAILHOOK_M365_MAILBOXES")
+		os.Unsetenv("MAILHOOK_M365_INITIAL_LOOKBACK")
+		os.Unsetenv("MAILHOOK_ENTERPRISE_SYNC_INTERVAL")
+		os.Unsetenv("MAILHOOK_PUBLIC_BASE_URL")
 	})
 }
 
@@ -577,5 +588,83 @@ func TestEncryptionKeyring_RejectsDuplicateActiveID(t *testing.T) {
 	}
 	if _, _, _, err := cfg.EncryptionKeyring(); err == nil {
 		t.Fatal("expected duplicate active key ID to be rejected")
+	}
+}
+
+func enableValidM365(t *testing.T) {
+	t.Helper()
+	os.Setenv("MAILHOOK_M365_ENABLED", "true")
+	os.Setenv("MAILHOOK_M365_TENANT_ID", "11111111-1111-1111-1111-111111111111")
+	os.Setenv("MAILHOOK_M365_CLIENT_ID", "22222222-2222-2222-2222-222222222222")
+	os.Setenv("MAILHOOK_M365_CLIENT_SECRET", "bootstrap-secret")
+	os.Setenv("MAILHOOK_M365_MAILBOXES", "security@example.com,executive@example.com")
+}
+
+func TestLoad_Microsoft365ValidPollingConfiguration(t *testing.T) {
+	cfgPath := writeConfigFile(t, "accounts: []\n")
+	defer os.Remove(cfgPath)
+	setupEnv(t, cfgPath)
+	enableValidM365(t)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.M365Enabled {
+		t.Fatal("M365Enabled = false, want true")
+	}
+	if got := len(cfg.M365Mailboxes); got != 2 {
+		t.Fatalf("mailboxes = %d, want 2", got)
+	}
+	if cfg.PublicBaseURL != "" {
+		t.Fatalf("PublicBaseURL = %q, want polling-only blank URL", cfg.PublicBaseURL)
+	}
+}
+
+func TestLoad_Microsoft365RequiresCredentials(t *testing.T) {
+	cfgPath := writeConfigFile(t, "accounts: []\n")
+	defer os.Remove(cfgPath)
+	setupEnv(t, cfgPath)
+	os.Setenv("MAILHOOK_M365_ENABLED", "true")
+	os.Setenv("MAILHOOK_M365_MAILBOXES", "security@example.com")
+
+	if _, err := Load(); err == nil {
+		t.Fatal("expected missing Microsoft 365 credential validation error")
+	}
+}
+
+func TestLoad_Microsoft365RejectsInvalidMailbox(t *testing.T) {
+	cfgPath := writeConfigFile(t, "accounts: []\n")
+	defer os.Remove(cfgPath)
+	setupEnv(t, cfgPath)
+	enableValidM365(t)
+	os.Setenv("MAILHOOK_M365_MAILBOXES", "not-an-address")
+
+	if _, err := Load(); err == nil {
+		t.Fatal("expected invalid Microsoft 365 mailbox validation error")
+	}
+}
+
+func TestLoad_Microsoft365RequiresHTTPSPublicBaseURL(t *testing.T) {
+	cfgPath := writeConfigFile(t, "accounts: []\n")
+	defer os.Remove(cfgPath)
+	setupEnv(t, cfgPath)
+	enableValidM365(t)
+	os.Setenv("MAILHOOK_PUBLIC_BASE_URL", "http://mailhook.example.com")
+
+	if _, err := Load(); err == nil {
+		t.Fatal("expected non-HTTPS public base URL validation error")
+	}
+}
+
+func TestLoad_Microsoft365RejectsAggressiveSyncInterval(t *testing.T) {
+	cfgPath := writeConfigFile(t, "accounts: []\n")
+	defer os.Remove(cfgPath)
+	setupEnv(t, cfgPath)
+	enableValidM365(t)
+	os.Setenv("MAILHOOK_ENTERPRISE_SYNC_INTERVAL", "5s")
+
+	if _, err := Load(); err == nil {
+		t.Fatal("expected Microsoft 365 sync interval validation error")
 	}
 }

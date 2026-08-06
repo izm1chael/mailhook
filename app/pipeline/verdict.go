@@ -18,11 +18,11 @@ type ScanResult struct {
 
 // VerdictDecision is the final action the pipeline should take.
 type VerdictDecision struct {
-	Decision  string  // pass | quarantine | delete | flag
-	Reason    string
-	Verdict   string  // CLEAN | SPAM | PHISH | MALWARE | SUSPICIOUS
+	Decision   string // pass | quarantine | delete | flag
+	Reason     string
+	Verdict    string  // CLEAN | SPAM | PHISH | MALWARE | SUSPICIOUS
 	Confidence float64 // 0.0–1.0
-	Results   []ScanResult
+	Results    []ScanResult
 }
 
 // Thresholds holds the configurable scoring thresholds used by Decide.
