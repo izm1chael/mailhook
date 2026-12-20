@@ -41,6 +41,7 @@ type atoEventRow struct {
 	Reasons     []string
 	Targets     []string
 	Correlation *atoCorrelation
+	CaseID      uint
 }
 
 func atoRowFromEvent(event db.ATOEvent) atoEventRow {
@@ -125,6 +126,19 @@ func (h *ATOHandler) GetPage(w http.ResponseWriter, r *http.Request) {
 	rows := make([]atoEventRow, 0, len(events))
 	for _, event := range events {
 		rows = append(rows, atoRowFromEvent(event))
+	}
+	// One batch query attaches case badges to the whole page (no N+1).
+	eventIDs := make([]uint, len(rows))
+	for i := range rows {
+		eventIDs[i] = rows[i].ATOEvent.ID
+	}
+	caseIDs, err := caseIDsForLinks(h.gdb, filter.OrganizationID, db.CaseLinkATOEvent, eventIDs)
+	if err != nil {
+		http.Error(w, "ato case lookup failed", http.StatusInternalServerError)
+		return
+	}
+	for i := range rows {
+		rows[i].CaseID = caseIDs[rows[i].ATOEvent.ID]
 	}
 	page := filter.Offset/filter.Limit + 1
 	pages := totalPages(total, filter.Limit)

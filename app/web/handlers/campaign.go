@@ -205,12 +205,19 @@ func (h *CampaignHandler) GetCampaign(w http.ResponseWriter, r *http.Request) {
 			inbox++
 		}
 	}
+	caseID := uint(0)
+	if linked, err := db.FindCaseForLink(h.gdb.DB, requestOrgID(r), db.CaseLinkCampaign, campaign.ID); err != nil {
+		h.log.Warn("campaign case lookup failed", "campaign_id", campaign.ID, "err", err)
+	} else if linked != nil {
+		caseID = linked.ID
+	}
 	web.Render(w, r, "campaign_detail.html", map[string]interface{}{
 		"CSRFToken":    csrfNonceFromCookie(r),
 		"Campaign":     campaign,
 		"Members":      members,
 		"InboxMembers": inbox,
 		"StatusCounts": statusCounts,
+		"CaseID":       caseID,
 		"Nav":          "campaigns",
 	})
 }

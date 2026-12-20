@@ -37,6 +37,10 @@
     </select>
     <input type="text" name="q" value="{{index .Filters "q"}}" placeholder="Search sender, recipient, subject or Message-ID…"
       class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500 w-64">
+    <label class="flex items-center gap-1 text-sm text-gray-600 dark:text-gray-300 px-1">
+      <input type="checkbox" name="body" value="1" {{if eq (index .Filters "body") "1"}}checked{{end}} class="rounded">
+      Body
+    </label>
     <input type="text" name="account" value="{{index .Filters "account"}}" placeholder="Account…"
       class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500 w-40">
     <input type="text" name="from" value="{{index .Filters "from"}}" placeholder="From…"
@@ -58,6 +62,8 @@
     <a href="/mail" class="text-sm text-gray-500 hover:text-gray-700 dark:hover:text-gray-300 px-3 py-2">Clear</a>
     <a href="/api/export" class="text-sm bg-gray-100 hover:bg-gray-200 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-700 dark:text-gray-300 px-3 py-2 rounded-lg transition-colors ml-auto">Export CSV</a>
   </form>
+
+  {{template "saved-search" .}}
 
   <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm overflow-hidden">
     <div class="overflow-x-auto">
@@ -85,6 +91,7 @@
             <td class="px-4 py-3 font-mono text-xs text-gray-700 dark:text-gray-300 truncate max-w-xs" title="{{.To}}">{{.To}}</td>
             <td class="px-4 py-3 text-gray-700 dark:text-gray-300 truncate max-w-sm">
               <a href="/?scan={{.ID}}" class="hover:underline">{{if .Subject}}{{.Subject}}{{else}}(no subject){{end}}</a>
+              {{with .SearchSnippet}}<div class="text-xs text-gray-500 dark:text-gray-400 mt-1">{{call $.Highlight .}}</div>{{end}}
             </td>
             <td class="px-4 py-3 font-mono text-xs text-gray-500 dark:text-gray-400 truncate max-w-[14rem]" title="{{.MessageID}}">{{if .MessageID}}{{.MessageID}}{{else}}—{{end}}</td>
             <td class="px-4 py-3">

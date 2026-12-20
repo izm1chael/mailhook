@@ -132,6 +132,7 @@
           Campaign #{{.Campaign.ID}} · kind <span class="font-medium">{{.Campaign.Kind}}</span>
           · {{.Campaign.MessageCount}} messages
           · {{.InboxMembers}} still in inbox
+          {{if .CaseID}}· <a href="/cases/{{.CaseID}}" class="text-blue-600 dark:text-blue-400 hover:underline">Case #{{.CaseID}}</a>{{end}}
         </p>
         <p class="text-xs text-gray-400 mt-1">
           first seen {{.Campaign.FirstSeen.Format "2006-01-02 15:04"}} ·

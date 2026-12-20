@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"time"
 
@@ -173,6 +174,25 @@ func escalate(ctx context.Context, gdb *db.DB, event *db.ATOEvent, scan *db.Scan
 		event.CorrelatedScanID = scan.ID
 		if alert != nil {
 			alert(ctx, event, scan, reason)
+		}
+		// Group the escalated indicator into a case after the CAS transaction
+		// committed. Best-effort: the escalation and its audit row are already
+		// durable, so a case failure only logs.
+		if _, err := db.EnsureCaseForLink(gdb, db.CaseSeed{
+			OrganizationID: event.OrganizationID,
+			Title:          fmt.Sprintf("ATO: %s on %s", event.Kind, event.MailboxAddress),
+			Severity:       db.CaseSeverityCritical,
+			LinkType:       db.CaseLinkATOEvent,
+			LinkID:         event.ID,
+			Actor:          "system:ato",
+			Details: map[string]any{
+				"ato_event_id": event.ID,
+				"kind":         event.Kind,
+				"mailbox":      event.MailboxAddress,
+				"scan_id":      scan.ID,
+			},
+		}); err != nil {
+			slog.Default().Warn("ato case auto-open failed", "ato_event_id", event.ID, "err", err)
 		}
 	}
 	return applied, nil

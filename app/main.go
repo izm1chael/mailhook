@@ -710,6 +710,11 @@ func main() {
 		authHandler.SetWebAuthn(service)
 	}
 	dashHandler := handlers.NewDashboardHandler(gdb, authMiddleware, cfg.DataDir, log)
+	// Body-content index backfill is admin-triggered and resumable; the same
+	// worker serves both status endpoints.
+	bodyIndexer := pipeline.NewBodyIndexer(gdb, store, cfg, log)
+	dashHandler.SetBodyIndexer(bodyIndexer)
+	savedSearchHandler := handlers.NewSavedSearchHandler(gdb, authMiddleware, log)
 	emailsHandler := handlers.NewEmailsHandler(gdb, store)
 	emailsHandler.SetSIEM(siemExporter)
 	actionsHandler := handlers.NewActionsHandler(gdb, store, registry, rspamd, log)
@@ -719,6 +724,7 @@ func main() {
 	googleWebhook := enterprise.NewGoogleWebhookHandler(gdb, log, enterpriseMgr.Wake)
 	connectorStatusHandler := handlers.NewConnectorStatusHandler(gdb)
 	atoHandler := handlers.NewATOHandler(gdb, log)
+	caseHandler := handlers.NewCaseHandler(gdb, log)
 	dmarcHandler := handlers.NewDMARCHandler(gdb)
 	enterpriseAdmin := handlers.NewEnterpriseAdminHandler(gdb, authMiddleware, sessions, enterpriseMgr.Wake, enterpriseMgr.Reconfigure, log)
 	allowlistsHandler := handlers.NewAllowlistsHandler(gdb, authMiddleware, log)
@@ -762,6 +768,8 @@ func main() {
 	mux.HandleFunc("GET /quarantine", authMiddleware.Require(dashHandler.GetQuarantine))
 	mux.HandleFunc("GET /campaigns", authMiddleware.Require(campaignHandler.GetCampaigns))
 	mux.HandleFunc("GET /campaigns/{id}", authMiddleware.Require(campaignHandler.GetCampaign))
+	mux.HandleFunc("GET /cases", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(caseHandler.GetCases))
+	mux.HandleFunc("GET /cases/{id}", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(caseHandler.GetCase))
 	mux.HandleFunc("GET /mail", authMiddleware.Require(dashHandler.GetMail))
 	mux.HandleFunc("GET /backfill", authMiddleware.Require(dashHandler.GetBackfill))
 	mux.HandleFunc("GET /stats", authMiddleware.Require(dashHandler.GetStats))
@@ -783,6 +791,8 @@ func main() {
 	mux.HandleFunc("GET /api/scans", authMiddleware.Require(emailsHandler.ListScans))
 	mux.HandleFunc("GET /api/campaigns", authMiddleware.Require(campaignHandler.ListCampaigns))
 	mux.HandleFunc("GET /api/campaigns/{id}", authMiddleware.Require(campaignHandler.GetCampaignAPI))
+	mux.HandleFunc("GET /api/cases", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(caseHandler.ListCases))
+	mux.HandleFunc("GET /api/cases/{id}", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(caseHandler.GetCaseAPI))
 	mux.HandleFunc("GET /api/mail", authMiddleware.Require(emailsHandler.ListMail))
 	mux.HandleFunc("GET /api/scans/", authMiddleware.Require(emailsHandler.GetScan))
 	mux.HandleFunc("GET /api/eml/", authMiddleware.Require(emailsHandler.DownloadEML))
@@ -800,12 +810,28 @@ func main() {
 
 	// API — mutating (CSRF required)
 	csrf := authMiddleware.CSRF
+
+	// Saved searches: every authenticated role may read the organization's
+	// shared searches and create its own; the handler limits changes to the
+	// owner or an administrator.
+	mux.HandleFunc("GET /api/saved-searches", authMiddleware.Require(savedSearchHandler.List))
+	mux.HandleFunc("POST /api/saved-searches", authMiddleware.Require(csrf(savedSearchHandler.Create)))
+	mux.HandleFunc("PATCH /api/saved-searches/{id}", authMiddleware.Require(csrf(savedSearchHandler.Update)))
+	mux.HandleFunc("DELETE /api/saved-searches/{id}", authMiddleware.Require(csrf(savedSearchHandler.Delete)))
 	mux.HandleFunc("POST /api/bulk-action", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(actionsHandler.BulkAction)))
 	mux.HandleFunc("POST /api/release/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(siemAction(siemExporter, gdb, db.ActionRelease, db.StatusReleased, actionsHandler.Release))))
 	mux.HandleFunc("POST /api/release-learn/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(siemAction(siemExporter, gdb, db.ActionLearnHam, db.StatusLearnedHam, actionsHandler.ReleaseAndLearn))))
 	mux.HandleFunc("POST /api/delete/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(siemAction(siemExporter, gdb, db.ActionDelete, db.StatusDeleted, actionsHandler.Delete))))
 	mux.HandleFunc("POST /api/quarantine/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(siemAction(siemExporter, gdb, db.ActionQuarantine, db.StatusQuarantined, actionsHandler.Quarantine))))
 	mux.HandleFunc("POST /api/campaigns/{id}/purge", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(campaignHandler.Purge)))
+	// Case management: any reader role may view, admin/analyst may mutate.
+	mux.HandleFunc("POST /api/cases", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(caseHandler.CreateCase)))
+	mux.HandleFunc("PATCH /api/cases/{id}", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(caseHandler.UpdateCase)))
+	mux.HandleFunc("POST /api/cases/{id}/notes", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(caseHandler.AddNote)))
+	mux.HandleFunc("POST /api/cases/{id}/links", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(caseHandler.AddLink)))
+	mux.HandleFunc("DELETE /api/cases/{id}/links/{linkID}", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(caseHandler.RemoveLink)))
+	mux.HandleFunc("POST /api/cases/{id}/tags", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(caseHandler.AddTag)))
+	mux.HandleFunc("DELETE /api/cases/{id}/tags/{tag}", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(caseHandler.RemoveTag)))
 	// ATO triage: acknowledge or resolve one event. The org scope comes from
 	// the session, so an id from another organization is a 404.
 	mux.HandleFunc("POST /api/ato/{id}/{action}", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(atoHandler.PostAction)))
@@ -824,6 +850,8 @@ func main() {
 	mux.HandleFunc("POST /api/settings/thresholds", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.UpdateThresholds)))
 	mux.HandleFunc("POST /api/settings/notify-test", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.NotifyTest)))
 	mux.HandleFunc("POST /api/settings/feeds-refresh", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.FeedsRefresh)))
+	mux.HandleFunc("POST /api/settings/body-index/backfill", authMiddleware.RequireRole(db.RoleAdmin)(csrf(dashHandler.PostBodyIndexBackfill)))
+	mux.HandleFunc("GET /api/settings/body-index/status", authMiddleware.RequireRole(db.RoleAdmin)(dashHandler.GetBodyIndexStatus))
 	mux.HandleFunc("POST /api/settings/yara-reload", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.YARAReload)))
 	mux.HandleFunc("POST /api/settings/api-keys", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.UpdateAPIKeys)))
 	mux.HandleFunc("POST /api/settings/notifications", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.UpdateNotifications)))
@@ -937,6 +965,7 @@ func main() {
 		sessions.PersistToDB(gdb) //nolint:errcheck
 		// Stage 2: cancel background tasks immediately; they honour their own contexts.
 		log.Info("shutdown: cancelling background tasks")
+		bodyIndexer.Stop()
 		bgCancel()
 		// Stage 3: wait for IMAP listener/recovery workers to exit. Their parent
 		// context is the signal context, which is already cancelled here.
@@ -1234,6 +1263,37 @@ func durationUntilHour(hour int) time.Duration {
 	return time.Until(next)
 }
 
+// purgeBodyIndex deletes scan_bodies rows once their EML would have been
+// purged: MAILHOOK_RETENTION_DAYS for non-quarantined mail and the longer
+// MAILHOOK_EML_QUARANTINE_RETENTION_DAYS for quarantined evidence. A zero
+// retention disables that class of purge, exactly like the EML sweep.
+func purgeBodyIndex(cfg *config.Config, gdb *db.DB, log *slog.Logger) {
+	purge := func(label string, condition string, args ...any) {
+		var deleted int64
+		err := gdb.Write(func(tx *gorm.DB) error {
+			sub := tx.Model(&db.Scan{}).Select("id").Where(condition, args...)
+			res := tx.Where("scan_id IN (?)", sub).Delete(&db.ScanBody{})
+			deleted = res.RowsAffected
+			return res.Error
+		})
+		if err != nil {
+			log.Warn("body index retention failed", "class", label, "err", err)
+			return
+		}
+		if deleted > 0 {
+			log.Info("body index retention", "class", label, "deleted", deleted)
+		}
+	}
+	if cfg.RetentionDays > 0 {
+		purge("clean", "status <> ? AND created_at < ?",
+			db.StatusQuarantined, time.Now().AddDate(0, 0, -cfg.RetentionDays))
+	}
+	if cfg.EMLQuarantineRetentionDays > 0 {
+		purge("quarantined", "status = ? AND created_at < ?",
+			db.StatusQuarantined, time.Now().AddDate(0, 0, -cfg.EMLQuarantineRetentionDays))
+	}
+}
+
 // runDailyMaintenance runs all scheduled DB/EML/backup tasks.
 func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, log *slog.Logger) {
 	log.Info("daily maintenance starting")
@@ -1296,6 +1356,11 @@ func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, l
 			for _, s := range oldScans {
 				if err := store.Delete(s.EMLPath); err == nil {
 					gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
+						// The body index exists only as long as its EML: drop it
+						// in the same transaction that clears eml_path.
+						if err := tx.Where("scan_id = ?", s.ID).Delete(&db.ScanBody{}).Error; err != nil {
+							return err
+						}
 						return tx.Model(&db.Scan{}).Where("id = ?", s.ID).
 							Update("eml_path", "").Error
 					})
@@ -1308,6 +1373,11 @@ func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, l
 			}
 		}
 	}
+
+	// Body-content index retention follows EML retention: clean mail bodies
+	// use the short cutoff, quarantined evidence the longer one. The rows are
+	// deleted by scan age so a purged EML never leaves its body text behind.
+	purgeBodyIndex(cfg, gdb, log)
 
 	// IP reputation cache 7-day sweep
 	cutoff7d := time.Now().Add(-7 * 24 * time.Hour)

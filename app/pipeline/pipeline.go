@@ -571,6 +571,9 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 	// bounded (or asynchronous), log their own failures, and can never change
 	// the verdict or fail the message.
 	p.resolveScanID(scanRecord, log)
+	// Body-content search index. Runs after resolveScanID so an upserted scan
+	// has its persisted id; failures only log.
+	p.indexScanBody(scanRecord, email, log)
 	p.correlateATO(ctx, scanRecord, log)
 	p.enqueueMISP(scanRecord, log)
 

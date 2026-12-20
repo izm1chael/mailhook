@@ -68,6 +68,19 @@ type SearchSupport interface {
 	WithSnippet(q *gorm.DB) *gorm.DB
 	// Ensure idempotently creates/refreshes the index and its sync triggers.
 	Ensure(gdb *gorm.DB) error
+
+	// BodyAvailable reports whether the body-content index exists.
+	BodyAvailable(gdb *gorm.DB) bool
+	// ApplyBody adds the free-text filter over scan_bodies.content to a scans
+	// query. It reports whether the indexed (ranked) path was used instead of
+	// the LIKE fallback.
+	ApplyBody(q *gorm.DB, raw string) (*gorm.DB, bool)
+	// WithBodySnippet adds the highlighted body snippet projection. Call it
+	// only when ApplyBody reported the indexed path.
+	WithBodySnippet(q *gorm.DB) *gorm.DB
+	// EnsureBody idempotently creates/refreshes the body index and its sync
+	// triggers.
+	EnsureBody(gdb *gorm.DB) error
 }
 
 // AuditGuardSupport installs the storage-level append-only guards on the audit

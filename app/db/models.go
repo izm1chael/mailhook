@@ -1026,3 +1026,139 @@ const (
 	ActionATOAcknowledged = "ATO_ACKNOWLEDGED"
 	ActionATOResolved     = "ATO_RESOLVED"
 )
+
+// SavedSearch is a named, reusable scan filter set owned by one user. Query is
+// stored in canonical url.Values.Encode form (see CanonicalScanFilterQuery) so
+// equivalent searches compare byte-for-byte. A shared search is visible to
+// every user of the organization; Name stays unique per (organization, owner).
+type SavedSearch struct {
+	ID             uint      `gorm:"primaryKey" json:"id"`
+	OrganizationID uint      `gorm:"uniqueIndex:idx_saved_search_owner_name,priority:1;index:idx_saved_search_org_shared,priority:1;not null" json:"organization_id"`
+	OwnerID        uint      `gorm:"uniqueIndex:idx_saved_search_owner_name,priority:2;index;not null" json:"owner_id"`
+	Owner          string    `gorm:"not null" json:"owner"` // username snapshot at write time
+	Name           string    `gorm:"uniqueIndex:idx_saved_search_owner_name,priority:3;not null" json:"name"`
+	Query          string    `gorm:"not null" json:"query"`
+	Shared         bool      `gorm:"index:idx_saved_search_org_shared,priority:2;not null" json:"shared"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+// Case is an investigation grouping linked evidence (scans, campaigns, ATO
+// events, user reports, audit entries) into one incident with a status,
+// severity, assignee and an append-only note trail. Tags are deliberately not
+// a column on this model: they live in CaseTag and are projected when read, so
+// tag add/remove never rewrites the case row.
+type Case struct {
+	ID             uint      `gorm:"primaryKey" json:"id"`
+	OrganizationID uint      `gorm:"not null;index;index:idx_case_org_status,priority:1;index:idx_case_org_severity,priority:1;index:idx_case_org_assignee,priority:1;index:idx_case_org_updated,priority:1" json:"organization_id"`
+	Title          string    `gorm:"not null" json:"title"`
+	Status         string    `gorm:"not null;default:open;index:idx_case_org_status,priority:2" json:"status"`
+	Severity       string    `gorm:"not null;default:medium;index:idx_case_org_severity,priority:2" json:"severity"`
+	Assignee       string    `gorm:"index:idx_case_org_assignee,priority:2" json:"assignee"`
+	CreatedBy      string    `json:"created_by"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `gorm:"index:idx_case_org_updated,priority:2" json:"updated_at"`
+}
+
+// CaseLink attaches one piece of evidence to a case. (LinkType, LinkID) is
+// unique: it is the idempotency key that makes auto-opening a case for an
+// incident safe to retry (and safe to race).
+type CaseLink struct {
+	ID        uint      `gorm:"primaryKey" json:"id"`
+	CaseID    uint      `gorm:"not null;index" json:"case_id"`
+	LinkType  string    `gorm:"not null;uniqueIndex:idx_case_link_unique,priority:1" json:"link_type"`
+	LinkID    uint      `gorm:"not null;uniqueIndex:idx_case_link_unique,priority:2" json:"link_id"`
+	AddedBy   string    `json:"added_by"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// CaseNote is one append-only note on a case. There is intentionally no
+// update or delete API: an investigation trail must not be rewritten.
+type CaseNote struct {
+	ID        uint      `gorm:"primaryKey" json:"id"`
+	CaseID    uint      `gorm:"not null;index" json:"case_id"`
+	Author    string    `gorm:"not null" json:"author"`
+	Body      string    `gorm:"type:text;not null" json:"body"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// CaseTag is a free-form label on a case. The composite primary key
+// (case_id, tag) makes adding the same tag twice a no-op.
+type CaseTag struct {
+	CaseID uint   `gorm:"primaryKey;autoIncrement:false" json:"case_id"`
+	Tag    string `gorm:"primaryKey;index" json:"tag"`
+}
+
+// Case lifecycle states.
+const (
+	CaseStatusOpen          = "open"
+	CaseStatusInvestigating = "investigating"
+	CaseStatusResolved      = "resolved"
+	CaseStatusClosed        = "closed"
+)
+
+// CaseSeverities is ordered low -> critical for display and rank comparison.
+var CaseSeverities = []string{CaseSeverityLow, CaseSeverityMedium, CaseSeverityHigh, CaseSeverityCritical}
+
+// Case severities, ordered low -> critical.
+const (
+	CaseSeverityLow      = "low"
+	CaseSeverityMedium   = "medium"
+	CaseSeverityHigh     = "high"
+	CaseSeverityCritical = "critical"
+)
+
+// CaseStatuses is the ordered list of valid case statuses.
+var CaseStatuses = []string{CaseStatusOpen, CaseStatusInvestigating, CaseStatusResolved, CaseStatusClosed}
+
+// Case link types identify which table LinkID refers to.
+const (
+	CaseLinkScan     = "scan"
+	CaseLinkCampaign = "campaign"
+	CaseLinkATOEvent = "ato_event"
+	CaseLinkReport   = "report"
+	CaseLinkAudit    = "audit"
+)
+
+// CaseLinkTypes is the ordered list of valid link types.
+var CaseLinkTypes = []string{CaseLinkScan, CaseLinkCampaign, CaseLinkATOEvent, CaseLinkReport, CaseLinkAudit}
+
+// Enterprise audit actions for case management.
+const (
+	ActionCaseOpened      = "CASE_OPENED"
+	ActionCaseAutoOpened  = "CASE_AUTO_OPENED"
+	ActionCaseUpdated     = "CASE_UPDATED"
+	ActionCaseNoteAdded   = "CASE_NOTE_ADDED"
+	ActionCaseLinkAdded   = "CASE_LINK_ADDED"
+	ActionCaseLinkRemoved = "CASE_LINK_REMOVED"
+	ActionCaseTagAdded    = "CASE_TAG_ADDED"
+	ActionCaseTagRemoved  = "CASE_TAG_REMOVED"
+)
+
+// ScanBody holds the bounded, searchable body text extracted from one scan's
+// stored EML. ScanID is the primary key and mirrors scans.id (one body per
+// scan), OrganizationID duplicates the scan owner so retention and tenancy
+// checks never need the join. Extractor records what the row means: "v1" for
+// text extracted by the current converter, "empty" when the message had no
+// readable body, and "missing" when the EML file was already gone during a
+// backfill. Content is the only PII-bearing column and follows EML retention.
+type ScanBody struct {
+	ScanID         uint      `gorm:"primaryKey;autoIncrement:false" json:"scan_id"`
+	OrganizationID uint      `gorm:"index:idx_scan_body_org_indexed,priority:1" json:"organization_id"`
+	Content        string    `gorm:"type:text" json:"-"`
+	ContentBytes   int       `json:"content_bytes"`
+	Truncated      bool      `json:"truncated"`
+	HasHTML        bool      `json:"has_html"`
+	Extractor      string    `json:"extractor"` // v1 | empty | missing
+	IndexedAt      time.Time `gorm:"index:idx_scan_body_org_indexed,priority:2" json:"indexed_at"`
+}
+
+// ScanBody.Extractor values.
+const (
+	BodyExtractorV1      = "v1"
+	BodyExtractorEmpty   = "empty"
+	BodyExtractorMissing = "missing"
+)
+
+// ActionEMLBodySearch is the enterprise audit action for a body-content search.
+const ActionEMLBodySearch = "EML_BODY_SEARCH"

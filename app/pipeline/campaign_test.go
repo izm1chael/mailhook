@@ -394,3 +394,46 @@ func TestProcessClustersPersistedScan(t *testing.T) {
 		t.Fatalf("message_count = %d, want 1", campaigns[0].MessageCount)
 	}
 }
+
+func TestCampaignAutoOpensOneCase(t *testing.T) {
+	p, gdb := newCampaignUnitPipeline(t)
+	url := "https://evil.example.com/case-hook"
+	urls := datatypes.JSON([]byte(`["` + url + `"]`))
+
+	first := persistCampaignScan(t, gdb, &db.Scan{ScannedURLs: urls, RiskScore: 95})
+	clusterScan(t, p, first, campaignEmail("First wave", "one@sender-a.example", "A", url))
+
+	var campaigns []db.Campaign
+	if err := gdb.Find(&campaigns).Error; err != nil {
+		t.Fatalf("load campaigns: %v", err)
+	}
+	if len(campaigns) != 1 {
+		t.Fatalf("campaigns = %d, want 1", len(campaigns))
+	}
+	var links []db.CaseLink
+	if err := gdb.Where("link_type = ? AND link_id = ?", db.CaseLinkCampaign, campaigns[0].ID).Find(&links).Error; err != nil {
+		t.Fatalf("load case links: %v", err)
+	}
+	if len(links) != 1 {
+		t.Fatalf("case links = %d, want 1", len(links))
+	}
+	var c db.Case
+	if err := gdb.First(&c, links[0].CaseID).Error; err != nil {
+		t.Fatalf("load case: %v", err)
+	}
+	if c.Severity != db.CaseSeverityCritical {
+		t.Fatalf("case severity = %q, want critical for risk 95", c.Severity)
+	}
+	if c.Title != "PHISH campaign: "+campaigns[0].Key {
+		t.Fatalf("case title = %q", c.Title)
+	}
+
+	// A second message joining the same campaign must not open another case.
+	second := persistCampaignScan(t, gdb, &db.Scan{ScannedURLs: urls, RiskScore: 95})
+	clusterScan(t, p, second, campaignEmail("Second wave", "two@sender-b.example", "B", url))
+	var cases int64
+	gdb.Model(&db.Case{}).Count(&cases)
+	if cases != 1 {
+		t.Fatalf("cases = %d, want 1 (auto-open once per campaign)", cases)
+	}
+}

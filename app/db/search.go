@@ -6,6 +6,12 @@ import (
 	"gorm.io/gorm"
 )
 
+// Search scopes select which indexed text the free-text q filter searches.
+const (
+	SearchScopeMetadata = "metadata" // sender/recipient/subject/Message-ID/account
+	SearchScopeBody     = "body"     // extracted EML body text (scan_bodies)
+)
+
 // ScanSearchHit is a Scan row plus the FTS snippet of the matched columns.
 // It embeds Scan so templates and API clients that already consume a Scan keep
 // working unchanged; SearchSnippet is only populated by indexed searches.
@@ -61,6 +67,15 @@ func applyLikeScanSearch(q *gorm.DB, raw string) *gorm.DB {
 		pattern, pattern, pattern, pattern)
 }
 
+// applyLikeBodySearch is the portable fallback for body search when the
+// dialect's body index is unavailable. It joins scan_bodies and keeps the
+// case-insensitive contains match on the extracted content.
+func applyLikeBodySearch(q *gorm.DB, raw string) *gorm.DB {
+	pattern := "%" + escapeLikePattern(raw) + "%"
+	return q.Joins("JOIN scan_bodies ON scan_bodies.scan_id = scans.id").
+		Where(LikeClause(q, "scan_bodies.content"), pattern)
+}
+
 // ApplyScanSearch applies the free-text q filter to a scans query. The dialect
 // decides between the indexed path (FTS5 on SQLite, tsvector on Postgres, both
 // ranked) and the historical LIKE fallback. The boolean reports whether the
@@ -80,4 +95,38 @@ func ApplyScanSearch(q *gorm.DB, raw string) (*gorm.DB, bool) {
 // ScanSearchHit. Call it only when ApplyScanSearch reported the indexed path.
 func WithSearchSnippet(q *gorm.DB) *gorm.DB {
 	return DialectOf(q).Search().WithSnippet(q)
+}
+
+// ApplyScanBodySearch applies the free-text q filter over the extracted body
+// text in scan_bodies. Like ApplyScanSearch, the boolean reports whether the
+// indexed (ranked) path was used.
+func ApplyScanBodySearch(q *gorm.DB, raw string) (*gorm.DB, bool) {
+	if q == nil || strings.TrimSpace(raw) == "" {
+		return q, false
+	}
+	return DialectOf(q).Search().ApplyBody(q, raw)
+}
+
+// WithScanBodySnippet adds the highlighted body snippet projection used by
+// ScanSearchHit. Call it only when ApplyScanBodySearch reported the indexed
+// path.
+func WithScanBodySnippet(q *gorm.DB) *gorm.DB {
+	return DialectOf(q).Search().WithBodySnippet(q)
+}
+
+// WithSearchSnippetForScope adds the snippet projection for the scope that
+// produced the search, so callers can stay scope-agnostic.
+func WithSearchSnippetForScope(q *gorm.DB, scope string) *gorm.DB {
+	if scope == SearchScopeBody {
+		return WithScanBodySnippet(q)
+	}
+	return WithSearchSnippet(q)
+}
+
+// BodySearchAvailable reports whether the dialect's body-content index exists.
+func BodySearchAvailable(gdb *gorm.DB) bool {
+	if gdb == nil {
+		return false
+	}
+	return DialectOf(gdb).Search().BodyAvailable(gdb)
 }

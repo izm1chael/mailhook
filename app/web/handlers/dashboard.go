@@ -1,6 +1,10 @@
 package handlers
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -11,15 +15,18 @@ import (
 
 	"github.com/izm1chael/mailhook/auth"
 	"github.com/izm1chael/mailhook/db"
+	"github.com/izm1chael/mailhook/pipeline"
+	"github.com/izm1chael/mailhook/util"
 	"github.com/izm1chael/mailhook/web"
 )
 
 // DashboardHandler serves the main overview page.
 type DashboardHandler struct {
-	gdb        *db.DB
-	middleware *auth.Middleware
-	dataDir    string
-	log        *slog.Logger
+	gdb         *db.DB
+	middleware  *auth.Middleware
+	dataDir     string
+	log         *slog.Logger
+	bodyIndexer *pipeline.BodyIndexer
 }
 
 // NewDashboardHandler creates a DashboardHandler. dataDir locates the external
@@ -28,15 +35,37 @@ func NewDashboardHandler(gdb *db.DB, middleware *auth.Middleware, dataDir string
 	return &DashboardHandler{gdb: gdb, middleware: middleware, dataDir: dataDir, log: log}
 }
 
+// SetBodyIndexer wires the body-index backfill worker used by the admin
+// backfill/status endpoints. A nil worker disables them.
+func (h *DashboardHandler) SetBodyIndexer(indexer *pipeline.BodyIndexer) { h.bodyIndexer = indexer }
+
+// scanSearch describes how the free-text q filter ran: which index scope was
+// searched and whether the ranked index path (rather than LIKE) was used.
+type scanSearch struct {
+	Scope   string
+	Indexed bool
+}
+
+// bodySearchRequested reports whether the body checkbox is set. Body search is
+// only meaningful together with q; applyScanFilters ignores it otherwise.
+func bodySearchRequested(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true":
+		return true
+	}
+	return false
+}
+
 // applyScanFilters applies the scan search filters shared by the JSON API, the
 // CSV export and the server-rendered lists. All values are bound as query
 // parameters; LIKE patterns are escaped so user input cannot inject wildcards.
-// The free-text q filter uses FTS5 MATCH when the index is available; the
-// boolean reports that, because the query is then already ranked by bm25.
-func applyScanFilters(r *http.Request, q *gorm.DB) (*gorm.DB, map[string]string, bool) {
+// The free-text q filter searches message metadata by default and the extracted
+// body text when body=1; scanSearch reports which scope ran and whether it used
+// the ranked index (the query is then already ordered by rank).
+func applyScanFilters(r *http.Request, q *gorm.DB) (*gorm.DB, map[string]string, scanSearch) {
 	applied := map[string]string{}
 	query := r.URL.Query()
-	fts := false
+	search := scanSearch{Scope: db.SearchScopeMetadata}
 
 	// Tenant isolation is not a filter the caller can clear: every scan list,
 	// export and dashboard query is scoped to the session's organization.
@@ -69,7 +98,13 @@ func applyScanFilters(r *http.Request, q *gorm.DB) (*gorm.DB, map[string]string,
 		}
 	}
 	if v := query.Get("q"); v != "" {
-		q, fts = db.ApplyScanSearch(q, v)
+		if bodySearchRequested(query.Get("body")) {
+			search.Scope = db.SearchScopeBody
+			q, search.Indexed = db.ApplyScanBodySearch(q, v)
+			applied["body"] = "1"
+		} else {
+			q, search.Indexed = db.ApplyScanSearch(q, v)
+		}
 		applied["q"] = v
 	}
 	if v := query.Get("from_date"); v != "" {
@@ -84,22 +119,87 @@ func applyScanFilters(r *http.Request, q *gorm.DB) (*gorm.DB, map[string]string,
 			applied["to_date"] = v
 		}
 	}
-	return q, applied, fts
+	return q, applied, search
 }
 
 // buildScanFilters applies common query params to a GORM query and returns active filter values.
-func buildScanFilters(r *http.Request, q *gorm.DB) (*gorm.DB, map[string]string, bool) {
+func buildScanFilters(r *http.Request, q *gorm.DB) (*gorm.DB, map[string]string, scanSearch) {
 	return applyScanFilters(r, q)
+}
+
+// auditBodySearch records a body-content search. Only a digest of the terms is
+// stored (never the raw query, which may contain PII), plus the term count, the
+// match count, the non-q filters and whether the returned page was truncated.
+// An audit failure never fails the read.
+func auditBodySearch(r *http.Request, gdb *db.DB, applied map[string]string, search scanSearch, resultCount int64, returned int) {
+	if gdb == nil || search.Scope != db.SearchScopeBody {
+		return
+	}
+	terms := strings.TrimSpace(r.URL.Query().Get("q"))
+	if terms == "" {
+		return
+	}
+	sum := sha256.Sum256([]byte(terms))
+	filters := make(map[string]string, len(applied))
+	for key, value := range applied {
+		if key != "q" {
+			filters[key] = value
+		}
+	}
+	entry := &db.EnterpriseAuditLog{
+		OrganizationID: requestOrgID(r),
+		Actor:          actorFromRequest(r),
+		Action:         db.ActionEMLBodySearch,
+		ResourceType:   "scan_search",
+		Details: db.AuditDetails(map[string]any{
+			"terms_sha256": hex.EncodeToString(sum[:]),
+			"term_count":   len(strings.Fields(terms)),
+			"result_count": resultCount,
+			"filters":      filters,
+			"truncated":    resultCount > int64(returned),
+		}),
+	}
+	if sess := auth.SessionFromContext(r); sess != nil {
+		entry.UserID = sess.UserID
+		entry.IPAddress = sess.IPAddr
+	}
+	_ = gdb.AuditEnterprise(entry) //nolint:errcheck // audit is best-effort on reads
+}
+
+// savedSearchPageState loads the saved-search picker state shared by the
+// dashboard, quarantine and All mail pages. Ownership is the session user;
+// admins may also delete other users' searches from the picker.
+func (h *DashboardHandler) savedSearchPageState(r *http.Request) (searches []db.SavedSearch, userID uint, isAdmin bool) {
+	if sess := auth.SessionFromContext(r); sess != nil {
+		userID = sess.UserID
+		isAdmin = sess.Role == db.RoleAdmin
+	}
+	var err error
+	searches, err = h.gdb.ListSavedSearchesForUser(requestOrgID(r), userID)
+	if err != nil && h.log != nil {
+		h.log.Warn("saved searches load failed", "err", err)
+	}
+	return
 }
 
 // GetDashboard renders the dashboard with recent scans and summary stats.
 func (h *DashboardHandler) GetDashboard(w http.ResponseWriter, r *http.Request) {
 	csrfToken := csrfFromRequest(h.middleware, w, r)
+	savedSearches, currentUserID, isAdmin := h.savedSearchPageState(r)
 
 	orgID := requestOrgID(r)
-	baseQ, applied, _ := buildScanFilters(r, h.gdb.Model(&db.Scan{}))
-	var recentScans []db.Scan
-	baseQ.Order("created_at desc").Limit(100).Find(&recentScans)
+	baseQ, applied, search := buildScanFilters(r, h.gdb.Model(&db.Scan{}))
+	var matched int64
+	if search.Scope == db.SearchScopeBody && applied["q"] != "" {
+		baseQ.Count(&matched)
+	}
+	var recentScans []db.ScanSearchHit
+	listQ := baseQ.Order("created_at desc").Limit(100)
+	if search.Indexed {
+		listQ = db.WithSearchSnippetForScope(listQ, search.Scope)
+	}
+	listQ.Scan(&recentScans)
+	auditBodySearch(r, h.gdb, applied, search, matched, 100)
 
 	var total, quarantined, deleted int64
 	h.gdb.Model(&db.Scan{}).Where("organization_id = ?", orgID).Count(&total)
@@ -120,25 +220,36 @@ func (h *DashboardHandler) GetDashboard(w http.ResponseWriter, r *http.Request) 
 		"Page":           "dashboard",
 		"Nav":            "dashboard",
 		"Filters":        applied,
+		"SearchScope":    search.Scope,
+		"Highlight":      util.SafeHighlight,
 		"VerdictOptions": []string{"CLEAN", "SPAM", "PHISH", "MALWARE", "SUSPICIOUS"},
+		"SavedSearches":  savedSearches,
+		"CurrentUserID":  currentUserID,
+		"IsAdmin":        isAdmin,
 	})
 }
 
 // GetQuarantine renders the quarantine view.
 func (h *DashboardHandler) GetQuarantine(w http.ResponseWriter, r *http.Request) {
 	csrfToken := csrfFromRequest(h.middleware, w, r)
+	savedSearches, currentUserID, isAdmin := h.savedSearchPageState(r)
 
 	page, limit := paginationParams(r, 50)
 	offset := (page - 1) * limit
 
 	baseQ := h.gdb.Model(&db.Scan{}).Where("status = ?", db.StatusQuarantined)
-	baseQ, applied, _ := buildScanFilters(r, baseQ)
+	baseQ, applied, search := buildScanFilters(r, baseQ)
 
 	var total int64
 	baseQ.Count(&total)
 
-	var scans []db.Scan
-	baseQ.Order("created_at desc").Limit(limit).Offset(offset).Find(&scans)
+	var scans []db.ScanSearchHit
+	listQ := baseQ.Order("created_at desc").Limit(limit).Offset(offset)
+	if search.Indexed {
+		listQ = db.WithSearchSnippetForScope(listQ, search.Scope)
+	}
+	listQ.Scan(&scans)
+	auditBodySearch(r, h.gdb, applied, search, total, limit)
 
 	web.Render(w, r, "quarantine.html", map[string]interface{}{
 		"CSRFToken":      csrfToken,
@@ -149,7 +260,12 @@ func (h *DashboardHandler) GetQuarantine(w http.ResponseWriter, r *http.Request)
 		"Pages":          totalPages(total, limit),
 		"Nav":            "quarantine",
 		"Filters":        applied,
+		"SearchScope":    search.Scope,
+		"Highlight":      util.SafeHighlight,
 		"VerdictOptions": []string{"CLEAN", "SPAM", "PHISH", "MALWARE", "SUSPICIOUS"},
+		"SavedSearches":  savedSearches,
+		"CurrentUserID":  currentUserID,
+		"IsAdmin":        isAdmin,
 	})
 }
 
@@ -161,10 +277,10 @@ func (h *DashboardHandler) GetBackfill(w http.ResponseWriter, r *http.Request) {
 	offset := (page - 1) * limit
 
 	baseQ := h.gdb.Model(&db.Scan{}).Where("source = ?", db.SourceBackfill)
-	baseQ, applied, _ := buildScanFilters(r, baseQ)
-
+	baseQ, applied, search := buildScanFilters(r, baseQ)
 	var total int64
 	baseQ.Count(&total)
+	auditBodySearch(r, h.gdb, applied, search, total, limit)
 
 	var scans []db.Scan
 	baseQ.Order("created_at desc").Limit(limit).Offset(offset).Find(&scans)
@@ -187,16 +303,22 @@ func (h *DashboardHandler) GetBackfill(w http.ResponseWriter, r *http.Request) {
 // pagination over the whole table (the dashboard only shows the latest 100).
 func (h *DashboardHandler) GetMail(w http.ResponseWriter, r *http.Request) {
 	csrfToken := csrfFromRequest(h.middleware, w, r)
+	savedSearches, currentUserID, isAdmin := h.savedSearchPageState(r)
 
 	page, limit := paginationParams(r, 50)
 	offset := (page - 1) * limit
 
-	baseQ, applied, _ := buildScanFilters(r, h.gdb.Model(&db.Scan{}))
+	baseQ, applied, search := buildScanFilters(r, h.gdb.Model(&db.Scan{}))
 	var total int64
 	baseQ.Count(&total)
 
-	var scans []db.Scan
-	baseQ.Order("created_at desc").Limit(limit).Offset(offset).Find(&scans)
+	var scans []db.ScanSearchHit
+	listQ := baseQ.Order("created_at desc").Limit(limit).Offset(offset)
+	if search.Indexed {
+		listQ = db.WithSearchSnippetForScope(listQ, search.Scope)
+	}
+	listQ.Scan(&scans)
+	auditBodySearch(r, h.gdb, applied, search, total, limit)
 
 	pages := totalPages(total, limit)
 	data := map[string]interface{}{
@@ -211,9 +333,14 @@ func (h *DashboardHandler) GetMail(w http.ResponseWriter, r *http.Request) {
 		"NextURL":         scanPageURL(r, page+1, limit),
 		"Nav":             "mail",
 		"Filters":         applied,
+		"SearchScope":     search.Scope,
+		"Highlight":       util.SafeHighlight,
 		"VerdictOptions":  []string{"CLEAN", "SPAM", "PHISH", "MALWARE", "SUSPICIOUS"},
 		"StatusOptions":   []string{db.StatusInbox, db.StatusQuarantined, db.StatusReleased, db.StatusDeleted, db.StatusLearnedHam, db.StatusLearnedSpam},
 		"SourceOptions":   []string{db.SourceBackfill},
+		"SavedSearches":   savedSearches,
+		"CurrentUserID":   currentUserID,
+		"IsAdmin":         isAdmin,
 	}
 	if page >= pages {
 		data["NextURL"] = ""
@@ -475,4 +602,33 @@ func escapeLike(s string) string {
 	s = strings.ReplaceAll(s, `%`, `\%`)
 	s = strings.ReplaceAll(s, `_`, `\_`)
 	return s
+}
+
+// PostBodyIndexBackfill handles POST /api/settings/body-index/backfill. It
+// starts the resumable body-index backfill in the background and returns the
+// initial status. The request context is detached from cancellation so the
+// worker survives the response; it is stopped by BodyIndexer.Stop at shutdown.
+func (h *DashboardHandler) PostBodyIndexBackfill(w http.ResponseWriter, r *http.Request) {
+	if h.bodyIndexer == nil {
+		respondJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "body index backfill is not configured"})
+		return
+	}
+	status, err := h.bodyIndexer.Start(context.WithoutCancel(r.Context()))
+	switch {
+	case err == nil:
+		respondJSON(w, http.StatusAccepted, status)
+	case errors.Is(err, pipeline.ErrBodyIndexRunning), errors.Is(err, pipeline.ErrBodyIndexLocked):
+		respondJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+	default:
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+}
+
+// GetBodyIndexStatus handles GET /api/settings/body-index/status.
+func (h *DashboardHandler) GetBodyIndexStatus(w http.ResponseWriter, r *http.Request) {
+	if h.bodyIndexer == nil {
+		respondJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "body index backfill is not configured"})
+		return
+	}
+	respondJSON(w, http.StatusOK, h.bodyIndexer.Status())
 }

@@ -97,6 +97,7 @@ func (p *Pipeline) clusterCampaign(ctx context.Context, scan *db.Scan, email *Em
 
 	now := time.Now()
 	var created, joined bool
+	var createdCampaign *db.Campaign
 	err := p.gdb.Write(func(tx *gorm.DB) error {
 		if ctx != nil && ctx.Err() != nil {
 			return nil
@@ -121,12 +122,16 @@ func (p *Pipeline) clusterCampaign(ctx context.Context, scan *db.Scan, email *Em
 			joined, err = db.AttachCampaignMember(tx, campaign, scan, campaign.Key, now)
 			return err
 		}
-		created, err = db.CreateCampaignWithMember(tx, &db.Campaign{
+		candidate := &db.Campaign{
 			OrganizationID: scan.OrganizationID,
 			Key:            ind.primary(),
 			Kind:           ind.kind(),
 			Verdict:        scan.Verdict,
-		}, scan, ind.primary(), now)
+		}
+		created, err = db.CreateCampaignWithMember(tx, candidate, scan, ind.primary(), now)
+		if created {
+			createdCampaign = candidate
+		}
 		return err
 	})
 	if err != nil {
@@ -138,6 +143,26 @@ func (p *Pipeline) clusterCampaign(ctx context.Context, scan *db.Scan, email *Em
 	}
 	if joined {
 		metrics.CampaignMembersAdded.Inc()
+	}
+	// Group a newly opened campaign into a case after the clustering
+	// transaction committed. Best-effort: a case failure never changes the
+	// campaign or the message's verdict.
+	if createdCampaign != nil {
+		if _, err := db.EnsureCaseForLink(p.gdb, db.CaseSeed{
+			OrganizationID: createdCampaign.OrganizationID,
+			Title:          "PHISH campaign: " + createdCampaign.Key,
+			Severity:       db.CaseSeverityForCampaignRisk(createdCampaign.Risk),
+			LinkType:       db.CaseLinkCampaign,
+			LinkID:         createdCampaign.ID,
+			Actor:          "system:campaign",
+			Details: map[string]any{
+				"campaign_id": createdCampaign.ID,
+				"verdict":     createdCampaign.Verdict,
+				"risk":        createdCampaign.Risk,
+			},
+		}); err != nil {
+			log.Warn("campaign case auto-open failed", "campaign_id", createdCampaign.ID, "err", err)
+		}
 	}
 }
 

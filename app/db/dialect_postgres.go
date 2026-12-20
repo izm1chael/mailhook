@@ -254,6 +254,84 @@ func (postgresSearch) WithSnippet(q *gorm.DB) *gorm.DB {
 		'StartSel=<mark>, StopSel=</mark>, MaxWords=20, MinWords=4') AS search_snippet`, text)
 }
 
+// ── body search (tsvector over scan_bodies) ───────────────────────────────
+
+// postgresBodySearchColumn is the generated tsvector column on scan_bodies.
+// Like scans.search_tsv it is created by EnsureBody, not by a GORM model field,
+// so AutoMigrate never manages the expression or the GIN index.
+const postgresBodySearchColumn = "content_tsv"
+
+func (postgresSearch) BodyAvailable(gdb *gorm.DB) bool {
+	if gdb == nil {
+		return false
+	}
+	var exists int64
+	err := gdb.Raw(`SELECT count(*) FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = 'scan_bodies' AND column_name = ?`,
+		postgresBodySearchColumn).Scan(&exists).Error
+	return err == nil && exists > 0
+}
+
+// EnsureBody idempotently creates the tsvector column, its GIN index and the
+// trigger that keeps it in sync, then backfills rows the trigger has not seen.
+func (postgresSearch) EnsureBody(gdb *gorm.DB) error {
+	var exists int64
+	if err := gdb.Raw(`SELECT count(*) FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = 'scan_bodies' AND column_name = ?`,
+		postgresBodySearchColumn).Scan(&exists).Error; err != nil {
+		return fmt.Errorf("inspect scan_bodies.%s: %w", postgresBodySearchColumn, err)
+	}
+	if exists == 0 {
+		if err := gdb.Exec(`ALTER TABLE scan_bodies ADD COLUMN ` + postgresBodySearchColumn + ` tsvector`).Error; err != nil {
+			return fmt.Errorf("add scan_bodies.%s: %w", postgresBodySearchColumn, err)
+		}
+	}
+	if err := gdb.Exec(`CREATE OR REPLACE FUNCTION scan_bodies_search_tsv_refresh() RETURNS trigger AS $$
+BEGIN
+	NEW.` + postgresBodySearchColumn + ` := to_tsvector('simple', coalesce(NEW.content, ''));
+	RETURN NEW;
+END
+$$ LANGUAGE plpgsql`).Error; err != nil {
+		return fmt.Errorf("create scan_bodies tsvector function: %w", err)
+	}
+	if err := gdb.Exec(`DROP TRIGGER IF EXISTS scan_bodies_search_tsv_biu ON scan_bodies`).Error; err != nil {
+		return fmt.Errorf("drop scan_bodies tsvector trigger: %w", err)
+	}
+	if err := gdb.Exec(`CREATE TRIGGER scan_bodies_search_tsv_biu BEFORE INSERT OR UPDATE ON scan_bodies
+		FOR EACH ROW EXECUTE FUNCTION scan_bodies_search_tsv_refresh()`).Error; err != nil {
+		return fmt.Errorf("install scan_bodies tsvector trigger: %w", err)
+	}
+	if err := gdb.Exec(`CREATE INDEX IF NOT EXISTS idx_scan_bodies_search_tsv ON scan_bodies USING GIN (` +
+		postgresBodySearchColumn + `)`).Error; err != nil {
+		return fmt.Errorf("create scan_bodies tsvector index: %w", err)
+	}
+	if err := gdb.Exec(`UPDATE scan_bodies SET ` + postgresBodySearchColumn +
+		` = to_tsvector('simple', coalesce(content, '')) WHERE ` + postgresBodySearchColumn + ` IS NULL`).Error; err != nil {
+		return fmt.Errorf("backfill scan_bodies tsvector: %w", err)
+	}
+	return nil
+}
+
+func (postgresSearch) ApplyBody(q *gorm.DB, raw string) (*gorm.DB, bool) {
+	if !(postgresSearch{}).BodyAvailable(q) {
+		return applyLikeBodySearch(q, raw), false
+	}
+	q = q.Joins("JOIN scan_bodies ON scan_bodies.scan_id = scans.id").
+		Where("scan_bodies.content_tsv @@ plainto_tsquery('simple', ?)", raw).
+		Order(clause.OrderBy{Expression: clause.Expr{
+			SQL:  "ts_rank_cd(scan_bodies.content_tsv, plainto_tsquery('simple', ?)) DESC",
+			Vars: []any{raw},
+		}})
+	return q.Set(searchRawKey, raw), true
+}
+
+func (postgresSearch) WithBodySnippet(q *gorm.DB) *gorm.DB {
+	raw, _ := q.Get(searchRawKey)
+	text, _ := raw.(string)
+	return q.Select(`scans.*, ts_headline('simple', scan_bodies.content, plainto_tsquery('simple', ?),
+		'StartSel=<mark>, StopSel=</mark>, MaxWords=20, MinWords=4') AS search_snippet`, text)
+}
+
 // ── audit guards ───────────────────────────────────────────────────────────
 
 // postgresAuditGuards installs the same trigger names as SQLite plus TRUNCATE

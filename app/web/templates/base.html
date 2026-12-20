@@ -19,6 +19,7 @@
   <a href="/" class="text-sm hover:text-white {{if eq .Nav "dashboard"}}text-white font-semibold{{else}}text-gray-400{{end}}">Dashboard</a>
   <a href="/quarantine" class="text-sm hover:text-white {{if eq .Nav "quarantine"}}text-white font-semibold{{else}}text-gray-400{{end}}">Quarantine</a>
   <a href="/campaigns" class="text-sm hover:text-white {{if eq .Nav "campaigns"}}text-white font-semibold{{else}}text-gray-400{{end}}">Campaigns</a>
+  {{if .CanAudit}}<a href="/cases" class="text-sm hover:text-white {{if eq .Nav "cases"}}text-white font-semibold{{else}}text-gray-400{{end}}">Cases</a>{{end}}
   {{if .CanAudit}}<a href="/reports" class="text-sm hover:text-white {{if eq .Nav "reports"}}text-white font-semibold{{else}}text-gray-400{{end}}">Reports</a>{{end}}
   <a href="/mail" class="text-sm hover:text-white {{if eq .Nav "mail"}}text-white font-semibold{{else}}text-gray-400{{end}}">All mail</a>
   <a href="/backfill" class="text-sm hover:text-white {{if eq .Nav "backfill"}}text-white font-semibold{{else}}text-gray-400{{end}}">Backfill</a>
@@ -95,6 +96,51 @@ Alpine.data('passwordModal', () => ({
       if (!r.ok) { this.error = d.error || ('HTTP ' + r.status); return; }
       this.message = 'Password changed'; this.current = ''; this.next = '';
     } catch (e) { this.error = 'Request failed'; } finally { this.busy = false; }
+  }
+}))
+// Saved-search picker shared by the dashboard, quarantine and All mail pages.
+// Initial state comes from the page data; pages that do not include the
+// partial render harmless defaults.
+Alpine.data('savedSearches', () => ({
+  searches: {{if .SavedSearches}}{{toJSON .SavedSearches}}{{else}}[]{{end}},
+  currentUserID: {{if .CurrentUserID}}{{.CurrentUserID}}{{else}}0{{end}},
+  isAdmin: {{if .IsAdmin}}true{{else}}false{{end}},
+  open: false, name: '', shareWithOrg: false, message: '', error: '',
+  get mineSearches() { return this.searches.filter(s => s.owner_id === this.currentUserID); },
+  get sharedSearches() { return this.searches.filter(s => s.shared && s.owner_id !== this.currentUserID); },
+  canDelete(s) { return this.isAdmin || s.owner_id === this.currentUserID; },
+  canSave() { return this.name.trim().length > 0; },
+  toggle() { this.open = !this.open; this.message = ''; this.error = ''; },
+  close() { this.open = false; },
+  apply(s) { location = window.location.pathname + '?' + (s.query || ''); },
+  currentQuery() {
+    const params = new URLSearchParams(window.location.search);
+    params.delete('page');
+    params.delete('page_size');
+    return params.toString();
+  },
+  async save() {
+    this.error = ''; this.message = '';
+    try {
+      const r = await fetch('/api/saved-searches', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrf()},
+        body: JSON.stringify({name: this.name, query: this.currentQuery(), shared: this.shareWithOrg})
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) { this.error = d.error || ('HTTP ' + r.status); return; }
+      this.searches.push(d);
+      this.name = ''; this.shareWithOrg = false; this.message = 'Saved';
+    } catch (e) { this.error = 'Request failed'; }
+  },
+  async remove(s) {
+    if (!confirm('Delete saved search "' + s.name + '"?')) return;
+    this.error = '';
+    const r = await fetch('/api/saved-searches/' + s.id, {
+      method: 'DELETE', headers: {'X-CSRF-Token': csrf()}
+    });
+    if (!r.ok) { this.error = 'Delete failed'; return; }
+    this.searches = this.searches.filter(x => x.id !== s.id);
   }
 }))
 })

@@ -122,3 +122,43 @@ func TestCorrelateScanPipelineHook(t *testing.T) {
 		t.Fatalf("clean scan escalated = %d err = %v, want 0", escalated, err)
 	}
 }
+
+func TestCorrelateMailboxAutoOpensOneCase(t *testing.T) {
+	gdb := newATOTestDB(t)
+	org := atoTestOrg(t, gdb)
+	_, mailbox := seedConnectorMailbox(t, gdb, org.ID, connectors.ProviderMicrosoft365, "alice@example.com")
+	now := time.Now().UTC()
+	event := seedATOEvent(t, gdb, org.ID, mailbox.ID, mailbox.Address, now.Add(-2*time.Hour), now)
+	seedScan(t, gdb, org.ID, mailbox.ID, db.VerdictPhish, now.Add(-time.Hour))
+
+	alert := func(context.Context, *db.ATOEvent, *db.Scan, string) {}
+	if escalated, err := CorrelateMailbox(context.Background(), gdb, mailbox.ID, 24*time.Hour, alert); err != nil || escalated != 1 {
+		t.Fatalf("escalated = %d err = %v, want 1", escalated, err)
+	}
+
+	var links []db.CaseLink
+	if err := gdb.Where("link_type = ? AND link_id = ?", db.CaseLinkATOEvent, event.ID).Find(&links).Error; err != nil {
+		t.Fatalf("load case links: %v", err)
+	}
+	if len(links) != 1 {
+		t.Fatalf("case links = %d, want 1", len(links))
+	}
+	var c db.Case
+	if err := gdb.First(&c, links[0].CaseID).Error; err != nil {
+		t.Fatalf("load case: %v", err)
+	}
+	wantTitle := "ATO: " + KindInboxRuleForward + " on " + mailbox.Address
+	if c.Severity != db.CaseSeverityCritical || c.Title != wantTitle {
+		t.Fatalf("case = %+v, want critical %q", c, wantTitle)
+	}
+
+	// The CAS already won: a second run must not open another case.
+	if escalated, err := CorrelateMailbox(context.Background(), gdb, mailbox.ID, 24*time.Hour, alert); err != nil || escalated != 0 {
+		t.Fatalf("second run escalated = %d err = %v, want 0", escalated, err)
+	}
+	var cases int64
+	gdb.Model(&db.Case{}).Count(&cases)
+	if cases != 1 {
+		t.Fatalf("cases = %d, want 1", cases)
+	}
+}

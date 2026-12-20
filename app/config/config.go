@@ -29,6 +29,14 @@ const (
 	AuthXOAuth2     = "xoauth2"
 )
 
+// Body-index size bounds in bytes. Below the minimum a body is barely
+// searchable; above the maximum the index outweighs its investigative value.
+const (
+	DefaultBodyIndexMaxBytes = 128 << 10
+	MinBodyIndexMaxBytes     = 16 << 10
+	MaxBodyIndexMaxBytes     = 1 << 20
+)
+
 // AccountConfig holds the IMAP credentials and folder settings for one mailbox.
 type AccountConfig struct {
 	Name          string `yaml:"name"`
@@ -198,6 +206,12 @@ type Config struct {
 	// zip attachments; MaxReportBytes caps the decompressed report size.
 	DMARCIngestEnabled  bool
 	DMARCMaxReportBytes int64
+
+	// Body-content search over the bounded text extracted from EML bodies.
+	// Indexing is best-effort and never affects a verdict; MaxBytes bounds the
+	// stored text per message (16 KiB .. 1 MiB).
+	BodyIndexEnabled  bool
+	BodyIndexMaxBytes int
 
 	// Logging
 	LogLevel  string
@@ -571,6 +585,12 @@ func Load() (*Config, error) {
 		return nil, parseErr
 	}
 	if cfg.DMARCMaxReportBytes, parseErr = getEnvInt64("MAILHOOK_DMARC_MAX_REPORT_BYTES", 10<<20); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.BodyIndexEnabled, parseErr = getEnvBool("MAILHOOK_BODY_INDEX_ENABLED", true); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.BodyIndexMaxBytes, parseErr = getEnvInt("MAILHOOK_BODY_INDEX_MAX_BYTES", DefaultBodyIndexMaxBytes); parseErr != nil {
 		return nil, parseErr
 	}
 	if cfg.InsecureCookies, parseErr = getEnvBool("MAILHOOK_INSECURE_COOKIES", false); parseErr != nil {
@@ -1126,6 +1146,12 @@ func (c *Config) validate() error {
 	// startup instead of at the first report.
 	if c.DMARCMaxReportBytes <= 0 {
 		return fmt.Errorf("MAILHOOK_DMARC_MAX_REPORT_BYTES must be greater than zero")
+	}
+	// The body index bounds are validated even when indexing is disabled so a
+	// typo fails at startup rather than at the first backfill.
+	if c.BodyIndexMaxBytes < MinBodyIndexMaxBytes || c.BodyIndexMaxBytes > MaxBodyIndexMaxBytes {
+		return fmt.Errorf("MAILHOOK_BODY_INDEX_MAX_BYTES must be between %d and %d",
+			MinBodyIndexMaxBytes, MaxBodyIndexMaxBytes)
 	}
 
 	if c.DNSBLTimeout <= 0 {

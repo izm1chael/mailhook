@@ -3,6 +3,7 @@ package storage
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -89,6 +90,17 @@ func (s *Store) Read(relPath string) ([]byte, error) {
 		return nil, err
 	}
 	return os.ReadFile(absPath) // #nosec G304 -- absPath comes from safeAbs() which rejects traversal outside dataDir
+}
+
+// Open returns the stored EML as a streaming reader. Backfill callers use it
+// so a large message is parsed incrementally instead of being loaded whole.
+// The caller must close the returned reader.
+func (s *Store) Open(relPath string) (io.ReadCloser, error) {
+	absPath, err := s.safeAbs(relPath)
+	if err != nil {
+		return nil, err
+	}
+	return os.Open(absPath) // #nosec G304 -- absPath comes from safeAbs() which rejects traversal outside dataDir
 }
 
 // Delete removes the EML file at relPath.

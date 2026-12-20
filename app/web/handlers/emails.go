@@ -33,33 +33,35 @@ func (h *EmailsHandler) SetSIEM(exporter *siem.Exporter) { h.siem = exporter }
 
 // ListScans handles GET /api/scans
 // Supports query params: status, verdict, account, from, to, subject,
-// message_id, q, source, from_date, to_date, page, limit.
+// message_id, q, body, source, from_date, to_date, page, limit.
 func (h *EmailsHandler) ListScans(w http.ResponseWriter, r *http.Request) {
 	page, limit := paginationParams(r, 50)
 	offset := (page - 1) * limit
 
-	q, _, fts := applyScanFilters(r, h.gdb.Model(&db.Scan{}))
-	// bm25 ranking is already applied for FTS matches; created_at is only a
-	// stable tie-breaker (GORM appends order clauses).
+	q, applied, search := applyScanFilters(r, h.gdb.Model(&db.Scan{}))
+	// bm25/ts_rank_cd ranking is already applied for indexed matches;
+	// created_at is only a stable tie-breaker (GORM appends order clauses).
 	q = q.Order("created_at desc")
 
 	var total int64
 	q.Count(&total)
 
 	scans := make([]db.ScanSearchHit, 0)
-	if fts {
-		q = db.WithSearchSnippet(q)
+	if search.Indexed {
+		q = db.WithSearchSnippetForScope(q, search.Scope)
 	}
 	// Scan (not Find) so the optional search_snippet projection maps onto the
 	// hit wrapper without GORM adding it to every plain scans SELECT.
 	q.Limit(limit).Offset(offset).Scan(&scans)
+	auditBodySearch(r, h.gdb, applied, search, total, limit)
 
 	respondJSON(w, http.StatusOK, map[string]interface{}{
-		"total": total,
-		"page":  page,
-		"pages": totalPages(total, limit),
-		"limit": limit,
-		"scans": scans,
+		"total":        total,
+		"page":         page,
+		"pages":        totalPages(total, limit),
+		"limit":        limit,
+		"search_scope": search.Scope,
+		"scans":        scans,
 	})
 }
 
@@ -228,11 +230,16 @@ func (h *EmailsHandler) PreviewHTML(w http.ResponseWriter, r *http.Request) {
 // Export handles GET /api/export — streams matching scans as a CSV download.
 func (h *EmailsHandler) Export(w http.ResponseWriter, r *http.Request) {
 	q := h.gdb.Model(&db.Scan{})
-	q, _, _ = applyScanFilters(r, q)
+	q, applied, search := applyScanFilters(r, q)
 
 	// Default to last 90 days when no date window is specified to prevent OOM on large tables.
 	if r.URL.Query().Get("from_date") == "" && r.URL.Query().Get("to_date") == "" {
 		q = q.Where("created_at >= ?", time.Now().AddDate(0, 0, -90))
+	}
+	if search.Scope == db.SearchScopeBody && applied["q"] != "" {
+		var matched int64
+		q.Count(&matched)
+		auditBodySearch(r, h.gdb, applied, search, matched, 5000)
 	}
 
 	fname := "mailhook-export-" + time.Now().Format("2006-01-02") + ".csv"

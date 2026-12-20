@@ -9,11 +9,11 @@ import (
 	"sync"
 
 	"github.com/PuerkitoBio/goquery"
-	"github.com/jaytaylor/html2text"
 
 	"github.com/izm1chael/mailhook/config"
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/pipeline"
+	"github.com/izm1chael/mailhook/util"
 )
 
 // CSS hiding technique patterns applied to inline style attribute values.
@@ -193,28 +193,17 @@ func (h *HiddenTextDetect) Scan(ctx context.Context, email *pipeline.Email) pipe
 	}
 }
 
-// Bounds for html2text-based text extraction inside one HTML body.
-const (
-	htMaxTextExtractions = 512      // max elements converted per body
-	htMaxExtractBytes    = 64 << 10 // max HTML bytes converted per element
-)
+// htMaxTextExtractions bounds how many elements are converted per HTML body:
+// a body with thousands of hidden elements must not multiply the parser cost.
+const htMaxTextExtractions = 512
 
-// htExtractText returns the readable text of an HTML fragment on one line.
-// html2text is used instead of goquery's Text() because it inserts whitespace
-// at block boundaries, so hidden words separated by tags cannot be glued into
-// a different token, and its output is deterministic.
+// htExtractText returns the readable text of an HTML fragment on one line via
+// the shared util converter. html2text (inside util.HTMLFragmentText) is used
+// instead of goquery's Text() because it inserts whitespace at block
+// boundaries, so hidden words separated by tags cannot be glued into a
+// different token, and its output is deterministic.
 func htExtractText(fragment string) string {
-	if fragment == "" {
-		return ""
-	}
-	if len(fragment) > htMaxExtractBytes {
-		fragment = fragment[:htMaxExtractBytes]
-	}
-	txt, err := html2text.FromString(fragment, html2text.Options{OmitLinks: true})
-	if err != nil {
-		return ""
-	}
-	return strings.Join(strings.Fields(txt), " ")
+	return util.HTMLFragmentText(fragment)
 }
 
 var (

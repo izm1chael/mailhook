@@ -1,0 +1,224 @@
+{{define "case_detail.html"}}<!DOCTYPE html>
+<html lang="en">
+<head>{{template "head" .}}</head>
+<body class="bg-gray-100 text-gray-900 min-h-screen dark:bg-gray-900 dark:text-gray-100">
+{{template "nav" .}}
+<main class="max-w-7xl mx-auto px-4 py-6">
+
+  <div class="mb-4">
+    <a href="/cases" class="text-sm text-blue-600 dark:text-blue-400 hover:underline">← All cases</a>
+  </div>
+
+  {{if .CanAction}}<div x-data="caseEditor({{.Case.ID}})">{{else}}<div>{{end}}
+    <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-5 mb-5">
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div class="min-w-0">
+          <h1 class="text-lg font-semibold break-words">Case #{{.Case.ID}}: {{.Case.Title}}</h1>
+          <div class="flex flex-wrap items-center gap-2 mt-2">
+            <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium
+              {{if eq .Case.Status "open"}}bg-blue-100 text-blue-800
+              {{else if eq .Case.Status "investigating"}}bg-amber-100 text-amber-800
+              {{else if eq .Case.Status "resolved"}}bg-green-100 text-green-800
+              {{else}}bg-gray-200 text-gray-700{{end}}">{{.Case.Status}}</span>
+            <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium
+              {{if eq .Case.Severity "critical"}}bg-red-100 text-red-800
+              {{else if eq .Case.Severity "high"}}bg-orange-100 text-orange-800
+              {{else if eq .Case.Severity "medium"}}bg-amber-100 text-amber-800
+              {{else}}bg-gray-100 text-gray-600{{end}}">{{.Case.Severity}}</span>
+            <span class="text-xs text-gray-400">assignee: {{if .Case.Assignee}}{{.Case.Assignee}}{{else}}unassigned{{end}}</span>
+          </div>
+          <p class="text-xs text-gray-400 mt-1">
+            opened by {{.Case.CreatedBy}} · {{.Case.CreatedAt.Format "2006-01-02 15:04"}} ·
+            updated {{.Case.UpdatedAt.Format "2006-01-02 15:04"}}
+          </p>
+        </div>
+        <div class="flex flex-wrap gap-1 items-center">
+          {{range .Tags}}<span class="px-2 py-0.5 rounded bg-gray-100 dark:bg-gray-700 text-xs text-gray-600 dark:text-gray-300">{{.}}</span>{{end}}
+        </div>
+      </div>
+
+      {{if .CanAction}}
+      <div class="mt-5 pt-4 border-t border-gray-100 dark:border-gray-700">
+        <div class="flex flex-wrap items-end gap-3">
+          <label class="text-xs text-gray-500 dark:text-gray-400">Status
+            <select x-ref="status" class="block mt-1 text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600">
+              {{range .StatusOptions}}<option value="{{.}}" {{if eq . $.Case.Status}}selected{{end}}>{{.}}</option>{{end}}
+            </select>
+          </label>
+          <label class="text-xs text-gray-500 dark:text-gray-400">Severity
+            <select x-ref="severity" class="block mt-1 text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600">
+              {{range .SeverityOptions}}<option value="{{.}}" {{if eq . $.Case.Severity}}selected{{end}}>{{.}}</option>{{end}}
+            </select>
+          </label>
+          <label class="text-xs text-gray-500 dark:text-gray-400">Assignee
+            <input x-ref="assignee" type="text" value="{{.Case.Assignee}}" maxlength="128"
+              class="block mt-1 text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 w-48">
+          </label>
+          <button type="button" x-on:click="save" x-bind:disabled="busy"
+            class="text-sm bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white px-4 py-2 rounded-lg transition-colors">Save</button>
+        </div>
+        <div class="flex flex-wrap items-end gap-2 mt-3">
+          <label class="text-xs text-gray-500 dark:text-gray-400">Tags
+            <input x-model="tagInput" type="text" maxlength="64" placeholder="add tag…"
+              class="block mt-1 text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 w-48">
+          </label>
+          <button type="button" x-on:click="addTag" x-bind:disabled="busy"
+            class="text-sm bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 px-3 py-2 rounded-lg transition-colors">Add tag</button>
+          {{range .Tags}}
+          <span class="inline-flex items-center gap-1 px-2 py-1 rounded bg-gray-100 dark:bg-gray-700 text-xs text-gray-600 dark:text-gray-300">
+            {{.}}
+            <button type="button" data-tag="{{.}}" x-on:click="removeTag($el.dataset.tag)"
+              class="text-gray-400 hover:text-red-600" title="remove tag">×</button>
+          </span>
+          {{end}}
+        </div>
+        <div class="flex flex-wrap items-end gap-2 mt-3">
+          <label class="text-xs text-gray-500 dark:text-gray-400">Link evidence
+            <select x-model="linkType" class="block mt-1 text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600">
+              {{range .LinkTypeOptions}}<option value="{{.}}">{{.}}</option>{{end}}
+            </select>
+          </label>
+          <label class="text-xs text-gray-500 dark:text-gray-400">Target id
+            <input x-model="linkID" type="number" min="1" class="block mt-1 text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 w-32">
+          </label>
+          <button type="button" x-on:click="addLink" x-bind:disabled="busy"
+            class="text-sm bg-gray-200 hover:bg-gray-300 dark:bg-gray-700 dark:hover:bg-gray-600 px-3 py-2 rounded-lg transition-colors">Add link</button>
+        </div>
+        <p x-show="error" x-text="error" x-cloak class="mt-3 text-sm text-red-600 dark:text-red-400"></p>
+        <p x-show="message" x-text="message" x-cloak class="mt-3 text-sm text-green-600 dark:text-green-400"></p>
+      </div>
+      {{end}}
+    </div>
+
+    <div class="grid gap-4 lg:grid-cols-2 mb-5">
+      {{range .LinkGroups}}
+      {{if .Total}}
+      <section class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-4">
+        <h2 class="text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">
+          {{.Type}}
+          <span class="text-gray-400 font-normal">({{.Total}})</span>
+        </h2>
+        <ul class="space-y-1 text-sm">
+          {{range .Links}}
+          <li class="flex items-center gap-2 min-w-0">
+            {{if .Href}}<a href="{{.Href}}" class="text-blue-600 dark:text-blue-400 hover:underline truncate">{{.Label}}</a>
+            {{else}}<span class="text-gray-500 dark:text-gray-400 truncate">{{.Label}}</span>{{end}}
+            {{if .AltHref}}<a href="{{.AltHref}}" class="text-xs text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 shrink-0">EML</a>{{end}}
+            {{if $.CanAction}}
+            <button type="button" x-on:click="removeLink({{.ID}})" class="ml-auto text-xs text-gray-400 hover:text-red-600 shrink-0">remove</button>
+            {{end}}
+          </li>
+          {{end}}
+        </ul>
+        {{if gt .Total (len .Links)}}<p class="mt-2 text-xs text-gray-400">Showing the first {{len .Links}} of {{.Total}}.</p>{{end}}
+      </section>
+      {{end}}
+      {{end}}
+    </div>
+
+    <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-5">
+      <h2 class="text-sm font-semibold text-gray-700 dark:text-gray-300 mb-3">
+        Notes <span class="text-gray-400 font-normal">({{.NoteTotal}})</span>
+      </h2>
+      <ol class="space-y-3">
+        {{range .Notes}}
+        <li class="border-l-2 border-gray-200 dark:border-gray-700 pl-3">
+          <div class="text-xs text-gray-400">{{.Author}} · {{.CreatedAt.Format "2006-01-02 15:04"}}</div>
+          <div class="text-sm text-gray-700 dark:text-gray-200 whitespace-pre-wrap break-words">{{.Body}}</div>
+        </li>
+        {{else}}
+        <li class="text-sm text-gray-400">No notes yet.</li>
+        {{end}}
+      </ol>
+      {{if .CanAction}}
+      <div class="mt-4 pt-4 border-t border-gray-100 dark:border-gray-700">
+        <textarea x-model="noteBody" rows="3" placeholder="Add a note…"
+          class="w-full text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600"></textarea>
+        <div class="flex justify-end mt-2">
+          <button type="button" x-on:click="addNote" x-bind:disabled="busy"
+            class="text-sm bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white px-4 py-2 rounded-lg transition-colors">Add note</button>
+        </div>
+      </div>
+      {{end}}
+    </div>
+  </div>
+</main>
+{{template "scripts" .}}
+{{if .CanAction}}
+<script nonce="{{.Nonce}}">
+document.addEventListener('alpine:init', () => {
+Alpine.data('caseEditor', (caseID) => ({
+  caseID,
+  noteBody: '',
+  tagInput: '',
+  linkType: 'scan',
+  linkID: '',
+  busy: false,
+  error: '',
+  message: '',
+  async request(url, method, body) {
+    const headers = {'X-CSRF-Token': csrf()};
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    const r = await fetch(url, {method, headers, body: body === undefined ? undefined : JSON.stringify(body)});
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+    return data;
+  },
+  async save() {
+    this.error = ''; this.message = ''; this.busy = true;
+    try {
+      await this.request('/api/cases/' + this.caseID, 'PATCH', {
+        status: this.$refs.status.value,
+        severity: this.$refs.severity.value,
+        assignee: this.$refs.assignee.value,
+      });
+      this.message = 'Saved';
+      location.reload();
+    } catch (e) { this.error = e.message; } finally { this.busy = false; }
+  },
+  async addNote() {
+    this.error = ''; this.message = ''; this.busy = true;
+    try {
+      await this.request('/api/cases/' + this.caseID + '/notes', 'POST', {body: this.noteBody});
+      this.noteBody = '';
+      location.reload();
+    } catch (e) { this.error = e.message; } finally { this.busy = false; }
+  },
+  async addTag() {
+    this.error = ''; this.message = ''; this.busy = true;
+    try {
+      await this.request('/api/cases/' + this.caseID + '/tags', 'POST', {tag: this.tagInput});
+      this.tagInput = '';
+      location.reload();
+    } catch (e) { this.error = e.message; } finally { this.busy = false; }
+  },
+  async removeTag(tag) {
+    this.error = ''; this.message = ''; this.busy = true;
+    try {
+      await this.request('/api/cases/' + this.caseID + '/tags/' + encodeURIComponent(tag), 'DELETE');
+      location.reload();
+    } catch (e) { this.error = e.message; } finally { this.busy = false; }
+  },
+  async addLink() {
+    this.error = ''; this.message = ''; this.busy = true;
+    try {
+      await this.request('/api/cases/' + this.caseID + '/links', 'POST', {
+        link_type: this.linkType, link_id: Number(this.linkID),
+      });
+      this.linkID = '';
+      location.reload();
+    } catch (e) { this.error = e.message; } finally { this.busy = false; }
+  },
+  async removeLink(linkID) {
+    this.error = ''; this.message = ''; this.busy = true;
+    try {
+      await this.request('/api/cases/' + this.caseID + '/links/' + linkID, 'DELETE');
+      location.reload();
+    } catch (e) { this.error = e.message; } finally { this.busy = false; }
+  },
+}))
+})
+</script>
+{{end}}
+</body>
+</html>{{end}}

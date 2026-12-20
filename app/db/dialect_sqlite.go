@@ -185,6 +185,89 @@ func (sqliteSearch) Ensure(gdb *gorm.DB) error {
 	return nil
 }
 
+// ── body search (FTS5 over scan_bodies) ───────────────────────────────────
+
+// scanBodiesFTSTable is the external-content FTS5 index over scan_bodies
+// (see migration v25). It is keyed by rowid = scan_bodies.scan_id and kept in
+// sync by triggers, so the content is never stored twice.
+const scanBodiesFTSTable = "scan_bodies_fts"
+
+func (sqliteSearch) BodyAvailable(gdb *gorm.DB) bool {
+	if gdb == nil {
+		return false
+	}
+	var n int64
+	err := gdb.Raw(`SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, scanBodiesFTSTable).Scan(&n).Error
+	return err == nil && n > 0
+}
+
+func (sqliteSearch) ApplyBody(q *gorm.DB, raw string) (*gorm.DB, bool) {
+	if match := EscapeFTSQuery(raw); match != "" && (sqliteSearch{}).BodyAvailable(q) {
+		return q.
+			Joins("JOIN "+scanBodiesFTSTable+" ON "+scanBodiesFTSTable+".rowid = scans.id").
+			Where(scanBodiesFTSTable+" MATCH ?", match).
+			Order("bm25(" + scanBodiesFTSTable + ")"), true
+	}
+	return applyLikeBodySearch(q, raw), false
+}
+
+func (sqliteSearch) WithBodySnippet(q *gorm.DB) *gorm.DB {
+	return q.Select("scans.*, snippet(" + scanBodiesFTSTable + ", -1, '<mark>', '</mark>', '…', 20) AS search_snippet")
+}
+
+// scanBodiesFTSCreate builds the external-content FTS5 index over scan_bodies.
+// content_rowid is the primary key scan_id, so rowid joins are direct.
+const scanBodiesFTSCreate = `CREATE VIRTUAL TABLE IF NOT EXISTS scan_bodies_fts USING fts5(
+	content, content='scan_bodies', content_rowid='scan_id', tokenize='unicode61')`
+
+// scanBodiesFTSTriggers keep the body index in sync with the pipeline's
+// upsert, backfill marker rows and retention deletes. The update trigger must
+// remove the old row with its exact old values before inserting the new one.
+var scanBodiesFTSTriggers = []string{
+	`CREATE TRIGGER IF NOT EXISTS scan_bodies_fts_ai AFTER INSERT ON scan_bodies BEGIN
+		INSERT INTO scan_bodies_fts(rowid, content) VALUES (new.scan_id, new.content);
+	END`,
+	`CREATE TRIGGER IF NOT EXISTS scan_bodies_fts_ad AFTER DELETE ON scan_bodies BEGIN
+		INSERT INTO scan_bodies_fts(scan_bodies_fts, rowid, content) VALUES ('delete', old.scan_id, old.content);
+	END`,
+	`CREATE TRIGGER IF NOT EXISTS scan_bodies_fts_au AFTER UPDATE ON scan_bodies BEGIN
+		INSERT INTO scan_bodies_fts(scan_bodies_fts, rowid, content) VALUES ('delete', old.scan_id, old.content);
+		INSERT INTO scan_bodies_fts(rowid, content) VALUES (new.scan_id, new.content);
+	END`,
+}
+
+// EnsureBody idempotently creates the body FTS table, (re)installs its
+// triggers and backfills the index the first time the table appears. It runs
+// from migration v25 and again after every Migrate because AutoMigrate can
+// rebuild scan_bodies and drop triggers attached to the old table.
+func (sqliteSearch) EnsureBody(gdb *gorm.DB) error {
+	var exists int64
+	if err := gdb.Raw(`SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, scanBodiesFTSTable).
+		Scan(&exists).Error; err != nil {
+		return fmt.Errorf("inspect scan_bodies_fts: %w", err)
+	}
+	if exists == 0 {
+		if err := gdb.Exec(scanBodiesFTSCreate).Error; err != nil {
+			// The SQLite build has no FTS5 module: degrade to LIKE search.
+			if strings.Contains(err.Error(), "no such module") {
+				return nil
+			}
+			return fmt.Errorf("create scan_bodies_fts: %w", err)
+		}
+	}
+	for _, stmt := range scanBodiesFTSTriggers {
+		if err := gdb.Exec(stmt).Error; err != nil {
+			return fmt.Errorf("install scan_bodies_fts trigger: %w", err)
+		}
+	}
+	if exists == 0 {
+		if err := gdb.Exec(`INSERT INTO scan_bodies_fts(scan_bodies_fts) VALUES('rebuild')`).Error; err != nil {
+			return fmt.Errorf("backfill scan_bodies_fts: %w", err)
+		}
+	}
+	return nil
+}
+
 // ── audit guards ────────────────────────────────────────────────────────────
 
 // sqliteAuditGuards makes the audit tables append-only at the storage layer,

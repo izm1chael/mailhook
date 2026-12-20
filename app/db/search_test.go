@@ -106,8 +106,8 @@ func TestScanFTSMigrationCreatesIndexAndBackfills(t *testing.T) {
 	if err := gdb.Raw("SELECT max(version) FROM schema_versions").Scan(&version).Error; err != nil {
 		t.Fatalf("read schema version: %v", err)
 	}
-	if version != 22 {
-		t.Errorf("schema version = %d, want 22", version)
+	if want := migrations[len(migrations)-1].version; version != want {
+		t.Errorf("schema version = %d, want %d", version, want)
 	}
 
 	var objects []string
@@ -300,8 +300,8 @@ func TestMigrateWithoutFTS5StillRecordsVersion(t *testing.T) {
 	if err := gdb.Raw("SELECT max(version) FROM schema_versions").Scan(&version).Error; err != nil {
 		t.Fatalf("read schema version: %v", err)
 	}
-	if version != 22 {
-		t.Errorf("schema version = %d, want 22 even without FTS5", version)
+	if want := migrations[len(migrations)-1].version; version != want {
+		t.Errorf("schema version = %d, want %d even without FTS5", version, want)
 	}
 	// Search still works through the LIKE fallback.
 	seedScan(t, gdb.DB, "fallback still works", "a@evil.test", "b@example.com", "<nofts@evil.test>")

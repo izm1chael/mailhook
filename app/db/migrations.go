@@ -41,6 +41,9 @@ var migrations = []versionedMigration{
 	{20, "add user reports table for API, add-in and abuse mailbox submissions", nil},
 	{21, "add account-takeover events and per-mailbox poll state", nil},
 	{22, "add FTS5 full-text search index over scans with sync triggers", migrateV22ScanFTS},
+	{23, "add saved searches for reusable scan filters", nil},
+	{24, "add case management tables for incident grouping", nil},
+	{25, "add body-content search over extracted scan bodies", migrateV25BodyIndex},
 }
 
 // migrateV10EnterpriseSuite revokes pre-enterprise sessions. AutoMigrate runs
@@ -361,6 +364,15 @@ func migrateV22ScanFTS(tx *gorm.DB) error {
 	return DialectOf(tx).Search().Ensure(tx)
 }
 
+// migrateV25BodyIndex installs the dialect's body-content search index over
+// scan_bodies. The table itself is created by AutoMigrate before versioned
+// migrations run; on SQLite this is the external-content FTS5 table with its
+// sync triggers, on Postgres the tsvector column with its trigger and GIN
+// index. Safe to re-run: every step is idempotent.
+func migrateV25BodyIndex(tx *gorm.DB) error {
+	return DialectOf(tx).Search().EnsureBody(tx)
+}
+
 // Migrate runs GORM AutoMigrate for all models (additive-only, safe on every startup),
 // then applies any versioned migrations that have not yet been recorded in SchemaVersion.
 // This replaces the standalone seedSchemaVersion call in main.go.
@@ -417,6 +429,12 @@ func (d *DB) Migrate() error {
 		&UserReport{},
 		&ATOEvent{},
 		&ATOPollState{},
+		&SavedSearch{},
+		&Case{},
+		&CaseLink{},
+		&CaseNote{},
+		&CaseTag{},
+		&ScanBody{},
 	}
 	for _, m := range models {
 		if err := d.AutoMigrate(m); err != nil {
@@ -474,6 +492,11 @@ func (d *DB) Migrate() error {
 	// Same reasoning for the search index/triggers; also creates it when a
 	// previous run used a SQLite build without FTS5 and this one has it.
 	if err := d.dialect.Search().Ensure(d.DB); err != nil {
+		return err
+	}
+	// Body-content index and triggers need the same reinstall: AutoMigrate may
+	// rebuild scan_bodies on SQLite and drop its triggers.
+	if err := d.dialect.Search().EnsureBody(d.DB); err != nil {
 		return err
 	}
 	return nil

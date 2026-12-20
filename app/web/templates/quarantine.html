@@ -20,6 +20,10 @@
     </select>
     <input type="text" name="q" value="{{index .Filters "q"}}" placeholder="Search sender, recipient, subject or Message-ID…"
       class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 w-64">
+    <label class="flex items-center gap-1 text-sm text-gray-600 px-1">
+      <input type="checkbox" name="body" value="1" {{if eq (index .Filters "body") "1"}}checked{{end}} class="rounded">
+      Body
+    </label>
     <input type="text" name="to" value="{{index .Filters "to"}}" placeholder="Recipient…"
       class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 w-44">
     <input type="text" name="message_id" value="{{index .Filters "message_id"}}" placeholder="Message-ID…"
@@ -34,6 +38,8 @@
     <a href="/quarantine" class="text-sm text-gray-500 hover:text-gray-700 px-3 py-2">Clear</a>
     <a href="/api/export?status=QUARANTINED" class="text-sm bg-gray-100 hover:bg-gray-200 text-gray-700 px-3 py-2 rounded-lg transition-colors ml-auto">Export CSV</a>
   </form>
+
+  {{template "saved-search" .}}
 
   <!-- Action flash -->
   <div x-show="flash" x-text="flash"
@@ -87,7 +93,10 @@
                 {{if .IMAPMailbox}}{{.IMAPMailbox}} · {{end}}{{if .IMAPUID}}UID {{.IMAPUID}}{{else}}{{.ProviderMessageID}}{{end}}
               </div>
             </td>
-            <td class="px-4 py-3 text-gray-700 dark:text-gray-300 truncate max-w-sm">{{.Subject}}</td>
+            <td class="px-4 py-3 text-gray-700 dark:text-gray-300 truncate max-w-sm">
+              {{.Subject}}
+              {{with .SearchSnippet}}<div class="text-xs text-gray-500 dark:text-gray-400 mt-1">{{call $.Highlight .}}</div>{{end}}
+            </td>
             <td class="px-4 py-3">
               <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium
                 {{if eq .Verdict "MALWARE"}}bg-red-100 text-red-800
