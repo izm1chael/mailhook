@@ -1,11 +1,13 @@
 package db
 
 import (
+	"database/sql/driver"
 	"fmt"
 	"time"
 
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
 )
 
 // Scan is the primary record created for every email processed by the pipeline.
@@ -648,6 +650,25 @@ type User struct {
 	UpdatedAt         time.Time
 }
 
+// AuditJSON is datatypes.JSON whose Postgres column type is json, not jsonb.
+// jsonb normalizes whitespace and key order, so a value written as
+// {"a":1,"b":2} reads back as {"a": 1, "b": 2} and the audit hash chain would
+// no longer verify after a round-trip. SQLite keeps its historical JSON type.
+type AuditJSON datatypes.JSON
+
+func (AuditJSON) GormDataType() string { return "json" }
+
+func (AuditJSON) GormDBDataType(gdb *gorm.DB, _ *schema.Field) string {
+	if gdb != nil && gdb.Dialector != nil && gdb.Dialector.Name() == PostgresDriver {
+		return "json"
+	}
+	return "JSON"
+}
+
+func (j AuditJSON) Value() (driver.Value, error) { return datatypes.JSON(j).Value() }
+
+func (j *AuditJSON) Scan(value any) error { return (*datatypes.JSON)(j).Scan(value) }
+
 // EnterpriseAuditLog records administrative and connector operations that are
 // not tied to one scan. Details must contain redacted JSON only. Like AuditLog
 // it is append-only (SQLite triggers) and hash-chained per organization:
@@ -662,7 +683,7 @@ type EnterpriseAuditLog struct {
 	ResourceID     string
 	IPAddress      string
 	UserAgent      string
-	Details        datatypes.JSON
+	Details        AuditJSON
 	PrevHash       string    `gorm:"not null;default:''"`
 	EntryHash      string    `gorm:"index;not null;default:''"`
 	CreatedAt      time.Time `gorm:"index"`

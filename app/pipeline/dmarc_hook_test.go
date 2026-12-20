@@ -15,6 +15,7 @@ import (
 	"github.com/izm1chael/mailhook/connectors"
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/storage"
+	"github.com/izm1chael/mailhook/testdb"
 )
 
 const dmarcHookXML = `<?xml version="1.0" encoding="UTF-8"?>
@@ -71,7 +72,7 @@ func dmarcHookMessage(t *testing.T, filename string, attachment []byte) []byte {
 func newDMARCHookPipeline(t *testing.T, cfg *config.Config) (*Pipeline, *db.DB) {
 	t.Helper()
 	dir := t.TempDir()
-	gdb, err := db.Open(filepath.Join(dir, "test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}

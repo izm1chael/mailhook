@@ -18,21 +18,8 @@ func newTestDB(t *testing.T) (*DB, func()) {
 	}
 	f.Close()
 	path := f.Name()
-
-	gdb, err := Open(path)
-	if err != nil {
-		os.Remove(path)
-		t.Fatalf("open db: %v", err)
-	}
-	if err := gdb.Migrate(); err != nil {
-		os.Remove(path)
-		t.Fatalf("migrate: %v", err)
-	}
-	return gdb, func() {
-		sqlDB, _ := gdb.DB.DB()
-		sqlDB.Close()
-		os.Remove(path)
-	}
+	gdb := openTestDB(t, path)
+	return gdb, func() { os.Remove(path) }
 }
 
 func TestDB_IntegrityCheck(t *testing.T) {
@@ -145,6 +132,9 @@ func TestDB_DailyStat_Upsert(t *testing.T) {
 }
 
 func TestDB_VacuumInto(t *testing.T) {
+	if IsPostgresTest(t) {
+		t.Skip("Vacuum INTO is SQLite-only; Postgres backups use pg_dump")
+	}
 	gdb, cleanup := newTestDB(t)
 	defer cleanup()
 
@@ -210,6 +200,9 @@ func TestDB_FilePermissions(t *testing.T) {
 // TestDB_Pragmas verifies the DSN pragmas that protect deleted data and bound
 // the per-connection page cache are actually applied.
 func TestDB_Pragmas(t *testing.T) {
+	if IsPostgresTest(t) {
+		t.Skip("SQLite pragmas do not exist on Postgres")
+	}
 	gdb, cleanup := newTestDB(t)
 	defer cleanup()
 
@@ -266,6 +259,9 @@ func TestDB_EnabledFalsePersistsOnCreate(t *testing.T) {
 // TestDB_VacuumIntoIdempotent verifies a same-day backup retry keeps an intact
 // snapshot, replaces a corrupt one, and always leaves a verified database.
 func TestDB_VacuumIntoIdempotent(t *testing.T) {
+	if IsPostgresTest(t) {
+		t.Skip("Vacuum INTO is SQLite-only; Postgres backups use pg_dump")
+	}
 	gdb, cleanup := newTestDB(t)
 	defer cleanup()
 
@@ -345,6 +341,9 @@ func TestCurrentSchemaVersion(t *testing.T) {
 // DEFAULT 'viewer' before v10 runs, so the old role = ” backfill could not see
 // it; v10 must revoke the session instead of leaving it as a viewer.
 func TestMigrateV10RevokesLegacySessions(t *testing.T) {
+	if IsPostgresTest(t) {
+		t.Skip("the test seeds a legacy SQLite schema with raw SQLite DDL")
+	}
 	path := filepath.Join(t.TempDir(), "legacy.db")
 	gdb, err := Open(path)
 	if err != nil {
@@ -578,6 +577,9 @@ func TestMigrateV6AccountUIDMailboxScoped(t *testing.T) {
 // TestDB_ScanSearchIndexes asserts the indexes that back scan search filters
 // and the retro verdict+status sweep exist after AutoMigrate.
 func TestDB_ScanSearchIndexes(t *testing.T) {
+	if IsPostgresTest(t) {
+		t.Skip("pragma_index_info is SQLite-only")
+	}
 	gdb, cleanup := newTestDB(t)
 	defer cleanup()
 

@@ -1,9 +1,13 @@
 {{- /*
-SQLite is single-writer: refuse to render a multi-replica deployment rather
-than let two pods corrupt the database.
+Refuse to render an unsupported driver or a multi-replica deployment. SQLite is
+single-writer, and PostgreSQL does not yet share sessions, SSE streams or leases
+between MailHook processes, so replicaCount stays 1 for both drivers.
 */}}
+{{- if not (has .Values.database.driver (list "sqlite" "postgres")) }}
+{{- fail "database.driver must be \"sqlite\" or \"postgres\"." }}
+{{- end }}
 {{- if gt (int .Values.replicaCount) 1 }}
-{{- fail "replicaCount must be 1: MailHook stores state in SQLite, which supports a single writer. Scale vertically (resources), not horizontally." }}
+{{- fail "replicaCount must be 1: MailHook is single-replica. SQLite is single-writer, and with PostgreSQL the web sessions, SSE streams and leases are still not shared. Scale vertically (resources), not horizontally." }}
 {{- end }}
 apiVersion: apps/v1
 kind: Deployment
@@ -27,6 +31,7 @@ spec:
       annotations:
         # Roll the pod when chart-managed configuration changes.
         checksum/config: {{ .Values.config | toYaml | sha256sum }}
+        checksum/database: {{ .Values.database | toYaml | sha256sum }}
         {{- if .Values.rules.files }}
         checksum/rules: {{ .Values.rules.files | toYaml | sha256sum }}
         {{- end }}
@@ -60,8 +65,49 @@ spec:
             - name: http
               containerPort: 8080
               protocol: TCP
-          {{- if or .Values.rspamd.enabled .Values.clamav.enabled .Values.extraEnv .Values.mailhookConfig.existingSecret }}
           env:
+            # sqlite (default) or postgres. In Postgres mode MAILHOOK_DB_PATH is
+            # omitted from the ConfigMap; /data is still mounted for EMLs,
+            # sandbox artifacts, report EMLs and audit anchors.
+            - name: MAILHOOK_DB_DRIVER
+              value: {{ .Values.database.driver | quote }}
+            {{- if eq .Values.database.driver "postgres" }}
+            # Credentials come from a Secret, never from values.yaml. Both keys
+            # are optional: the DSN wins inside MailHook, otherwise the
+            # password is combined with the parts below.
+            - name: MAILHOOK_POSTGRES_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mailhook.postgresSecretName" . }}
+                  key: {{ .Values.database.postgres.dsnKey }}
+                  optional: true
+            - name: MAILHOOK_POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mailhook.postgresSecretName" . }}
+                  key: {{ .Values.database.postgres.passwordKey }}
+                  optional: true
+            - name: MAILHOOK_POSTGRES_HOST
+              value: {{ .Values.database.postgres.host | quote }}
+            - name: MAILHOOK_POSTGRES_PORT
+              value: {{ .Values.database.postgres.port | quote }}
+            - name: MAILHOOK_POSTGRES_DATABASE
+              value: {{ .Values.database.postgres.name | quote }}
+            - name: MAILHOOK_POSTGRES_USER
+              value: {{ .Values.database.postgres.user | quote }}
+            - name: MAILHOOK_POSTGRES_SSLMODE
+              value: {{ .Values.database.postgres.sslmode | quote }}
+            - name: MAILHOOK_DB_MAX_OPEN_CONNS
+              value: {{ .Values.database.pool.maxOpenConns | quote }}
+            - name: MAILHOOK_DB_MAX_IDLE_CONNS
+              value: {{ .Values.database.pool.maxIdleConns | quote }}
+            - name: MAILHOOK_DB_CONN_MAX_LIFETIME
+              value: {{ .Values.database.pool.connMaxLifetime | quote }}
+            - name: MAILHOOK_DB_CONN_MAX_IDLE_TIME
+              value: {{ .Values.database.pool.connMaxIdleTime | quote }}
+            - name: MAILHOOK_DB_STATEMENT_TIMEOUT
+              value: {{ .Values.database.pool.statementTimeout | quote }}
+            {{- end }}
             {{- if .Values.mailhookConfig.existingSecret }}
             - name: MAILHOOK_CONFIG
               value: /etc/mailhook/config.yaml
@@ -79,7 +125,6 @@ spec:
             {{- with .Values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-          {{- end }}
           envFrom:
             - configMapRef:
                 name: {{ include "mailhook.fullname" . }}-config
@@ -191,7 +236,8 @@ spec:
           persistentVolumeClaim:
             claimName: {{ include "mailhook.dataClaimName" . }}
           {{- else }}
-          # Ephemeral: the database is lost when the pod is replaced.
+          # Ephemeral: EMLs (and, with SQLite, the database) are lost when the
+          # pod is replaced.
           emptyDir: {}
           {{- end }}
         - name: feeds-cache

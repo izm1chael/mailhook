@@ -10,6 +10,7 @@ import (
 
 	"github.com/izm1chael/mailhook/config"
 	"github.com/izm1chael/mailhook/db"
+	"github.com/izm1chael/mailhook/testdb"
 )
 
 func sandboxTestLogger() *slog.Logger {
@@ -73,7 +74,7 @@ func (r *recordingEnqueuer) EnqueueScan(_ context.Context, scanID, organizationI
 // ON CONFLICT DO UPDATE leaves the in-memory scan id at zero.
 func TestEnqueueSandboxJobsResolvesScanID(t *testing.T) {
 	dir := t.TempDir()
-	gdb, err := db.Open(filepath.Join(dir, "sandbox.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(dir, "sandbox.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}

@@ -17,7 +17,6 @@ import (
 	"strings"
 	"time"
 
-	"gorm.io/datatypes"
 	"gorm.io/gorm"
 )
 
@@ -109,9 +108,9 @@ func ComputeAuditEntryHash(entry *AuditLog, prev string) (string, error) {
 // EnterpriseAuditLog row. Empty Details is normalized to {} so a row inserted
 // as NULL by a legacy writer hashes exactly like one inserted as {}.
 func EnterpriseAuditCanonical(entry *EnterpriseAuditLog) ([]byte, error) {
-	details := entry.Details
-	if len(details) == 0 {
-		details = datatypes.JSON(`{}`)
+	details := string(entry.Details)
+	if details == "" {
+		details = "{}"
 	}
 	return json.Marshal([]any{
 		enterpriseAuditCanonicalVersion,
@@ -125,7 +124,7 @@ func EnterpriseAuditCanonical(entry *EnterpriseAuditLog) ([]byte, error) {
 		entry.ResourceID,
 		entry.IPAddress,
 		entry.UserAgent,
-		string(details),
+		details,
 	})
 }
 
@@ -152,6 +151,12 @@ func sealAuditEntry(tx *gorm.DB, entry *AuditLog) error {
 	} else {
 		entry.CreatedAt = entry.CreatedAt.UTC()
 	}
+	postgres := IsPostgres(tx)
+	if postgres {
+		// timestamptz stores microseconds, so hash the value that will be read
+		// back instead of the nanosecond-precision Go time.
+		entry.CreatedAt = entry.CreatedAt.Truncate(time.Microsecond)
+	}
 	// Derive ownership from the scan when the caller did not supply it. This
 	// keeps legacy writers (and any future one) inside the right org chain.
 	if entry.OrganizationID == 0 && entry.ScanID != 0 {
@@ -160,19 +165,34 @@ func sealAuditEntry(tx *gorm.DB, entry *AuditLog) error {
 			entry.OrganizationID = orgID
 		}
 	}
+	if postgres {
+		// Serialize appends to this organization's chain for the whole
+		// transaction: the head lookup, id assignment and insert must not
+		// interleave with another writer or the chain would fork.
+		if err := (postgresDialect{}).LockXact(tx, auditLockKey("audit", entry.OrganizationID)); err != nil {
+			return err
+		}
+	}
 	var last AuditLog
 	if err := tx.Where("organization_id = ? AND entry_hash <> ?", entry.OrganizationID, "").
 		Order("id DESC").Limit(1).Find(&last).Error; err != nil {
 		return fmt.Errorf("audit chain head: %w", err)
 	}
 	// The row id is part of the authenticated payload, so it must be known
-	// before insert. Writes are serialized, making MAX(id)+1 stable. The
-	// append-only triggers prevent any later renumbering.
-	var maxID uint
-	if err := tx.Model(&AuditLog{}).Select("COALESCE(MAX(id), 0)").Scan(&maxID).Error; err != nil {
-		return fmt.Errorf("audit chain id: %w", err)
+	// before insert. On SQLite writes are serialized, making MAX(id)+1 stable;
+	// on Postgres the per-organization advisory lock makes it stable and the
+	// table sequence keeps ids unique across organizations.
+	if postgres {
+		if err := tx.Raw("SELECT nextval(pg_get_serial_sequence('audit_logs', 'id'))").Scan(&entry.ID).Error; err != nil {
+			return fmt.Errorf("audit chain id: %w", err)
+		}
+	} else {
+		var maxID uint
+		if err := tx.Model(&AuditLog{}).Select("COALESCE(MAX(id), 0)").Scan(&maxID).Error; err != nil {
+			return fmt.Errorf("audit chain id: %w", err)
+		}
+		entry.ID = maxID + 1
 	}
-	entry.ID = maxID + 1
 	entry.PrevHash = last.EntryHash
 	hash, err := ComputeAuditEntryHash(entry, entry.PrevHash)
 	if err != nil {
@@ -180,6 +200,12 @@ func sealAuditEntry(tx *gorm.DB, entry *AuditLog) error {
 	}
 	entry.EntryHash = hash
 	return nil
+}
+
+// auditLockKey namespaces the advisory lock keys of the two independent audit
+// chains so an action append and an enterprise append never share a lock.
+func auditLockKey(chain string, orgID uint) string {
+	return fmt.Sprintf("mailhook:%s-audit:%d", chain, orgID)
 }
 
 // BeforeCreate seals EnterpriseAuditLog rows the same way AuditLog does, so
@@ -194,19 +220,35 @@ func sealEnterpriseAuditEntry(tx *gorm.DB, entry *EnterpriseAuditLog) error {
 	} else {
 		entry.CreatedAt = entry.CreatedAt.UTC()
 	}
+	postgres := IsPostgres(tx)
+	if postgres {
+		// timestamptz stores microseconds; hash exactly what will be stored.
+		entry.CreatedAt = entry.CreatedAt.Truncate(time.Microsecond)
+	}
 	if len(entry.Details) == 0 {
-		entry.Details = datatypes.JSON(`{}`)
+		entry.Details = AuditJSON(`{}`)
+	}
+	if postgres {
+		if err := (postgresDialect{}).LockXact(tx, auditLockKey("enterprise", entry.OrganizationID)); err != nil {
+			return err
+		}
 	}
 	var last EnterpriseAuditLog
 	if err := tx.Where("organization_id = ? AND entry_hash <> ?", entry.OrganizationID, "").
 		Order("id DESC").Limit(1).Find(&last).Error; err != nil {
 		return fmt.Errorf("enterprise audit chain head: %w", err)
 	}
-	var maxID uint
-	if err := tx.Model(&EnterpriseAuditLog{}).Select("COALESCE(MAX(id), 0)").Scan(&maxID).Error; err != nil {
-		return fmt.Errorf("enterprise audit chain id: %w", err)
+	if postgres {
+		if err := tx.Raw("SELECT nextval(pg_get_serial_sequence('enterprise_audit_logs', 'id'))").Scan(&entry.ID).Error; err != nil {
+			return fmt.Errorf("enterprise audit chain id: %w", err)
+		}
+	} else {
+		var maxID uint
+		if err := tx.Model(&EnterpriseAuditLog{}).Select("COALESCE(MAX(id), 0)").Scan(&maxID).Error; err != nil {
+			return fmt.Errorf("enterprise audit chain id: %w", err)
+		}
+		entry.ID = maxID + 1
 	}
-	entry.ID = maxID + 1
 	entry.PrevHash = last.EntryHash
 	hash, err := ComputeEnterpriseAuditEntryHash(entry, entry.PrevHash)
 	if err != nil {

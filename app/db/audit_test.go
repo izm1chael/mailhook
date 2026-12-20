@@ -1,8 +1,10 @@
 package db
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -25,7 +27,7 @@ func appendTestAudit(t *testing.T, gdb *DB, orgID uint, action string) *AuditLog
 
 func dropAuditGuardsForTest(t *testing.T, gdb *DB) {
 	t.Helper()
-	if err := dropAuditGuards(gdb.DB); err != nil {
+	if err := DialectOf(gdb.DB).AuditGuards().Drop(gdb.DB); err != nil {
 		t.Fatalf("drop audit guards: %v", err)
 	}
 }
@@ -199,5 +201,57 @@ func TestAuditBackfillSealsLegacyRows(t *testing.T) {
 	}
 	if status, err = gdb.VerifyAuditChain(1); err != nil || !status.OK {
 		t.Fatalf("verify after rerun = %+v, %v; want OK", status, err)
+	}
+}
+
+// TestAuditChainConcurrentAppends proves the chain does not fork under
+// concurrent writers. On SQLite the write mutex serializes appends; on
+// Postgres the per-organization advisory lock does, and the table sequence
+// keeps ids unique instead of MAX(id)+1 racing.
+func TestAuditChainConcurrentAppends(t *testing.T) {
+	gdb := newAuditTestDB(t)
+	const workers, perWorker = 6, 4
+
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*perWorker)
+	for worker := 0; worker < workers; worker++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < perWorker; i++ {
+				entry := &AuditLog{
+					OrganizationID: 1,
+					Action:         "RELEASE",
+					Actor:          "user:test",
+					Note:           fmt.Sprintf("worker %d append %d", worker, i),
+				}
+				if err := gdb.AppendAudit(entry); err != nil {
+					errs <- err
+				}
+			}
+		}(worker)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent append: %v", err)
+	}
+
+	var count, distinct int64
+	if err := gdb.Model(&AuditLog{}).Where("organization_id = ?", 1).Count(&count).Error; err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if want := int64(workers * perWorker); count != want {
+		t.Fatalf("entries = %d, want %d", count, want)
+	}
+	if err := gdb.Model(&AuditLog{}).Distinct("id").Count(&distinct).Error; err != nil {
+		t.Fatalf("distinct ids: %v", err)
+	}
+	if distinct != count {
+		t.Errorf("distinct ids = %d, entries = %d: id assignment forked", distinct, count)
+	}
+	status, err := gdb.VerifyAuditChain(1)
+	if err != nil || !status.OK {
+		t.Fatalf("verify = %+v, %v; want an intact chain", status, err)
 	}
 }

@@ -1064,9 +1064,9 @@ func listCandidates(email *Email) []string {
 }
 
 // incrementDailyStat upserts today's DailyStat row for the message's
-// organization and verdict. INSERT OR IGNORE + UPDATE is a single atomic
-// operation under SQLite, avoiding the read-then-write race of FirstOrCreate at
-// midnight. Organization 0 keeps the legacy single-tenant row.
+// organization and verdict. A single INSERT ... ON CONFLICT DO UPDATE is atomic
+// on SQLite and Postgres alike, avoiding the read-then-write race of
+// FirstOrCreate at midnight. Organization 0 keeps the legacy single-tenant row.
 func (p *Pipeline) incrementDailyStat(orgID uint, verdict string) {
 	col := verdictToStatCol(verdict)
 	if col == "" {
@@ -1074,9 +1074,9 @@ func (p *Pipeline) incrementDailyStat(orgID uint, verdict string) {
 	}
 	date := time.Now().Format("2006-01-02")
 	p.gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
-		tx.Exec("INSERT OR IGNORE INTO daily_stats (organization_id, date, clean, spam, phish, malware, suspicious, total) VALUES (?, ?, 0, 0, 0, 0, 0, 0)", orgID, date)
-		tx.Exec("UPDATE daily_stats SET "+col+" = "+col+" + 1, total = total + 1 WHERE organization_id = ? AND date = ?", orgID, date)
-		return nil
+		return tx.Exec("INSERT INTO daily_stats (organization_id, date, "+col+", total) VALUES (?, ?, 1, 1)"+
+			" ON CONFLICT (organization_id, date) DO UPDATE SET "+
+			col+" = daily_stats."+col+" + 1, total = daily_stats.total + 1", orgID, date).Error
 	})
 }
 

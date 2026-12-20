@@ -1,8 +1,9 @@
 # MailHook deployment.
 #
-# SINGLE WRITER: MailHook stores state in SQLite, which allows one writer
-# process. Keep replicas at 1 on a ReadWriteOnce volume with the Recreate
-# strategy. Never add an HPA or scale this Deployment.
+# SINGLE REPLICA: MailHook stores state in SQLite by default, which allows one
+# writer process. PostgreSQL is opt-in, but it does not yet share sessions, SSE
+# streams or leases, so keep replicas at 1 on a ReadWriteOnce volume with the
+# Recreate strategy in both modes. Never add an HPA or scale this Deployment.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

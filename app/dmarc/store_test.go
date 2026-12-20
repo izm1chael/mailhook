@@ -6,11 +6,12 @@ import (
 	"time"
 
 	"github.com/izm1chael/mailhook/db"
+	"github.com/izm1chael/mailhook/testdb"
 )
 
 func newTestDB(t *testing.T) *db.DB {
 	t.Helper()
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "dmarc-test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(t.TempDir(), "dmarc-test.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}

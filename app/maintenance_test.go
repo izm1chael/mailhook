@@ -11,6 +11,7 @@ import (
 	"github.com/izm1chael/mailhook/config"
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/storage"
+	"github.com/izm1chael/mailhook/testdb"
 )
 
 func maintenanceTestLogger() *slog.Logger {
@@ -22,7 +23,7 @@ func maintenanceTestLogger() *slog.Logger {
 func newMaintenanceFixture(t *testing.T) (*config.Config, *db.DB, *storage.Store, string) {
 	t.Helper()
 	dir := t.TempDir()
-	gdb, err := db.Open(filepath.Join(dir, "maintenance.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(dir, "maintenance.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}

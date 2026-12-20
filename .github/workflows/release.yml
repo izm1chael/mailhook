@@ -97,14 +97,14 @@ jobs:
           mkdir -p bin
           cd app
           CGO_ENABLED=1 go build \
-            -tags yara_static \
+            -tags "yara_static sqlite_fts5" \
             -trimpath \
             -ldflags="-s -w -X main.version=${VERSION}" \
             -o "../bin/mailhook" \
             .
 
       - name: Run tests
-        run: cd app && CGO_ENABLED=1 go test ./... -timeout 60s
+        run: cd app && CGO_ENABLED=1 go test -tags sqlite_fts5 ./... -timeout 60s
 
       - name: Package (deb + rpm)
         env:
@@ -216,7 +216,7 @@ jobs:
             CGO_CFLAGS="-I/usr/local/include/onnxruntime" \
             CGO_LDFLAGS="-L/usr/local/lib -lonnxruntime" \
             go build \
-            -tags "yara_static ai" \
+            -tags "yara_static ai sqlite_fts5" \
             -trimpath \
             -ldflags="-s -w -X main.version=${VERSION}" \
             -o "../bin/mailhook-ai" \

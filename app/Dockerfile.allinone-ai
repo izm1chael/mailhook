@@ -85,7 +85,7 @@ RUN PKG_CONFIG_PATH=/usr/local/lib/pkgconfig \
     CGO_CFLAGS="-I/usr/local/include/onnxruntime" \
     CGO_LDFLAGS="-L/usr/local/lib -lonnxruntime" \
     go build \
-    -tags "yara_static ai" \
+    -tags "yara_static ai sqlite_fts5" \
     -trimpath \
     -ldflags="-s -w -X main.version=${VERSION}" \
     -o /out/mailhook \

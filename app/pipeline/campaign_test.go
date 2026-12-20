@@ -13,6 +13,7 @@ import (
 
 	"github.com/izm1chael/mailhook/config"
 	"github.com/izm1chael/mailhook/db"
+	"github.com/izm1chael/mailhook/testdb"
 	"gorm.io/datatypes"
 )
 
@@ -24,7 +25,7 @@ func campaignTestLog() *slog.Logger {
 
 func newCampaignTestDB(t *testing.T) *db.DB {
 	t.Helper()
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "campaign.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(t.TempDir(), "campaign.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}

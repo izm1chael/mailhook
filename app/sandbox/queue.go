@@ -203,8 +203,10 @@ func (q *Queue) EnqueueScan(ctx context.Context, scanID, organizationID uint, ca
 }
 
 // Claim atomically reserves due jobs for one worker. Rows left "running" by a
-// crashed worker are reclaimed once their lease expires. SQLite has no SKIP
-// LOCKED, so the serialized write transaction provides mutual exclusion.
+// crashed worker are reclaimed once their lease expires. On Postgres the
+// candidates are locked with FOR UPDATE SKIP LOCKED so parallel workers never
+// block on each other; SQLite has no SKIP LOCKED, so the serialized write
+// transaction provides mutual exclusion.
 func (q *Queue) Claim(limit int) ([]db.SandboxJob, error) {
 	if limit <= 0 {
 		return nil, nil
@@ -216,10 +218,14 @@ func (q *Queue) Claim(limit int) ([]db.SandboxJob, error) {
 	leaseUntil := now.Add(q.lease)
 	var jobs []db.SandboxJob
 	err := q.gdb.Write(func(tx *gorm.DB) error {
-		if err := tx.Where(
+		claim := tx.Where(
 			"(status IN ? AND (lease_until IS NULL OR lease_until <= ?)) OR (status = ? AND lease_until <= ?)",
 			[]string{db.SandboxJobPending, db.SandboxJobFailed}, now, db.SandboxJobRunning, now,
-		).Order("id").Limit(limit).Find(&jobs).Error; err != nil {
+		)
+		if q.gdb.Dialect().Name() == db.PostgresDriver {
+			claim = claim.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"})
+		}
+		if err := claim.Order("id").Limit(limit).Find(&jobs).Error; err != nil {
 			return err
 		}
 		if len(jobs) == 0 {

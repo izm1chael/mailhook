@@ -48,7 +48,7 @@ ARG VERSION=dev
 # yara_static links libyara.a; runtime needs libmagic + libssl (shared).
 RUN PKG_CONFIG_PATH=/usr/local/lib/pkgconfig \
     CGO_ENABLED=1 GOOS=linux go build \
-    -tags yara_static \
+    -tags "yara_static sqlite_fts5" \
     -trimpath \
     "-ldflags=-s -w -X main.version=${VERSION}" \
     -o /out/mailhook \

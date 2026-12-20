@@ -638,7 +638,7 @@ func (h *EnterpriseAdminHandler) audit(r *http.Request, action, resource, id str
 		entry.Actor = "user:" + sess.Username
 	}
 	if details != nil {
-		entry.Details = db.JSONDetails(details)
+		entry.Details = db.AuditDetails(details)
 	}
 	_ = h.gdb.AuditEnterprise(entry)
 }

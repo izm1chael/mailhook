@@ -291,7 +291,11 @@ func TestAuditVerificationEndpoint(t *testing.T) {
 	}
 
 	// Tamper with the middle row after dropping the storage guard.
-	if err := gdb.Exec("DROP TRIGGER IF EXISTS audit_logs_append_only_update").Error; err != nil {
+	dropGuard := "DROP TRIGGER IF EXISTS audit_logs_append_only_update"
+	if gdb.Dialect().Name() == db.PostgresDriver {
+		dropGuard += " ON audit_logs"
+	}
+	if err := gdb.Exec(dropGuard).Error; err != nil {
 		t.Fatalf("drop trigger: %v", err)
 	}
 	if err := gdb.Model(&db.AuditLog{}).Where("organization_id = ?", orgA.ID).Update("note", "rewritten").Error; err != nil {

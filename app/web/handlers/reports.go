@@ -405,7 +405,7 @@ type reportRow struct {
 func (h *ReportsHandler) reportQuery(r *http.Request) (*gorm.DB, map[string]string) {
 	applied := map[string]string{}
 	q := h.gdb.Table("user_reports").
-		Select("user_reports.*, scans.subject AS scan_subject, scans.`from` AS scan_from, "+
+		Select("user_reports.*, scans.subject AS scan_subject, scans.\"from\" AS scan_from, "+
 			"scans.verdict AS scan_verdict, scans.status AS scan_status").
 		Joins("LEFT JOIN scans ON scans.id = user_reports.scan_id").
 		Where("user_reports.organization_id = ?", requestOrgID(r))
@@ -420,9 +420,9 @@ func (h *ReportsHandler) reportQuery(r *http.Request) (*gorm.DB, map[string]stri
 	}
 	if v := strings.TrimSpace(query.Get("q")); v != "" {
 		like := "%" + escapeLike(v) + "%"
-		q = q.Where("(user_reports.reporter_email LIKE ? OR user_reports.reporter_name LIKE ? "+
-			"OR user_reports.message_id LIKE ? OR user_reports.provider_message_id LIKE ? "+
-			"OR scans.subject LIKE ?)", like, like, like, like, like)
+		q = q.Where("("+db.LikeClause(q, "user_reports.reporter_email")+" OR "+db.LikeClause(q, "user_reports.reporter_name")+
+			" OR "+db.LikeClause(q, "user_reports.message_id")+" OR "+db.LikeClause(q, "user_reports.provider_message_id")+
+			" OR "+db.LikeClause(q, "scans.subject")+")", like, like, like, like, like)
 		applied["q"] = v
 	}
 	if v := strings.TrimSpace(query.Get("from_date")); v != "" {

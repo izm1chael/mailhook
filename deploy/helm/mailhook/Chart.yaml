@@ -1,6 +1,7 @@
 # Helm chart for MailHook, a self-hosted email security gateway.
-# The chart runs exactly one MailHook replica: state lives in SQLite, which
-# allows a single writer process only (see values.yaml and templates/deployment.yaml).
+# The chart runs exactly one MailHook replica: SQLite (the default) allows a
+# single writer, and PostgreSQL does not yet share sessions/SSE/leases
+# (see values.yaml and templates/deployment.yaml).
 apiVersion: v2
 name: mailhook
 description: Self-hosted email security gateway for IMAP, Microsoft 365 and Google Workspace mailboxes

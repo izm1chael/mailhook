@@ -156,7 +156,7 @@ func escalate(ctx context.Context, gdb *db.DB, event *db.ATOEvent, scan *db.Scan
 			Action:         db.ActionATOSuspected,
 			ResourceType:   "ato_event",
 			ResourceID:     strconv.FormatUint(uint64(row.ID), 10),
-			Details: db.JSONDetails(map[string]any{
+			Details: db.AuditDetails(map[string]any{
 				"kind": row.Kind, "mailbox": row.MailboxAddress, "scan_id": scan.ID, "verdict": scan.Verdict,
 			}),
 			CreatedAt: now,

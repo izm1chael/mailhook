@@ -12,6 +12,7 @@ import (
 	"github.com/izm1chael/mailhook/connectors"
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/imap/testserver"
+	"github.com/izm1chael/mailhook/testdb"
 )
 
 func discardLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
@@ -28,7 +29,7 @@ func newInternalTestServer(t *testing.T) *testserver.Server {
 
 func newInternalTestDB(t *testing.T) *db.DB {
 	t.Helper()
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "imap-internal.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(t.TempDir(), "imap-internal.db"))
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}

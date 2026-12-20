@@ -40,6 +40,7 @@ var migrations = []versionedMigration{
 	{19, "add campaign clustering tables and indexes", nil},
 	{20, "add user reports table for API, add-in and abuse mailbox submissions", nil},
 	{21, "add account-takeover events and per-mailbox poll state", nil},
+	{22, "add FTS5 full-text search index over scans with sync triggers", migrateV22ScanFTS},
 }
 
 // migrateV10EnterpriseSuite revokes pre-enterprise sessions. AutoMigrate runs
@@ -159,7 +160,7 @@ func migrateV12OriginIdentity(tx *gorm.DB) error {
 // would reject these backfill updates) are dropped here and reinstalled by
 // installAuditGuards after all migrations have run.
 func migrateV13AuditChain(tx *gorm.DB) error {
-	if err := dropAuditGuards(tx); err != nil {
+	if err := DialectOf(tx).AuditGuards().Drop(tx); err != nil {
 		return err
 	}
 	// Ownership first: a scan's organization is authoritative for its events.
@@ -198,7 +199,7 @@ func migrateV13AuditChain(tx *gorm.DB) error {
 // backfill updates) are dropped here and reinstalled by installAuditGuards
 // after all migrations have run.
 func migrateV16EnterpriseAuditChain(tx *gorm.DB) error {
-	if err := dropAuditGuards(tx); err != nil {
+	if err := DialectOf(tx).AuditGuards().Drop(tx); err != nil {
 		return err
 	}
 	var rows []EnterpriseAuditLog
@@ -236,7 +237,13 @@ func migrateV17OrganizationScope(tx *gorm.DB) error {
 		return fmt.Errorf("find first organization: %w", err)
 	}
 
-	if err := rebuildDailyStatsForOrganization(tx, orgID); err != nil {
+	if IsPostgres(tx) {
+		// Postgres can alter a primary key in place, so the table rebuild that
+		// SQLite needs is replaced by a constraint swap.
+		if err := migrateDailyStatsOrganizationPostgres(tx, orgID); err != nil {
+			return err
+		}
+	} else if err := rebuildDailyStatsForOrganization(tx, orgID); err != nil {
 		return err
 	}
 
@@ -303,46 +310,72 @@ func rebuildDailyStatsForOrganization(tx *gorm.DB, orgID uint) error {
 	return nil
 }
 
-// auditGuards makes the audit tables append-only at the storage layer, so even
-// a compromised application process (or a direct sqlite3 edit) cannot rewrite
-// history without dropping a trigger first. Tests that intentionally tamper
-// drop the trigger explicitly.
-var auditGuards = []string{
-	`CREATE TRIGGER IF NOT EXISTS audit_logs_append_only_update BEFORE UPDATE ON audit_logs
-		BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END`,
-	`CREATE TRIGGER IF NOT EXISTS audit_logs_append_only_delete BEFORE DELETE ON audit_logs
-		BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END`,
-	`CREATE TRIGGER IF NOT EXISTS enterprise_audit_logs_append_only_update BEFORE UPDATE ON enterprise_audit_logs
-		BEGIN SELECT RAISE(ABORT, 'enterprise_audit_logs is append-only'); END`,
-	`CREATE TRIGGER IF NOT EXISTS enterprise_audit_logs_append_only_delete BEFORE DELETE ON enterprise_audit_logs
-		BEGIN SELECT RAISE(ABORT, 'enterprise_audit_logs is append-only'); END`,
-}
-
-func installAuditGuards(gdb *gorm.DB) error {
-	for _, stmt := range auditGuards {
-		if err := gdb.Exec(stmt).Error; err != nil {
-			return fmt.Errorf("install audit guard: %w", err)
-		}
+// migrateDailyStatsOrganizationPostgres is the Postgres counterpart of
+// rebuildDailyStatsForOrganization. Postgres can swap a primary key in place,
+// so the table is not rebuilt; legacy rows are merged into the first
+// organization and same-day counts are summed instead of overwritten.
+func migrateDailyStatsOrganizationPostgres(tx *gorm.DB, orgID uint) error {
+	if err := tx.Exec("UPDATE daily_stats SET organization_id = 0 WHERE organization_id IS NULL").Error; err != nil {
+		return fmt.Errorf("normalize daily stats organization: %w", err)
+	}
+	// AutoMigrate already creates the composite key on a fresh Postgres
+	// schema; re-assert it so a database created by an earlier schema (with a
+	// date-only key) converges too.
+	if err := tx.Exec("ALTER TABLE daily_stats DROP CONSTRAINT IF EXISTS daily_stats_pkey").Error; err != nil {
+		return fmt.Errorf("drop daily stats primary key: %w", err)
+	}
+	if err := tx.Exec("ALTER TABLE daily_stats ADD CONSTRAINT daily_stats_pkey PRIMARY KEY (organization_id, date)").Error; err != nil {
+		return fmt.Errorf("recreate daily stats primary key: %w", err)
+	}
+	if orgID == 0 {
+		return nil
+	}
+	if err := tx.Exec(`INSERT INTO daily_stats
+		(organization_id, date, total, clean, spam, phish, malware, suspicious, released, deleted, learned_ham, learned_spam)
+		SELECT ?, date, total, clean, spam, phish, malware, suspicious, released, deleted, learned_ham, learned_spam
+		FROM daily_stats WHERE organization_id = 0
+		ON CONFLICT (organization_id, date) DO UPDATE SET
+			total = daily_stats.total + EXCLUDED.total,
+			clean = daily_stats.clean + EXCLUDED.clean,
+			spam = daily_stats.spam + EXCLUDED.spam,
+			phish = daily_stats.phish + EXCLUDED.phish,
+			malware = daily_stats.malware + EXCLUDED.malware,
+			suspicious = daily_stats.suspicious + EXCLUDED.suspicious,
+			released = daily_stats.released + EXCLUDED.released,
+			deleted = daily_stats.deleted + EXCLUDED.deleted,
+			learned_ham = daily_stats.learned_ham + EXCLUDED.learned_ham,
+			learned_spam = daily_stats.learned_spam + EXCLUDED.learned_spam`, orgID).Error; err != nil {
+		return fmt.Errorf("merge legacy daily stats: %w", err)
+	}
+	if err := tx.Exec("DELETE FROM daily_stats WHERE organization_id = 0").Error; err != nil {
+		return fmt.Errorf("drop legacy daily stats: %w", err)
 	}
 	return nil
 }
 
-func dropAuditGuards(tx *gorm.DB) error {
-	for _, name := range []string{
-		"audit_logs_append_only_update", "audit_logs_append_only_delete",
-		"enterprise_audit_logs_append_only_update", "enterprise_audit_logs_append_only_delete",
-	} {
-		if err := tx.Exec("DROP TRIGGER IF EXISTS " + name).Error; err != nil {
-			return fmt.Errorf("drop audit guard %s: %w", name, err)
-		}
-	}
-	return nil
+// migrateV22ScanFTS installs the dialect's full-text index and backfills every
+// existing scan. On SQLite that is FTS5 (a compile-time option; without it the
+// migration is a no-op and free-text search keeps using the LIKE fallback), on
+// Postgres the tsvector column with its GIN index and trigger.
+func migrateV22ScanFTS(tx *gorm.DB) error {
+	return DialectOf(tx).Search().Ensure(tx)
 }
 
 // Migrate runs GORM AutoMigrate for all models (additive-only, safe on every startup),
 // then applies any versioned migrations that have not yet been recorded in SchemaVersion.
 // This replaces the standalone seedSchemaVersion call in main.go.
+//
+// On Postgres a session advisory lock serializes concurrent instances for the
+// whole run, so two replicas starting together cannot race AutoMigrate or apply
+// the same version twice. SQLite's lock is a no-op (one embedded file, one
+// process-wide write mutex).
 func (d *DB) Migrate() error {
+	release, err := d.lockForMigration()
+	if err != nil {
+		return err
+	}
+	defer release() //nolint:errcheck
+
 	models := []interface{}{
 		&SchemaVersion{},
 		&Scan{},
@@ -407,6 +440,15 @@ func (d *DB) Migrate() error {
 		// serialized transaction. A crash can therefore never leave a partially
 		// applied enterprise ownership migration recorded as complete.
 		if err := d.Write(func(tx *gorm.DB) error {
+			// Backfills run over the whole database; the per-connection
+			// statement timeout that protects request traffic must not abort
+			// them halfway through (they are transactional, but a retry is
+			// expensive on large installs).
+			if IsPostgres(tx) {
+				if err := tx.Exec("SET LOCAL statement_timeout = 0").Error; err != nil {
+					return err
+				}
+			}
 			if m.fn != nil {
 				if err := m.fn(tx); err != nil {
 					return err
@@ -424,11 +466,36 @@ func (d *DB) Migrate() error {
 	}
 
 	// Reinstall idempotently on every start: a SQLite table rebuild during
-	// AutoMigrate drops triggers attached to the old table.
-	if err := installAuditGuards(d.DB); err != nil {
+	// AutoMigrate drops triggers attached to the old table, and a Postgres
+	// restore may be missing them.
+	if err := d.dialect.AuditGuards().Install(d.DB); err != nil {
+		return err
+	}
+	// Same reasoning for the search index/triggers; also creates it when a
+	// previous run used a SQLite build without FTS5 and this one has it.
+	if err := d.dialect.Search().Ensure(d.DB); err != nil {
 		return err
 	}
 	return nil
+}
+
+// lockForMigration acquires the migration session lock. Postgres blocks other
+// instances until the first one finishes (bounded wait), SQLite returns a no-op.
+func (d *DB) lockForMigration() (func() error, error) {
+	deadline := time.Now().Add(2 * time.Minute)
+	for {
+		release, locked, err := d.dialect.TryLockSession(d.DB, "mailhook:migrate")
+		if err != nil {
+			return nil, fmt.Errorf("migration lock: %w", err)
+		}
+		if locked {
+			return release, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, errors.New("timed out waiting for another instance to finish migrating")
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
 }
 
 // currentSchemaVersion returns the highest applied migration version. An empty

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/izm1chael/mailhook/db"
+	"github.com/izm1chael/mailhook/testdb"
 	"gorm.io/gorm"
 )
 
@@ -18,7 +19,7 @@ func newTestDB(t *testing.T) (*db.DB, func()) {
 	_ = f.Close()
 	path := f.Name()
 
-	gdb, err := db.Open(path)
+	gdb, err := testdb.OpenPath(t, path)
 	if err != nil {
 		_ = os.Remove(path)
 		t.Fatalf("open db: %v", err)

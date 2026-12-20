@@ -50,7 +50,7 @@ jobs:
       - name: Build analysed code
         run: |
           cd app
-          CGO_ENABLED=1 go build -tags yara_static ./...
+          CGO_ENABLED=1 go build -tags "yara_static sqlite_fts5" ./...
 
       - name: Analyse
         uses: github/codeql-action/analyze@54f647b7e1bb85c95cddabcd46b0c578ec92bc1a # v4.36.3

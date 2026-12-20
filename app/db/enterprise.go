@@ -168,10 +168,12 @@ func (d *DB) EnqueueIngestionEvent(event *IngestionEvent) (bool, error) {
 // used for MessageReceipt reservations so a crashed worker cannot strand work.
 const ingestionProcessingLease = 15 * time.Minute
 
-// ClaimIngestionEvents atomically reserves due work for one worker. SQLite does
-// not support SKIP LOCKED, so MailHook's serialized write transaction is used.
-// Rows left in "processing" by a crashed worker are reclaimed after the lease
-// expires.
+// ClaimIngestionEvents atomically reserves due work for one worker. On
+// Postgres the candidate rows are locked with FOR UPDATE SKIP LOCKED so
+// concurrent workers claim disjoint sets without blocking; SQLite has no SKIP
+// LOCKED, so MailHook's serialized write transaction provides mutual
+// exclusion. Rows left in "processing" by a crashed worker are reclaimed after
+// the lease expires.
 func (d *DB) ClaimIngestionEvents(limit int) ([]IngestionEvent, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
@@ -180,10 +182,14 @@ func (d *DB) ClaimIngestionEvents(limit int) ([]IngestionEvent, error) {
 	leaseCutoff := now.Add(-ingestionProcessingLease)
 	var events []IngestionEvent
 	err := d.Write(func(tx *gorm.DB) error {
-		if err := tx.Where(
+		claim := tx.Where(
 			"(status IN ? AND next_attempt_at <= ?) OR (status = ? AND updated_at <= ?)",
 			[]string{EventStatusPending, EventStatusFailed}, now, EventStatusProcessing, leaseCutoff,
-		).Order("id").Limit(limit).Find(&events).Error; err != nil {
+		)
+		if d.dialect.Name() == PostgresDriver {
+			claim = claim.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"})
+		}
+		if err := claim.Order("id").Limit(limit).Find(&events).Error; err != nil {
 			return err
 		}
 		if len(events) == 0 {

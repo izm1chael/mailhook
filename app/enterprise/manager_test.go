@@ -19,6 +19,7 @@ import (
 	"github.com/izm1chael/mailhook/connectors"
 	"github.com/izm1chael/mailhook/connectors/googleworkspace"
 	"github.com/izm1chael/mailhook/db"
+	"github.com/izm1chael/mailhook/testdb"
 )
 
 func testGooglePrivateKey(t *testing.T) string {
@@ -39,7 +40,7 @@ func newTestEnterpriseDB(t *testing.T) *db.DB {
 	if err := db.SetEncryptionKey([]byte("0123456789abcdef0123456789abcdef")); err != nil {
 		t.Fatalf("set encryption key: %v", err)
 	}
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "enterprise-test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(t.TempDir(), "enterprise-test.db"))
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/izm1chael/mailhook/db"
+	"github.com/izm1chael/mailhook/testdb"
 )
 
 // fakeOIDC is an in-process OpenID Provider backed by a real TLS server. ID
@@ -553,7 +554,7 @@ func TestOIDCTokenEndpointError(t *testing.T) {
 // newAuthTestDB opens a migrated SQLite database in a temp directory.
 func newAuthTestDB(t *testing.T) *db.DB {
 	t.Helper()
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "auth-test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(t.TempDir(), "auth-test.db"))
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}

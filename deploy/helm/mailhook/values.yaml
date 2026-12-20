@@ -1,11 +1,14 @@
 # Default values for the MailHook Helm chart.
 #
-# ─── SINGLE-WRITER WARNING ────────────────────────────────────────────────────
-# MailHook stores all state in SQLite. SQLite allows exactly ONE writer
-# process, so this chart runs a single replica (replicaCount must stay 1) on a
-# ReadWriteOnce PVC and uses the Recreate deployment strategy. Never enable an
-# HPA, never scale the Deployment and never point two pods at the same volume:
-# two writers can corrupt the database. Scale vertically with resources.
+# ─── SINGLE-REPLICA WARNING ───────────────────────────────────────────────────
+# SQLite (the default) allows exactly ONE writer process. PostgreSQL can be
+# enabled with database.driver=postgres, but it does not lift the replica limit
+# yet: web sessions, SSE streams, leases and in-process caches are not shared
+# between MailHook processes. This chart therefore runs a single replica
+# (replicaCount must stay 1) and uses the Recreate deployment strategy. Never
+# enable an HPA, never scale the Deployment, and never point two pods at the
+# same SQLite volume: two writers can corrupt the database. Scale vertically
+# with resources. See docs/POSTGRES.md.
 #
 # ─── SECRETS ─────────────────────────────────────────────────────────────────
 # Credentials are NOT rendered by this chart. Create a Secret (existingSecret
@@ -16,9 +19,15 @@
 #     --from-literal=MAILHOOK_CSRF_SECRET="$(openssl rand -hex 32)" \
 #     --from-literal=MAILHOOK_DB_ENCRYPTION_KEY="$(openssl rand -hex 32)"
 #
-# See docs/KUBERNETES.md for the full list and for key rotation.
+# With database.driver=postgres add the database credentials to the same Secret
+# (or set database.postgres.existingSecret):
+#     --from-literal=MAILHOOK_POSTGRES_DSN='postgres://user:pass@host:5432/db?sslmode=verify-full'
+#
+# See docs/KUBERNETES.md for the full list and for key rotation, and
+# docs/POSTGRES.md for PostgreSQL.
 
-# Must be 1: SQLite is single-writer. The chart fails to render with more.
+# Must be 1: SQLite is single-writer, and PostgreSQL does not yet share
+# sessions/SSE/leases. The chart fails to render with more.
 replicaCount: 1
 
 image:
@@ -122,6 +131,48 @@ extraEnvFrom: []
 # - secretRef:
 #     name: mailhook-connectors
 
+# ─── DATABASE ──────────────────────────────────────────────────────────────
+# SQLite (default) keeps the relational database on the /data PVC.
+# PostgreSQL is opt-in and moves only the relational database off the volume;
+# /data is still required for EML files, sandbox artifacts, report EMLs and
+# audit anchors, so the persistence block below stays enabled either way.
+#
+# PostgreSQL does NOT make MailHook multi-replica: sessions, SSE streams and
+# leases are not shared yet. Keep replicaCount at 1.
+database:
+  # sqlite or postgres.
+  driver: sqlite
+
+  postgres:
+    # Non-secret connection parts, rendered as MAILHOOK_POSTGRES_* env vars.
+    # The password (or a complete DSN) comes from a Secret - never from here.
+    host: postgres
+    port: 5432
+    name: mailhook
+    user: mailhook
+    # disable | require | verify-ca | verify-full. Prefer verify-full for a
+    # remote server; "require" encrypts but does not verify the certificate.
+    # "disable" is only acceptable on loopback or a trusted private network.
+    sslmode: require
+    # Secret holding the credentials. Empty means the chart's existingSecret.
+    # Two keys are read, both optional (the DSN wins inside MailHook):
+    #   MAILHOOK_POSTGRES_DSN       complete DSN
+    #   MAILHOOK_POSTGRES_PASSWORD  password, combined with the parts above
+    existingSecret: ""
+    dsnKey: MAILHOOK_POSTGRES_DSN
+    passwordKey: MAILHOOK_POSTGRES_PASSWORD
+
+  # Connection pool and timeouts. These are rendered only for PostgreSQL:
+  # the SQLite driver keeps its tuned WAL pool unless overridden via extraEnv.
+  pool:
+    maxOpenConns: 10
+    maxIdleConns: 5
+    connMaxLifetime: 30m
+    connMaxIdleTime: 5m
+    # Per-statement timeout; 0 disables it. Raise it if migrations or
+    # maintenance on a large database exceed the default.
+    statementTimeout: 30s
+
 # Optional config.yaml (IMAP accounts). It contains mailbox passwords, so it is
 # read from a Secret with the key below rather than a ConfigMap. Leave empty to
 # run without IMAP accounts (accounts can also be managed in the web UI).
@@ -131,7 +182,10 @@ mailhookConfig:
 
 # ─── STORAGE ────────────────────────────────────────────────────────────────
 # /data holds the SQLite database, its WAL, the EML archive and the daily
-# VACUUM INTO database backups. Use a real RWO volume in production.
+# VACUUM INTO database backups. With database.driver=postgres it no longer
+# holds the relational database, but it is STILL required for EML files,
+# sandbox artifacts, report EMLs and audit anchors - keep a real RWO volume
+# (and include it in your backup plan, the pg_dump job does not copy it).
 persistence:
   enabled: true
   # Reuse an existing claim instead of creating one.
@@ -217,8 +271,12 @@ networkPolicy:
   ingressNamespaces: []
   # Extra CIDRs allowed to reach 8080 directly (VPN, bastion).
   ingressCIDRs: []
+  # With database.driver=postgres the policy allows 5432 to pods labelled
+  # app.kubernetes.io/name=postgres in this namespace; add CIDRs here for an
+  # external database server.
+  postgresCIDRs: []
   # Extra egress rules appended after the built-in DNS, in-namespace scanner,
-  # HTTPS and IMAP rules.
+  # PostgreSQL, HTTPS and IMAP rules.
   extraEgress: []
   # - to:
   #     - namespaceSelector:
@@ -333,13 +391,17 @@ affinity: {}
 priorityClassName: ""
 
 # ─── BACKUP ────────────────────────────────────────────────────────────────
-# Daily CronJob that archives the newest verified SQLite backup produced by
-# MailHook (VACUUM INTO, written to /data/mailhook-backup-YYYY-MM-DD.db) plus
-# the EML store onto a separate PVC. It never copies the live database/WAL.
-# The job mounts the RWO data PVC read-only and is pinned to the MailHook pod's
-# node with podAffinity, so it works with ReadWriteOnce storage (but not with
-# ReadWriteOncePod). For off-cluster backups, replicate the destination PVC
-# with your storage's snapshot/replication tooling.
+# Daily CronJob writing to a separate PVC.
+#  - SQLite: archives the newest verified SQLite backup produced by MailHook
+#    (VACUUM INTO, written to /data/mailhook-backup-YYYY-MM-DD.db) plus the EML
+#    store. It never copies the live database/WAL. The job mounts the RWO data
+#    PVC read-only and is pinned to the MailHook pod's node with podAffinity,
+#    so it works with ReadWriteOnce storage (but not ReadWriteOncePod).
+#  - PostgreSQL: runs pg_dump (custom format) with no /data mount and no
+#    podAffinity. It does NOT back up EMLs or audit anchors: snapshot the
+#    /data PVC separately.
+# For off-cluster backups, replicate the destination PVC with your storage's
+# snapshot/replication tooling.
 backup:
   enabled: false
   schedule: "0 3 * * *"
@@ -348,10 +410,16 @@ backup:
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
   backoffLimit: 2
-  # The image only needs a POSIX shell, tar, cp, find and date.
+  # SQLite mode: the image only needs a POSIX shell, tar, cp, find and date.
   image:
     repository: alpine
     tag: "3.20"
+    pullPolicy: IfNotPresent
+  # PostgreSQL mode: pg_dump comes from the postgres client image. Use a
+  # client version equal to or newer than the server.
+  postgresImage:
+    repository: postgres
+    tag: "16"
     pullPolicy: IfNotPresent
   destination:
     # Leave empty to create a PVC named <release>-mailhook-backup.

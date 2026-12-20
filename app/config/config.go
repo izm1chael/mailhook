@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
 	netmail "net/mail"
 	"net/url"
 	"os"
@@ -138,6 +139,22 @@ type Config struct {
 	DataDir       string
 	FeedsCacheDir string
 	DBPath        string
+	// Database backend. SQLite (DBPath) remains the default; Postgres is
+	// selected with MAILHOOK_DB_DRIVER=postgres and configured either by a
+	// full DSN or by host/port/database/user/password/sslmode parts.
+	DBDriver           string
+	PostgresDSN        string
+	PostgresHost       string
+	PostgresPort       int
+	PostgresDatabase   string
+	PostgresUser       string
+	PostgresPassword   string
+	PostgresSSLMode    string
+	DBMaxOpenConns     int
+	DBMaxIdleConns     int
+	DBConnMaxLifetime  time.Duration
+	DBConnMaxIdleTime  time.Duration
+	DBStatementTimeout time.Duration
 	// ReportFolder is the IMAP folder watched for abuse reports. Empty
 	// disables the report watcher.
 	ReportFolder               string
@@ -347,6 +364,24 @@ type Config struct {
 	SandboxRateBurst         int
 	SandboxMaxFileBytes      int64
 	SandboxAllowPrivateHosts []string
+
+	// SIEM export (optional). Structured security events are delivered
+	// asynchronously and bounded to webhook, syslog and CEF sinks.
+	SIEMEnabled           bool
+	SIEMSinks             []string
+	SIEMWebhookURL        string
+	SIEMWebhookSecret     string
+	SIEMSyslogAddr        string
+	SIEMSyslogNetwork     string // tcp | udp | tls
+	SIEMSyslogInsecureTLS bool
+	SIEMEvents            []string // verdict | action | audit | ato
+	SIEMRedactPII         bool
+	SIEMSeverityMap       map[string]string
+	SIEMQueueSize         int
+	SIEMRetries           int
+	SIEMRetryBackoff      time.Duration
+	SIEMDeadLetterSize    int
+	SIEMTimeout           time.Duration
 }
 
 // yamlFile is the on-disk structure of config.yaml.
@@ -446,6 +481,40 @@ func Load() (*Config, error) {
 	}
 
 	var parseErr error
+	// Database backend and connection pool. SQLite keeps its historical pool
+	// (4 readers); Postgres defaults to a larger pool with a bounded statement
+	// timeout. Every value stays overridable.
+	cfg.DBDriver = strings.ToLower(strings.TrimSpace(getEnv("MAILHOOK_DB_DRIVER", "sqlite")))
+	cfg.PostgresDSN = strings.TrimSpace(getEnv("MAILHOOK_POSTGRES_DSN", ""))
+	cfg.PostgresHost = strings.TrimSpace(getEnv("MAILHOOK_POSTGRES_HOST", "127.0.0.1"))
+	cfg.PostgresDatabase = strings.TrimSpace(getEnv("MAILHOOK_POSTGRES_DATABASE", "mailhook"))
+	cfg.PostgresUser = strings.TrimSpace(getEnv("MAILHOOK_POSTGRES_USER", "mailhook"))
+	cfg.PostgresPassword = getEnv("MAILHOOK_POSTGRES_PASSWORD", "")
+	cfg.PostgresSSLMode = strings.ToLower(strings.TrimSpace(getEnv("MAILHOOK_POSTGRES_SSLMODE", "disable")))
+	if cfg.PostgresPort, parseErr = getEnvInt("MAILHOOK_POSTGRES_PORT", 5432); parseErr != nil {
+		return nil, parseErr
+	}
+	defaultOpen, defaultIdle := 4, 4
+	var defaultLifetime, defaultIdleTime, defaultStatement time.Duration
+	if cfg.DBDriver == "postgres" {
+		defaultOpen, defaultIdle = 20, 10
+		defaultLifetime, defaultIdleTime, defaultStatement = 30*time.Minute, 5*time.Minute, 30*time.Second
+	}
+	if cfg.DBMaxOpenConns, parseErr = getEnvInt("MAILHOOK_DB_MAX_OPEN_CONNS", defaultOpen); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.DBMaxIdleConns, parseErr = getEnvInt("MAILHOOK_DB_MAX_IDLE_CONNS", defaultIdle); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.DBConnMaxLifetime, parseErr = getEnvDuration("MAILHOOK_DB_CONN_MAX_LIFETIME", defaultLifetime); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.DBConnMaxIdleTime, parseErr = getEnvDuration("MAILHOOK_DB_CONN_MAX_IDLE_TIME", defaultIdleTime); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.DBStatementTimeout, parseErr = getEnvDuration("MAILHOOK_DB_STATEMENT_TIMEOUT", defaultStatement); parseErr != nil {
+		return nil, parseErr
+	}
 	if cfg.SpamScore, parseErr = getEnvFloat("MAILHOOK_SPAM_SCORE", 5.0); parseErr != nil {
 		return nil, parseErr
 	}
@@ -753,6 +822,57 @@ func Load() (*Config, error) {
 		return nil, parseErr
 	}
 
+	// SIEM export. Sinks, events and the optional tuning knobs are parsed even
+	// when disabled so validate() can reject typos at startup.
+	if cfg.SIEMEnabled, parseErr = getEnvBool("MAILHOOK_SIEM_ENABLED", false); parseErr != nil {
+		return nil, parseErr
+	}
+	for _, sink := range strings.Split(getEnv("MAILHOOK_SIEM_SINKS", ""), ",") {
+		if sink = strings.ToLower(strings.TrimSpace(sink)); sink != "" {
+			cfg.SIEMSinks = append(cfg.SIEMSinks, sink)
+		}
+	}
+	cfg.SIEMWebhookURL = strings.TrimSpace(getEnv("MAILHOOK_SIEM_WEBHOOK_URL", ""))
+	cfg.SIEMWebhookSecret = getEnv("MAILHOOK_SIEM_WEBHOOK_SECRET", "")
+	cfg.SIEMSyslogAddr = strings.TrimSpace(getEnv("MAILHOOK_SIEM_SYSLOG_ADDR", ""))
+	cfg.SIEMSyslogNetwork = strings.ToLower(strings.TrimSpace(getEnv("MAILHOOK_SIEM_SYSLOG_NETWORK", "tcp")))
+	if cfg.SIEMSyslogInsecureTLS, parseErr = getEnvBool("MAILHOOK_SIEM_SYSLOG_INSECURE_TLS", false); parseErr != nil {
+		return nil, parseErr
+	}
+	for _, event := range strings.Split(getEnv("MAILHOOK_SIEM_EVENTS", "verdict,action,audit,ato"), ",") {
+		if event = strings.ToLower(strings.TrimSpace(event)); event != "" {
+			cfg.SIEMEvents = append(cfg.SIEMEvents, event)
+		}
+	}
+	if cfg.SIEMRedactPII, parseErr = getEnvBool("MAILHOOK_SIEM_REDACT_PII", true); parseErr != nil {
+		return nil, parseErr
+	}
+	cfg.SIEMSeverityMap = map[string]string{}
+	for _, pair := range strings.Split(getEnv("MAILHOOK_SIEM_SEVERITY_MAP", ""), ",") {
+		key, value, ok := strings.Cut(strings.TrimSpace(pair), "=")
+		if !ok {
+			continue
+		}
+		if key = strings.TrimSpace(key); key != "" {
+			cfg.SIEMSeverityMap[key] = strings.ToLower(strings.TrimSpace(value))
+		}
+	}
+	if cfg.SIEMQueueSize, parseErr = getEnvInt("MAILHOOK_SIEM_QUEUE_SIZE", 1024); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.SIEMRetries, parseErr = getEnvInt("MAILHOOK_SIEM_RETRIES", 3); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.SIEMRetryBackoff, parseErr = getEnvDuration("MAILHOOK_SIEM_RETRY_BACKOFF", 250*time.Millisecond); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.SIEMDeadLetterSize, parseErr = getEnvInt("MAILHOOK_SIEM_DEAD_LETTER_SIZE", 64); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.SIEMTimeout, parseErr = getEnvDuration("MAILHOOK_SIEM_TIMEOUT", 5*time.Second); parseErr != nil {
+		return nil, parseErr
+	}
+
 	cfg.ONNXModelsDir = getEnv("MAILHOOK_ONNX_MODELS_DIR", "")
 	if cfg.ONNXBERTThreshold, parseErr = getEnvFloat("MAILHOOK_ONNX_BERT_THRESHOLD", 0.92); parseErr != nil {
 		return nil, parseErr
@@ -955,6 +1075,44 @@ func (c *Config) validate() error {
 		return fmt.Errorf("MAILHOOK_EML_QUARANTINE_RETENTION_DAYS must be greater than or equal to 0")
 	}
 
+	// Database backend. A typo in the driver must fail at startup, not fall
+	// back silently to SQLite and lose the configured Postgres data.
+	switch c.DBDriver {
+	case "sqlite", "postgres":
+	default:
+		return fmt.Errorf("MAILHOOK_DB_DRIVER must be sqlite or postgres")
+	}
+	if c.DBDriver == "postgres" {
+		if c.PostgresDSN == "" {
+			if c.PostgresHost == "" || c.PostgresDatabase == "" || c.PostgresUser == "" {
+				return fmt.Errorf("MAILHOOK_POSTGRES_DSN or MAILHOOK_POSTGRES_HOST, MAILHOOK_POSTGRES_DATABASE and MAILHOOK_POSTGRES_USER are required for postgres")
+			}
+			switch c.PostgresSSLMode {
+			case "disable", "allow", "prefer", "require", "verify-ca", "verify-full":
+			default:
+				return fmt.Errorf("MAILHOOK_POSTGRES_SSLMODE must be disable, allow, prefer, require, verify-ca or verify-full")
+			}
+		}
+		if c.PostgresPort < 1 || c.PostgresPort > 65535 {
+			return fmt.Errorf("MAILHOOK_POSTGRES_PORT must be between 1 and 65535")
+		}
+	}
+	if c.DBMaxOpenConns < 1 {
+		return fmt.Errorf("MAILHOOK_DB_MAX_OPEN_CONNS must be at least 1")
+	}
+	if c.DBMaxIdleConns < 0 || c.DBMaxIdleConns > c.DBMaxOpenConns {
+		return fmt.Errorf("MAILHOOK_DB_MAX_IDLE_CONNS must be between 0 and MAILHOOK_DB_MAX_OPEN_CONNS")
+	}
+	if c.DBConnMaxLifetime < 0 {
+		return fmt.Errorf("MAILHOOK_DB_CONN_MAX_LIFETIME must be greater than or equal to 0")
+	}
+	if c.DBConnMaxIdleTime < 0 {
+		return fmt.Errorf("MAILHOOK_DB_CONN_MAX_IDLE_TIME must be greater than or equal to 0")
+	}
+	if c.DBStatementTimeout < 0 {
+		return fmt.Errorf("MAILHOOK_DB_STATEMENT_TIMEOUT must be greater than or equal to 0")
+	}
+
 	if c.NtfyURL != "" {
 		if _, err := url.ParseRequestURI(c.NtfyURL); err != nil {
 			return fmt.Errorf("MAILHOOK_NTFY_URL is not a valid URL: %w", err)
@@ -1031,6 +1189,66 @@ func (c *Config) validate() error {
 	}
 	if c.SandboxMaxFileBytes <= 0 {
 		return fmt.Errorf("MAILHOOK_SANDBOX_MAX_FILE_BYTES must be greater than zero")
+	}
+
+	// SIEM export is validated even when disabled so a bad sink, event name or
+	// tuning value fails at startup instead of when the first event fires.
+	validSIEMEvents := map[string]bool{"verdict": true, "action": true, "audit": true, "ato": true}
+	for _, event := range c.SIEMEvents {
+		if !validSIEMEvents[event] {
+			return fmt.Errorf("MAILHOOK_SIEM_EVENTS contains unknown event %q (want verdict, action, audit or ato)", event)
+		}
+	}
+	validSIEMSinks := map[string]bool{"webhook": true, "syslog": true, "cef": true}
+	for _, sink := range c.SIEMSinks {
+		if !validSIEMSinks[sink] {
+			return fmt.Errorf("MAILHOOK_SIEM_SINKS contains unknown sink %q (want webhook, syslog or cef)", sink)
+		}
+	}
+	switch c.SIEMSyslogNetwork {
+	case "tcp", "udp", "tls":
+	default:
+		return fmt.Errorf("MAILHOOK_SIEM_SYSLOG_NETWORK must be tcp, udp or tls")
+	}
+	for key, severity := range c.SIEMSeverityMap {
+		switch severity {
+		case "info", "low", "medium", "high", "critical":
+		default:
+			return fmt.Errorf("MAILHOOK_SIEM_SEVERITY_MAP[%s] has unknown severity %q", key, severity)
+		}
+	}
+	if c.SIEMQueueSize < 1 {
+		return fmt.Errorf("MAILHOOK_SIEM_QUEUE_SIZE must be at least 1")
+	}
+	if c.SIEMRetries < 0 {
+		return fmt.Errorf("MAILHOOK_SIEM_RETRIES must be greater than or equal to 0")
+	}
+	if c.SIEMRetryBackoff <= 0 {
+		return fmt.Errorf("MAILHOOK_SIEM_RETRY_BACKOFF must be greater than zero")
+	}
+	if c.SIEMDeadLetterSize < 1 {
+		return fmt.Errorf("MAILHOOK_SIEM_DEAD_LETTER_SIZE must be at least 1")
+	}
+	if c.SIEMTimeout <= 0 {
+		return fmt.Errorf("MAILHOOK_SIEM_TIMEOUT must be greater than zero")
+	}
+	if c.SIEMEnabled {
+		if len(c.SIEMSinks) == 0 {
+			return fmt.Errorf("MAILHOOK_SIEM_ENABLED requires at least one sink in MAILHOOK_SIEM_SINKS")
+		}
+		for _, sink := range c.SIEMSinks {
+			switch sink {
+			case "webhook":
+				u, err := url.Parse(c.SIEMWebhookURL)
+				if c.SIEMWebhookURL == "" || err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+					return fmt.Errorf("MAILHOOK_SIEM_WEBHOOK_URL must be an absolute http(s) URL for the webhook sink")
+				}
+			case "syslog", "cef":
+				if c.SIEMSyslogAddr == "" {
+					return fmt.Errorf("MAILHOOK_SIEM_SYSLOG_ADDR is required for the %s sink", sink)
+				}
+			}
+		}
 	}
 
 	if c.DBEncryptionKey == "" {
@@ -1190,6 +1408,35 @@ func parseOIDCRoleMap(raw string) (map[string]string, error) {
 		out[group] = role
 	}
 	return out, nil
+}
+
+// DatabaseDSN returns the connection string for the configured driver: the
+// SQLite file path, or the Postgres DSN (verbatim when MAILHOOK_POSTGRES_DSN is
+// set, otherwise assembled from the host/port/database/user/password/sslmode
+// parts with proper URL escaping).
+func (c *Config) DatabaseDSN() string {
+	if c.DBDriver != "postgres" {
+		return c.DBPath
+	}
+	if c.PostgresDSN != "" {
+		return c.PostgresDSN
+	}
+	u := &url.URL{
+		Scheme: "postgres",
+		Host:   net.JoinHostPort(c.PostgresHost, strconv.Itoa(c.PostgresPort)),
+		Path:   "/" + c.PostgresDatabase,
+	}
+	if c.PostgresUser != "" {
+		if c.PostgresPassword != "" {
+			u.User = url.UserPassword(c.PostgresUser, c.PostgresPassword)
+		} else {
+			u.User = url.User(c.PostgresUser)
+		}
+	}
+	query := u.Query()
+	query.Set("sslmode", c.PostgresSSLMode)
+	u.RawQuery = query.Encode()
+	return u.String()
 }
 
 // EncryptionKeyring parses the active and previous database encryption keys.

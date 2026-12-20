@@ -950,7 +950,7 @@ func (h *SettingsHandler) CreateAPIToken(w http.ResponseWriter, r *http.Request)
 			ResourceID:     strconv.FormatUint(uint64(tok.ID), 10),
 			IPAddress:      h.clientIP(r),
 			UserAgent:      r.UserAgent(),
-			Details:        db.JSONDetails(map[string]any{"name": name, "role": role, "prefix": prefix}),
+			Details:        db.AuditDetails(map[string]any{"name": name, "role": role, "prefix": prefix}),
 			CreatedAt:      now,
 		}).Error
 	}); err != nil {
@@ -1015,7 +1015,7 @@ func (h *SettingsHandler) RevokeAPIToken(w http.ResponseWriter, r *http.Request)
 			ResourceID:     strconv.FormatUint(uint64(tok.ID), 10),
 			IPAddress:      h.clientIP(r),
 			UserAgent:      r.UserAgent(),
-			Details:        db.JSONDetails(map[string]any{"name": tok.Name, "role": tok.Role, "prefix": tok.Prefix}),
+			Details:        db.AuditDetails(map[string]any{"name": tok.Name, "role": tok.Role, "prefix": tok.Prefix}),
 			CreatedAt:      now,
 		}).Error
 	}); err != nil {

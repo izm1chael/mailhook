@@ -18,6 +18,7 @@ import (
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/policy"
 	"github.com/izm1chael/mailhook/storage"
+	"github.com/izm1chael/mailhook/testdb"
 	"github.com/izm1chael/mailhook/web"
 	"gorm.io/datatypes"
 )
@@ -25,7 +26,7 @@ import (
 // newTestDB opens a fully migrated temporary SQLite database.
 func newTestDB(t *testing.T) *db.DB {
 	t.Helper()
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "mailhook-test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(t.TempDir(), "mailhook-test.db"))
 	if err != nil {
 		t.Fatalf("open test db: %v", err)
 	}

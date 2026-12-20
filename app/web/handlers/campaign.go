@@ -69,7 +69,7 @@ func applyCampaignFilters(r *http.Request, q *gorm.DB) (*gorm.DB, map[string]str
 		applied["kind"] = strings.ToLower(v)
 	}
 	if v := query.Get("q"); v != "" {
-		q = q.Where("key LIKE ?", "%"+escapeLike(v)+"%")
+		q = q.Where(db.LikeClause(q, "key"), "%"+escapeLike(v)+"%")
 		applied["q"] = v
 	}
 	if v := query.Get("from_date"); v != "" {
@@ -166,7 +166,7 @@ type campaignMemberRow struct {
 func (h *CampaignHandler) campaignMembers(campaignID uint) ([]campaignMemberRow, error) {
 	var rows []campaignMemberRow
 	err := h.gdb.Table("campaign_members").
-		Select("campaign_members.*, scans.subject AS subject, scans.`from` AS `from`, "+
+		Select("campaign_members.*, scans.subject AS subject, scans.\"from\" AS \"from\", "+
 			"scans.status AS scan_status, scans.verdict AS scan_verdict, "+
 			"scans.created_at AS scan_created, scans.message_id AS message_id").
 		Joins("JOIN scans ON scans.id = campaign_members.scan_id").
@@ -386,7 +386,7 @@ func (h *CampaignHandler) Purge(w http.ResponseWriter, r *http.Request) {
 		Action:         "CAMPAIGN_PURGE",
 		ResourceType:   "campaign",
 		ResourceID:     strconv.FormatUint(uint64(campaign.ID), 10),
-		Details:        db.JSONDetails(summary),
+		Details:        db.AuditDetails(summary),
 	}); err != nil {
 		h.log.Warn("campaign purge enterprise audit failed", "campaign_id", campaign.ID, "err", err)
 	}

@@ -12,6 +12,7 @@ import (
 	"github.com/izm1chael/mailhook/config"
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/pipeline"
+	"github.com/izm1chael/mailhook/testdb"
 )
 
 // newTestNRDDB creates a temporary SQLite DB for NRD scanner tests.
@@ -24,7 +25,7 @@ func newTestNRDDB(t *testing.T) (*db.DB, func()) {
 	f.Close()
 	path := f.Name()
 
-	gdb, err := db.Open(path)
+	gdb, err := testdb.OpenPath(t, path)
 	if err != nil {
 		os.Remove(path)
 		t.Fatalf("open db: %v", err)

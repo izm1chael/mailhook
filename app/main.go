@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -36,6 +37,7 @@ import (
 	enterprisePolicy "github.com/izm1chael/mailhook/policy"
 	"github.com/izm1chael/mailhook/sandbox"
 	"github.com/izm1chael/mailhook/scanners"
+	"github.com/izm1chael/mailhook/siem"
 	"github.com/izm1chael/mailhook/storage"
 	"github.com/izm1chael/mailhook/web"
 	"github.com/izm1chael/mailhook/web/handlers"
@@ -82,12 +84,21 @@ func main() {
 	}
 	log.Info("at-rest credential encryption enabled", "key_id", keyID, "previous_keys", len(previousKeys))
 
-	gdb, err := db.Open(cfg.DBPath)
+	gdb, err := db.OpenConfig(db.DBConfig{
+		Driver:           cfg.DBDriver,
+		DSN:              cfg.DatabaseDSN(),
+		MaxOpenConns:     cfg.DBMaxOpenConns,
+		MaxIdleConns:     cfg.DBMaxIdleConns,
+		ConnMaxLifetime:  cfg.DBConnMaxLifetime,
+		ConnMaxIdleTime:  cfg.DBConnMaxIdleTime,
+		StatementTimeout: cfg.DBStatementTimeout,
+	})
 	if err != nil {
 		log.Error("db open failed", "err", err)
 		os.Exit(1)
 	}
-	// Close the underlying connection so SQLite flushes WAL and removes -wal/-shm files.
+	// Close the underlying connection on shutdown (SQLite flushes WAL and
+	// removes -wal/-shm files; Postgres returns pooled connections).
 	if sqlDB, err2 := gdb.DB.DB(); err2 == nil {
 		defer sqlDB.Close()
 	}
@@ -186,6 +197,37 @@ func main() {
 
 	// Load persisted webhook config
 	loadWebhookSettings(gdb, notifier, log)
+
+	// SIEM export is optional. A disabled configuration returns a nil
+	// exporter whose methods are no-ops, so every hook stays nil-safe.
+	siemExporter, err := siem.New(siem.Config{
+		Enabled:           cfg.SIEMEnabled,
+		Sinks:             cfg.SIEMSinks,
+		WebhookURL:        cfg.SIEMWebhookURL,
+		WebhookSecret:     cfg.SIEMWebhookSecret,
+		SyslogAddr:        cfg.SIEMSyslogAddr,
+		SyslogNetwork:     cfg.SIEMSyslogNetwork,
+		SyslogInsecureTLS: cfg.SIEMSyslogInsecureTLS,
+		Events:            cfg.SIEMEvents,
+		RedactPII:         cfg.SIEMRedactPII,
+		SeverityMap:       cfg.SIEMSeverityMap,
+		QueueSize:         cfg.SIEMQueueSize,
+		MaxRetries:        cfg.SIEMRetries,
+		RetryBackoff:      cfg.SIEMRetryBackoff,
+		RequestTimeout:    cfg.SIEMTimeout,
+		DeadLetterSize:    cfg.SIEMDeadLetterSize,
+	}, log)
+	if err != nil {
+		log.Error("siem exporter init failed", "err", err)
+		os.Exit(1)
+	}
+	if siemExporter != nil {
+		log.Info("siem export enabled",
+			"sinks", strings.Join(cfg.SIEMSinks, ","),
+			"events", strings.Join(cfg.SIEMEvents, ","),
+			"redact_pii", cfg.SIEMRedactPII,
+		)
+	}
 
 	rspamd := scanners.NewRspamd(cfg.RspamdURL, log)
 	clamav := scanners.NewClamAV(cfg.ClamAVAddr, log)
@@ -329,12 +371,12 @@ func main() {
 		log.Error("sandbox queue init failed", "err", err)
 		os.Exit(1)
 	}
-	sandboxWorker := sandbox.NewWorker(sandboxQueue, sandboxProvider, hub, notifier, cfg, log)
+	sandboxWorker := sandbox.NewWorker(sandboxQueue, sandboxProvider, siemHub{inner: hub, exporter: siemExporter}, notifier, cfg, log)
 
 	// newPipeline centralises construction so every pipeline instance (live
 	// IMAP, backfill, enterprise connectors) shares the same sandbox wiring.
 	newPipeline := func(actions connectors.Actions) *pipeline.Pipeline {
-		p := pipeline.New(allScanners, store, gdb, actions, hub, notifier, cfg, log, globalScanSem)
+		p := pipeline.New(allScanners, store, gdb, actions, siemHub{inner: hub, exporter: siemExporter}, notifier, cfg, log, globalScanSem)
 		if sandboxProvider.Enabled() {
 			p.SetSandboxEnqueuer(sandboxQueue)
 		}
@@ -343,7 +385,7 @@ func main() {
 		}
 		if cfg.ATOEnabled {
 			p.SetATOAlert(func(ctx context.Context, event *db.ATOEvent, scan *db.Scan, reason string) {
-				announceATOAlert(hub, notifier, event, scan, reason)
+				announceATOAlert(hub, notifier, siemExporter, event, scan, reason)
 			})
 		}
 		return p
@@ -413,7 +455,7 @@ func main() {
 		CorrelationWindow: cfg.ATOCorrelationWindow,
 		SecurityAlerts:    cfg.ATOSecurityAlerts,
 		Alert: func(ctx context.Context, event *db.ATOEvent, scan *db.Scan, reason string) {
-			announceATOAlert(hub, notifier, event, scan, reason)
+			announceATOAlert(hub, notifier, siemExporter, event, scan, reason)
 		},
 	})
 
@@ -499,6 +541,22 @@ func main() {
 		feedManager.Run(bgCtx, cfg.FeedRefreshInterval)
 	}()
 
+	// SIEM delivery runs on bgCtx like the other background I/O tasks: shutdown
+	// cancels it and Run makes one bounded flush attempt before returning. The
+	// shutdown gate is held for its lifetime so the flush finishes before the
+	// database is closed and before shutdown gives up waiting.
+	if siemExporter != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if !pipelineGate.begin() {
+				return
+			}
+			defer pipelineGate.done()
+			siemExporter.Run(bgCtx)
+		}()
+	}
+
 	if mispPublisher != nil {
 		wg.Add(1)
 		go func() {
@@ -510,7 +568,7 @@ func main() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		pipeline.NewRetroScanner(gdb, feedManager, notifier, hub, cfg, log, registry).Run(bgCtx)
+		pipeline.NewRetroScanner(gdb, feedManager, notifier, siemHub{inner: hub, exporter: siemExporter}, cfg, log, registry).Run(bgCtx)
 	}()
 
 	wg.Add(1)
@@ -653,6 +711,7 @@ func main() {
 	}
 	dashHandler := handlers.NewDashboardHandler(gdb, authMiddleware, cfg.DataDir, log)
 	emailsHandler := handlers.NewEmailsHandler(gdb, store)
+	emailsHandler.SetSIEM(siemExporter)
 	actionsHandler := handlers.NewActionsHandler(gdb, store, registry, rspamd, log)
 	reportsHandler := handlers.NewReportsHandler(gdb, store, registry, rspamd, reportIntake, log)
 	campaignHandler := handlers.NewCampaignHandler(gdb, registry, log)
@@ -742,10 +801,10 @@ func main() {
 	// API — mutating (CSRF required)
 	csrf := authMiddleware.CSRF
 	mux.HandleFunc("POST /api/bulk-action", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(actionsHandler.BulkAction)))
-	mux.HandleFunc("POST /api/release/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(actionsHandler.Release)))
-	mux.HandleFunc("POST /api/release-learn/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(actionsHandler.ReleaseAndLearn)))
-	mux.HandleFunc("POST /api/delete/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(actionsHandler.Delete)))
-	mux.HandleFunc("POST /api/quarantine/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(actionsHandler.Quarantine)))
+	mux.HandleFunc("POST /api/release/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(siemAction(siemExporter, gdb, db.ActionRelease, db.StatusReleased, actionsHandler.Release))))
+	mux.HandleFunc("POST /api/release-learn/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(siemAction(siemExporter, gdb, db.ActionLearnHam, db.StatusLearnedHam, actionsHandler.ReleaseAndLearn))))
+	mux.HandleFunc("POST /api/delete/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(siemAction(siemExporter, gdb, db.ActionDelete, db.StatusDeleted, actionsHandler.Delete))))
+	mux.HandleFunc("POST /api/quarantine/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(siemAction(siemExporter, gdb, db.ActionQuarantine, db.StatusQuarantined, actionsHandler.Quarantine))))
 	mux.HandleFunc("POST /api/campaigns/{id}/purge", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(campaignHandler.Purge)))
 	// ATO triage: acknowledge or resolve one event. The org scope comes from
 	// the session, so an id from another organization is a 404.
@@ -755,7 +814,7 @@ func main() {
 	// cookie clients still need the token. Triage stays admin/analyst only.
 	mux.HandleFunc("POST /api/report", authMiddleware.Require(csrf(reportsHandler.PostReport)))
 	mux.HandleFunc("POST /api/reports/{id}/action", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(reportsHandler.PostReportAction)))
-	mux.HandleFunc("POST /api/learn-spam/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(actionsHandler.LearnSpam)))
+	mux.HandleFunc("POST /api/learn-spam/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(siemAction(siemExporter, gdb, db.ActionLearnSpam, db.StatusLearnedSpam, actionsHandler.LearnSpam))))
 	mux.HandleFunc("POST /api/rescan/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(actionsHandler.Rescan)))
 	mux.HandleFunc("POST /api/whitelist", authMiddleware.RequireRole(db.RoleAdmin)(csrf(allowlistsHandler.AddWhitelist)))
 	mux.HandleFunc("DELETE /api/whitelist/", authMiddleware.RequireRole(db.RoleAdmin)(csrf(allowlistsHandler.DeleteWhitelist)))
@@ -1074,10 +1133,67 @@ func isTransientActionError(err error) bool {
 	return false
 }
 
-// announceATOAlert fans an escalated ATO event out to the dashboard (SSE) and
-// the existing notifier. The ATO_SUSPECTED audit row is written by the ato
-// package before this runs, so a notifier failure can never lose the trail.
-func announceATOAlert(hub *web.SSEHub, notifier *notify.Notifier, event *db.ATOEvent, scan *db.Scan, reason string) {
+// siemHub decorates the dashboard SSE hub: every broadcast still reaches the
+// browser, and scan payloads are mirrored into the SIEM exporter as verdict
+// and lifecycle-action events. It is nil-safe and never blocks the pipeline.
+type siemHub struct {
+	inner    pipeline.SSEBroadcaster
+	exporter *siem.Exporter
+}
+
+func (h siemHub) Broadcast(data []byte) {
+	if h.inner != nil {
+		h.inner.Broadcast(data)
+	}
+	if h.exporter == nil {
+		return
+	}
+	var scan db.Scan
+	if err := json.Unmarshal(data, &scan); err != nil || scan.Verdict == "" {
+		return
+	}
+	for _, event := range siem.EventsFromScan(&scan) {
+		h.exporter.Emit(event)
+	}
+}
+
+// siemAction mirrors a successful single-message HTTP action into the SIEM
+// exporter without editing the action handlers (owned elsewhere): it runs the
+// real handler, then reloads the scan in the caller's organization and emits
+// only when the persisted status proves the action succeeded.
+func siemAction(exporter *siem.Exporter, gdb *db.DB, action, status string, next http.HandlerFunc) http.HandlerFunc {
+	if exporter == nil {
+		return next
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		next(w, r)
+		sess := auth.SessionFromContext(r)
+		if sess == nil {
+			return
+		}
+		id, err := strconv.ParseUint(path.Base(strings.TrimSuffix(r.URL.Path, "/")), 10, 64)
+		if err != nil || id == 0 {
+			return
+		}
+		var scan db.Scan
+		if err := gdb.Where("organization_id = ? AND id = ?", sess.OrganizationID, id).First(&scan).Error; err != nil {
+			return
+		}
+		if scan.Status != status {
+			return
+		}
+		exporter.Emit(siem.ActionEvent(&scan, action, scan.ActionedBy))
+	}
+}
+
+// announceATOAlert fans an escalated ATO event out to the dashboard (SSE), the
+// SIEM exporter and the existing notifier. The ATO_SUSPECTED audit row is
+// written by the ato package before this runs, so a notifier failure can never
+// lose the trail.
+func announceATOAlert(hub *web.SSEHub, notifier *notify.Notifier, exporter *siem.Exporter, event *db.ATOEvent, scan *db.Scan, reason string) {
+	// Emit is nil-safe and never blocks: a disabled exporter or a full queue
+	// cannot delay the alert path.
+	exporter.Emit(siem.ATOEventFrom(event, reason))
 	if hub != nil {
 		if data, err := json.Marshal(map[string]any{"type": "ato", "event": event, "scan_id": scan.ID}); err == nil {
 			hub.Broadcast(data)
@@ -1121,6 +1237,19 @@ func durationUntilHour(hour int) time.Duration {
 // runDailyMaintenance runs all scheduled DB/EML/backup tasks.
 func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, log *slog.Logger) {
 	log.Info("daily maintenance starting")
+
+	// Only one instance may run maintenance against a shared Postgres
+	// database; the lock is a no-op on SQLite.
+	release, locked, err := gdb.TryLockSession("mailhook:maintenance")
+	if err != nil {
+		log.Error("daily maintenance aborted: lock failed", "err", err)
+		return
+	}
+	if !locked {
+		log.Info("daily maintenance already running elsewhere; skipping")
+		return
+	}
+	defer release() //nolint:errcheck
 
 	// Full integrity check before any destructive step (retention deletes,
 	// backup rotation, vacuum). On corruption, stop: continuing could destroy
@@ -1199,26 +1328,29 @@ func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, l
 
 	// Daily backup via VACUUM INTO. VacuumInto is idempotent per destination and
 	// verifies the snapshot, so a same-day retry keeps an intact existing file
-	// and only replaces a corrupt one.
-	backupPath := filepath.Join(cfg.DataDir,
-		fmt.Sprintf("mailhook-backup-%s.db", time.Now().Format("2006-01-02")))
-	if err := gdb.VacuumInto(backupPath); err != nil {
-		// Never rotate older backups away without a verified replacement.
-		log.Warn("db backup failed; skipping backup rotation", "err", err)
-	} else {
-		log.Info("db backup complete", "path", backupPath)
+	// and only replaces a corrupt one. Postgres backups are produced by the
+	// deployment's pg_dump/pg_basebackup tooling, not by the gateway.
+	if gdb.Dialect().Name() == db.SQLiteDriver {
+		backupPath := filepath.Join(cfg.DataDir,
+			fmt.Sprintf("mailhook-backup-%s.db", time.Now().Format("2006-01-02")))
+		if err := gdb.VacuumInto(backupPath); err != nil {
+			// Never rotate older backups away without a verified replacement.
+			log.Warn("db backup failed; skipping backup rotation", "err", err)
+		} else {
+			log.Info("db backup complete", "path", backupPath)
 
-		// Rotate old backups — keep 7 days
-		if matches, err := filepath.Glob(filepath.Join(cfg.DataDir, "mailhook-backup-*.db")); err == nil {
-			cutoff := time.Now().AddDate(0, 0, -7)
-			for _, f := range matches {
-				base := filepath.Base(f)
-				dateStr := strings.TrimPrefix(strings.TrimSuffix(base, ".db"), "mailhook-backup-")
-				if t, err2 := time.Parse("2006-01-02", dateStr); err2 == nil && t.Before(cutoff) {
-					if err3 := os.Remove(f); err3 == nil {
-						log.Info("db backup rotated", "path", f)
-					} else {
-						log.Warn("db backup rotation failed", "path", f, "err", err3)
+			// Rotate old backups — keep 7 days
+			if matches, err := filepath.Glob(filepath.Join(cfg.DataDir, "mailhook-backup-*.db")); err == nil {
+				cutoff := time.Now().AddDate(0, 0, -7)
+				for _, f := range matches {
+					base := filepath.Base(f)
+					dateStr := strings.TrimPrefix(strings.TrimSuffix(base, ".db"), "mailhook-backup-")
+					if t, err2 := time.Parse("2006-01-02", dateStr); err2 == nil && t.Before(cutoff) {
+						if err3 := os.Remove(f); err3 == nil {
+							log.Info("db backup rotated", "path", f)
+						} else {
+							log.Warn("db backup rotation failed", "path", f, "err", err3)
+						}
 					}
 				}
 			}
@@ -1268,9 +1400,12 @@ func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, l
 	// and blocks all pipeline writes for its duration; incremental_vacuum reclaims
 	// 1000 pages at a time (typically < 1 ms) while WAL mode stays fully active.
 	// auto_vacuum=INCREMENTAL is set in the DSN; if a legacy DB still has
-	// auto_vacuum=NONE the pragma is silently a no-op — no harm done.
-	if err := gdb.DB.Exec("PRAGMA incremental_vacuum(1000)").Error; err != nil {
-		log.Warn("incremental vacuum failed", "err", err)
+	// auto_vacuum=NONE the pragma is silently a no-op — no harm done. Postgres
+	// reclaims through autovacuum, so this is SQLite-only.
+	if gdb.Dialect().Name() == db.SQLiteDriver {
+		if err := gdb.DB.Exec("PRAGMA incremental_vacuum(1000)").Error; err != nil {
+			log.Warn("incremental vacuum failed", "err", err)
+		}
 	}
 
 	log.Info("daily maintenance complete")

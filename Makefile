@@ -19,7 +19,7 @@ ONNX_LIB     ?= /usr/local/lib
 build:
 	@mkdir -p bin
 	cd $(APP_DIR) && CGO_ENABLED=1 go build \
-	  -tags yara_static \
+	  -tags "yara_static sqlite_fts5" \
 	  -trimpath \
 	  -ldflags="-s -w -X main.version=$(VERSION)" \
 	  -o ../$(BINARY) \
@@ -31,31 +31,31 @@ build-ai:
 	  CGO_CFLAGS="-I$(ONNX_INCLUDE)" \
 	  CGO_LDFLAGS="-L$(ONNX_LIB) -lonnxruntime" \
 	  go build \
-	  -tags "yara_static ai" \
+	  -tags "yara_static ai sqlite_fts5" \
 	  -trimpath \
 	  -ldflags="-s -w -X main.version=$(VERSION)" \
 	  -o ../$(BINARY_AI) \
 	  .
 
 test:
-	cd $(APP_DIR) && CGO_ENABLED=1 go test ./... -timeout 60s
+	cd $(APP_DIR) && CGO_ENABLED=1 go test -tags sqlite_fts5 ./... -timeout 60s
 
 test-ai:
 	cd $(APP_DIR) && CGO_ENABLED=1 \
 	  CGO_CFLAGS="-I$(ONNX_INCLUDE)" \
 	  CGO_LDFLAGS="-L$(ONNX_LIB) -lonnxruntime" \
-	  go test -tags "yara_static ai" ./... -timeout 120s
+	  go test -tags "yara_static ai sqlite_fts5" ./... -timeout 120s
 
 test-race:
-	cd $(APP_DIR) && CGO_ENABLED=1 go test -race ./... -timeout 120s
+	cd $(APP_DIR) && CGO_ENABLED=1 go test -tags sqlite_fts5 -race ./... -timeout 120s
 
 test-cover:
-	cd $(APP_DIR) && CGO_ENABLED=1 go test ./... -coverprofile=../coverage.out
+	cd $(APP_DIR) && CGO_ENABLED=1 go test -tags sqlite_fts5 ./... -coverprofile=../coverage.out
 	go tool cover -html=coverage.out -o coverage.html
 
 bench:
 	cd $(APP_DIR) && CGO_ENABLED=1 go test \
-	  -tags yara_static \
+	  -tags "yara_static sqlite_fts5" \
 	  -bench=. -benchmem -run='^$$' \
 	  ./... -timeout 120s
 
@@ -63,7 +63,7 @@ bench-ai:
 	cd $(APP_DIR) && CGO_ENABLED=1 \
 	  CGO_CFLAGS="-I$(ONNX_INCLUDE)" \
 	  CGO_LDFLAGS="-L$(ONNX_LIB) -lonnxruntime" \
-	  go test -tags "yara_static ai" \
+	  go test -tags "yara_static ai sqlite_fts5" \
 	  -bench=. -benchmem -run='^$$' \
 	  ./... -timeout 300s
 

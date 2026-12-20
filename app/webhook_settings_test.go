@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/izm1chael/mailhook/db"
+	"github.com/izm1chael/mailhook/testdb"
 )
 
 type recordingWebhookSetter struct{ url, verdicts string }
@@ -15,7 +16,7 @@ func (r *recordingWebhookSetter) SetWebhook(url, verdicts string) { r.url, r.ver
 // loader decrypts webhook_url while still accepting rows written in plaintext
 // by older releases.
 func TestLoadWebhookSettingsReadsEncryptedAndLegacyPlaintext(t *testing.T) {
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "webhook.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(t.TempDir(), "webhook.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}

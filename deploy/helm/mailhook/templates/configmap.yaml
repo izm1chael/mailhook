@@ -10,7 +10,10 @@ metadata:
     {{- include "mailhook.labels" . | nindent 4 }}
 data:
   {{- range $key, $value := .Values.config }}
+  {{- /* MAILHOOK_DB_PATH only applies to SQLite; the driver is set in the Deployment. */}}
+  {{- if not (and (eq $key "MAILHOOK_DB_PATH") (eq $.Values.database.driver "postgres")) }}
   {{ $key }}: {{ $value | toString | quote }}
+  {{- end }}
   {{- end }}
 ---
 {{- if .Values.rules.files }}

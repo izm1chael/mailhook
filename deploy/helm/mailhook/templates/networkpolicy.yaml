@@ -48,6 +48,21 @@ spec:
           protocol: TCP
         - port: 3310
           protocol: TCP
+    {{- if eq .Values.database.driver "postgres" }}
+    # PostgreSQL. Targets a postgres server in this namespace; add
+    # networkPolicy.postgresCIDRs for an external database.
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres
+        {{- range .Values.networkPolicy.postgresCIDRs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      ports:
+        - port: 5432
+          protocol: TCP
+    {{- end }}
     # Outbound HTTPS (threat feeds, Microsoft Graph, Google APIs, webhooks,
     # ntfy) and IMAP (993 implicit TLS, 143 STARTTLS).
     - ports:

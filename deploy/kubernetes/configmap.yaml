@@ -13,7 +13,18 @@ metadata:
 data:
   MAILHOOK_LISTEN: "0.0.0.0:8080"
   MAILHOOK_DATA_DIR: "/data"
+  # Only used by SQLite (the default). Ignored when MAILHOOK_DB_DRIVER=postgres.
   MAILHOOK_DB_PATH: "/data/mailhook.db"
+  # PostgreSQL (optional). Keep the password/DSN in mailhook-secrets
+  # (secret.yaml) and see docs/POSTGRES.md. /data is still required for EMLs,
+  # sandbox artifacts, report EMLs and audit anchors. Leave commented for the
+  # default SQLite setup.
+  # MAILHOOK_DB_DRIVER: "postgres"
+  # MAILHOOK_POSTGRES_HOST: "mailhook-postgres"
+  # MAILHOOK_POSTGRES_PORT: "5432"
+  # MAILHOOK_POSTGRES_DATABASE: "mailhook"
+  # MAILHOOK_POSTGRES_USER: "mailhook"
+  # MAILHOOK_POSTGRES_SSLMODE: "disable"
   MAILHOOK_FEEDS_CACHE_DIR: "/feeds-cache"
   MAILHOOK_YARA_RULES_DIR: "/rules"
   # Point at in-cluster Services or external Rspamd/ClamAV hosts.

@@ -11,6 +11,7 @@ import (
 	"github.com/izm1chael/mailhook/connectors"
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/pipeline"
+	"github.com/izm1chael/mailhook/testdb"
 	"gorm.io/gorm"
 )
 
@@ -18,7 +19,7 @@ import (
 // vendor fraud cases.
 func newVendorFraudDB(t *testing.T) *db.DB {
 	t.Helper()
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "vendorfraud.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(t.TempDir(), "vendorfraud.db"))
 	if err != nil {
 		t.Fatalf("open vendor fraud db: %v", err)
 	}

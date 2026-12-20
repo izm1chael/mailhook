@@ -2,7 +2,8 @@
 #
 # /data contains the SQLite database (plus WAL), the EML archive and MailHook's
 # daily VACUUM INTO database snapshots. It MUST be ReadWriteOnce and used by
-# exactly one MailHook pod: SQLite is single-writer.
+# exactly one MailHook pod: SQLite is single-writer. With PostgreSQL it still
+# holds EML files, sandbox artifacts, report EMLs and audit anchors.
 #
 # Set storageClassName to your cluster's class (or "-" for a static PV). 20Gi is
 # a starting point; EML retention dominates the real size.

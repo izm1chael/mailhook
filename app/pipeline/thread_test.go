@@ -7,12 +7,13 @@ import (
 
 	"github.com/izm1chael/mailhook/connectors"
 	"github.com/izm1chael/mailhook/db"
+	"github.com/izm1chael/mailhook/testdb"
 	"gorm.io/gorm"
 )
 
 func newThreadDB(t *testing.T) *db.DB {
 	t.Helper()
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "thread.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(t.TempDir(), "thread.db"))
 	if err != nil {
 		t.Fatalf("open thread db: %v", err)
 	}

@@ -121,7 +121,7 @@ func (h *AuthHandler) PostLogin(w http.ResponseWriter, r *http.Request) {
 				return 0
 			}(),
 			Actor: username, Action: "AUTH_LOGIN_FAILED", ResourceType: "user", IPAddress: ip,
-			UserAgent: r.UserAgent(), Details: db.JSONDetails(map[string]any{"mfa_required": user != nil && user.MFAEnabled}),
+			UserAgent: r.UserAgent(), Details: db.AuditDetails(map[string]any{"mfa_required": user != nil && user.MFAEnabled}),
 		})
 		web.Render(w, r, "login.html", map[string]interface{}{"Error": "Invalid credentials or authentication code"})
 		return
@@ -209,7 +209,7 @@ func (h *AuthHandler) auditAuth(r *http.Request, action, actor string, orgID, us
 		ResourceType: "auth", IPAddress: h.clientIP(r), UserAgent: r.UserAgent(),
 	}
 	if details != nil {
-		entry.Details = db.JSONDetails(details)
+		entry.Details = db.AuditDetails(details)
 	}
 	_ = h.gdb.AuditEnterprise(entry)
 }

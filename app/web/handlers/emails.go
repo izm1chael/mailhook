@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/izm1chael/mailhook/db"
+	"github.com/izm1chael/mailhook/siem"
 	"github.com/izm1chael/mailhook/storage"
 	"github.com/izm1chael/mailhook/util"
 )
@@ -19,12 +20,16 @@ import (
 type EmailsHandler struct {
 	gdb   *db.DB
 	store *storage.Store
+	siem  *siem.Exporter
 }
 
 // NewEmailsHandler creates an EmailsHandler.
 func NewEmailsHandler(gdb *db.DB, store *storage.Store) *EmailsHandler {
 	return &EmailsHandler{gdb: gdb, store: store}
 }
+
+// SetSIEM wires the optional SIEM exporter. A nil exporter disables the hook.
+func (h *EmailsHandler) SetSIEM(exporter *siem.Exporter) { h.siem = exporter }
 
 // ListScans handles GET /api/scans
 // Supports query params: status, verdict, account, from, to, subject,
@@ -33,14 +38,21 @@ func (h *EmailsHandler) ListScans(w http.ResponseWriter, r *http.Request) {
 	page, limit := paginationParams(r, 50)
 	offset := (page - 1) * limit
 
-	q, _ := applyScanFilters(r, h.gdb.Model(&db.Scan{}))
+	q, _, fts := applyScanFilters(r, h.gdb.Model(&db.Scan{}))
+	// bm25 ranking is already applied for FTS matches; created_at is only a
+	// stable tie-breaker (GORM appends order clauses).
 	q = q.Order("created_at desc")
 
 	var total int64
 	q.Count(&total)
 
-	var scans []db.Scan
-	q.Limit(limit).Offset(offset).Find(&scans)
+	scans := make([]db.ScanSearchHit, 0)
+	if fts {
+		q = db.WithSearchSnippet(q)
+	}
+	// Scan (not Find) so the optional search_snippet projection maps onto the
+	// hit wrapper without GORM adding it to every plain scans SELECT.
+	q.Limit(limit).Offset(offset).Scan(&scans)
 
 	respondJSON(w, http.StatusOK, map[string]interface{}{
 		"total": total,
@@ -102,16 +114,34 @@ const (
 	AuditActionEMLPreview  = "EML_PREVIEW"
 )
 
-// auditEMLAccess records an audit entry for a raw-EML download or preview.
+// auditEMLAccess records an audit entry for a raw-EML download or preview and
+// mirrors it into the optional SIEM exporter.
 func (h *EmailsHandler) auditEMLAccess(r *http.Request, scan *db.Scan, action string) error {
-	return h.gdb.AppendAudit(&db.AuditLog{
+	actor := actorFromRequest(r)
+	note := fmt.Sprintf("scan %d", scan.ID)
+	if err := h.gdb.AppendAudit(&db.AuditLog{
 		OrganizationID: scan.OrganizationID,
 		ScanID:         scan.ID,
 		Action:         action,
-		Actor:          actorFromRequest(r),
-		Note:           fmt.Sprintf("scan %d", scan.ID),
+		Actor:          actor,
+		Note:           note,
 		CreatedAt:      time.Now(),
+	}); err != nil {
+		return err
+	}
+	h.siem.Emit(siem.Event{
+		Kind:           siem.KindAudit,
+		Action:         action,
+		Actor:          actor,
+		OrganizationID: scan.OrganizationID,
+		ScanID:         scan.ID,
+		Account:        scan.AccountName,
+		From:           scan.From,
+		Subject:        scan.Subject,
+		MessageID:      scan.MessageID,
+		Reason:         note,
 	})
+	return nil
 }
 
 // DownloadEML handles GET /api/eml/{id} — streams the raw EML file.
@@ -198,7 +228,7 @@ func (h *EmailsHandler) PreviewHTML(w http.ResponseWriter, r *http.Request) {
 // Export handles GET /api/export — streams matching scans as a CSV download.
 func (h *EmailsHandler) Export(w http.ResponseWriter, r *http.Request) {
 	q := h.gdb.Model(&db.Scan{})
-	q, _ = applyScanFilters(r, q)
+	q, _, _ = applyScanFilters(r, q)
 
 	// Default to last 90 days when no date window is specified to prevent OOM on large tables.
 	if r.URL.Query().Get("from_date") == "" && r.URL.Query().Get("to_date") == "" {

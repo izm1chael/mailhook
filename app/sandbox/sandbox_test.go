@@ -18,6 +18,7 @@ import (
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/pipeline"
 	"github.com/izm1chael/mailhook/scanners"
+	"github.com/izm1chael/mailhook/testdb"
 	"github.com/izm1chael/mailhook/util"
 )
 
@@ -28,7 +29,7 @@ func testLogger() *slog.Logger {
 func newTestQueue(t *testing.T) (*Queue, *db.DB) {
 	t.Helper()
 	dir := t.TempDir()
-	gdb, err := db.Open(filepath.Join(dir, "sandbox.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(dir, "sandbox.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}

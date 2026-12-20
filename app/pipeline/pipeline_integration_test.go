@@ -39,6 +39,7 @@ import (
 	"github.com/izm1chael/mailhook/pipeline"
 	"github.com/izm1chael/mailhook/scanners"
 	"github.com/izm1chael/mailhook/storage"
+	"github.com/izm1chael/mailhook/testdb"
 	"github.com/izm1chael/mailhook/web"
 )
 
@@ -222,7 +223,7 @@ func buildEmail(maliciousDomain string) []byte {
 func TestPipelineFullScanEICAR(t *testing.T) {
 	dir := t.TempDir()
 
-	gdb, err := db.Open(filepath.Join(dir, "test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
@@ -324,7 +325,7 @@ func TestPipelineFullScanEICAR(t *testing.T) {
 func TestPipelineCleanEmail(t *testing.T) {
 	dir := t.TempDir()
 
-	gdb, err := db.Open(filepath.Join(dir, "test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
@@ -400,7 +401,7 @@ func TestPipelineCleanEmail(t *testing.T) {
 func TestPipelineRescanUpsert(t *testing.T) {
 	dir := t.TempDir()
 
-	gdb, err := db.Open(filepath.Join(dir, "test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
@@ -563,7 +564,7 @@ func (c *countingActions) BulkDeleteMessages(_ context.Context, _ []connectors.M
 func TestPipelineScannerResultsPersisted(t *testing.T) {
 	dir := t.TempDir()
 
-	gdb, err := db.Open(filepath.Join(dir, "test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
@@ -644,7 +645,7 @@ func TestPipelineScannerResultsPersisted(t *testing.T) {
 func TestPipelineThreatFoxURLHit(t *testing.T) {
 	dir := t.TempDir()
 
-	gdb, err := db.Open(filepath.Join(dir, "test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
@@ -733,7 +734,7 @@ func TestPipelineThreatFoxURLHit(t *testing.T) {
 func TestPipelineMalwareBazaarHashHit(t *testing.T) {
 	dir := t.TempDir()
 
-	gdb, err := db.Open(filepath.Join(dir, "test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
@@ -898,7 +899,7 @@ func newFixturePipeline(t *testing.T) (p *pipeline.Pipeline, gdb *db.DB) {
 	dir := t.TempDir()
 
 	var err error
-	gdb, err = db.Open(filepath.Join(dir, "test.db"))
+	gdb, err = testdb.OpenPath(t, filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
@@ -1081,7 +1082,7 @@ func (panicScanner) Scan(_ context.Context, _ *pipeline.Email) pipeline.ScanResu
 // does not crash the caller goroutine and that a DB record is still written.
 func TestPipelineProcessPanicRecovery(t *testing.T) {
 	dir := t.TempDir()
-	gdb, err := db.Open(filepath.Join(dir, "test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
@@ -1140,7 +1141,7 @@ func TestRunScanScannerPanicRecovered(t *testing.T) {
 // Process returns without crashing (error path, not panic path).
 func TestPipelineProcessEmptyBody(t *testing.T) {
 	dir := t.TempDir()
-	gdb, err := db.Open(filepath.Join(dir, "test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}

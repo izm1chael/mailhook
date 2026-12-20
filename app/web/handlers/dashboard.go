@@ -31,61 +31,64 @@ func NewDashboardHandler(gdb *db.DB, middleware *auth.Middleware, dataDir string
 // applyScanFilters applies the scan search filters shared by the JSON API, the
 // CSV export and the server-rendered lists. All values are bound as query
 // parameters; LIKE patterns are escaped so user input cannot inject wildcards.
-func applyScanFilters(r *http.Request, q *gorm.DB) (*gorm.DB, map[string]string) {
+// The free-text q filter uses FTS5 MATCH when the index is available; the
+// boolean reports that, because the query is then already ranked by bm25.
+func applyScanFilters(r *http.Request, q *gorm.DB) (*gorm.DB, map[string]string, bool) {
 	applied := map[string]string{}
 	query := r.URL.Query()
+	fts := false
 
 	// Tenant isolation is not a filter the caller can clear: every scan list,
 	// export and dashboard query is scoped to the session's organization.
-	q = q.Where("organization_id = ?", requestOrgID(r))
+	// Columns are qualified because an FTS search joins scans_fts, which
+	// indexes the same message-metadata column names.
+	q = q.Where("scans.organization_id = ?", requestOrgID(r))
 
 	if v := query.Get("status"); v != "" {
-		q = q.Where("status = ?", strings.ToUpper(v))
+		q = q.Where("scans.status = ?", strings.ToUpper(v))
 		applied["status"] = v
 	}
 	if v := query.Get("verdict"); v != "" {
-		q = q.Where("verdict = ?", strings.ToUpper(v))
+		q = q.Where("scans.verdict = ?", strings.ToUpper(v))
 		applied["verdict"] = v
 	}
 	if v := query.Get("source"); v != "" {
-		q = q.Where("source = ?", v)
+		q = q.Where("scans.source = ?", v)
 		applied["source"] = v
 	}
 	for _, f := range []struct{ param, column string }{
-		{"account", "account_name"},
-		{"from", "`from`"},
-		{"to", "`to`"},
-		{"subject", "subject"},
-		{"message_id", "message_id"},
+		{"account", "scans.account_name"},
+		{"from", `scans."from"`},
+		{"to", `scans."to"`},
+		{"subject", "scans.subject"},
+		{"message_id", "scans.message_id"},
 	} {
 		if v := query.Get(f.param); v != "" {
-			q = q.Where(f.column+" LIKE ?", "%"+escapeLike(v)+"%")
+			q = q.Where(db.LikeClause(q, f.column), "%"+escapeLike(v)+"%")
 			applied[f.param] = v
 		}
 	}
 	if v := query.Get("q"); v != "" {
-		pattern := "%" + escapeLike(v) + "%"
-		q = q.Where("(`from` LIKE ? OR subject LIKE ? OR `to` LIKE ? OR message_id LIKE ?)",
-			pattern, pattern, pattern, pattern)
+		q, fts = db.ApplyScanSearch(q, v)
 		applied["q"] = v
 	}
 	if v := query.Get("from_date"); v != "" {
 		if t, err := time.Parse("2006-01-02", v); err == nil {
-			q = q.Where("created_at >= ?", t)
+			q = q.Where("scans.created_at >= ?", t)
 			applied["from_date"] = v
 		}
 	}
 	if v := query.Get("to_date"); v != "" {
 		if t, err := time.Parse("2006-01-02", v); err == nil {
-			q = q.Where("created_at <= ?", t.Add(24*time.Hour-time.Second))
+			q = q.Where("scans.created_at <= ?", t.Add(24*time.Hour-time.Second))
 			applied["to_date"] = v
 		}
 	}
-	return q, applied
+	return q, applied, fts
 }
 
 // buildScanFilters applies common query params to a GORM query and returns active filter values.
-func buildScanFilters(r *http.Request, q *gorm.DB) (*gorm.DB, map[string]string) {
+func buildScanFilters(r *http.Request, q *gorm.DB) (*gorm.DB, map[string]string, bool) {
 	return applyScanFilters(r, q)
 }
 
@@ -94,7 +97,7 @@ func (h *DashboardHandler) GetDashboard(w http.ResponseWriter, r *http.Request) 
 	csrfToken := csrfFromRequest(h.middleware, w, r)
 
 	orgID := requestOrgID(r)
-	baseQ, applied := buildScanFilters(r, h.gdb.Model(&db.Scan{}))
+	baseQ, applied, _ := buildScanFilters(r, h.gdb.Model(&db.Scan{}))
 	var recentScans []db.Scan
 	baseQ.Order("created_at desc").Limit(100).Find(&recentScans)
 
@@ -129,7 +132,7 @@ func (h *DashboardHandler) GetQuarantine(w http.ResponseWriter, r *http.Request)
 	offset := (page - 1) * limit
 
 	baseQ := h.gdb.Model(&db.Scan{}).Where("status = ?", db.StatusQuarantined)
-	baseQ, applied := buildScanFilters(r, baseQ)
+	baseQ, applied, _ := buildScanFilters(r, baseQ)
 
 	var total int64
 	baseQ.Count(&total)
@@ -158,7 +161,7 @@ func (h *DashboardHandler) GetBackfill(w http.ResponseWriter, r *http.Request) {
 	offset := (page - 1) * limit
 
 	baseQ := h.gdb.Model(&db.Scan{}).Where("source = ?", db.SourceBackfill)
-	baseQ, applied := buildScanFilters(r, baseQ)
+	baseQ, applied, _ := buildScanFilters(r, baseQ)
 
 	var total int64
 	baseQ.Count(&total)
@@ -188,7 +191,7 @@ func (h *DashboardHandler) GetMail(w http.ResponseWriter, r *http.Request) {
 	page, limit := paginationParams(r, 50)
 	offset := (page - 1) * limit
 
-	baseQ, applied := buildScanFilters(r, h.gdb.Model(&db.Scan{}))
+	baseQ, applied, _ := buildScanFilters(r, h.gdb.Model(&db.Scan{}))
 	var total int64
 	baseQ.Count(&total)
 
@@ -232,7 +235,7 @@ func (h *DashboardHandler) GetAuditLog(w http.ResponseWriter, r *http.Request) {
 	}
 	var rows []auditRow
 	q := h.gdb.Table("audit_logs").
-		Select("audit_logs.*, scans.subject, scans.`from`, scans.message_id").
+		Select("audit_logs.*, scans.subject, scans.\"from\", scans.message_id").
 		Joins("LEFT JOIN scans ON scans.id = audit_logs.scan_id").
 		Where("audit_logs.organization_id = ?", requestOrgID(r)).
 		Order("audit_logs.created_at desc")
@@ -241,7 +244,7 @@ func (h *DashboardHandler) GetAuditLog(w http.ResponseWriter, r *http.Request) {
 		q = q.Where("audit_logs.action = ?", strings.ToUpper(v))
 	}
 	if v := r.URL.Query().Get("actor"); v != "" {
-		q = q.Where("audit_logs.actor LIKE ?", "%"+escapeLike(v)+"%")
+		q = q.Where(db.LikeClause(q, "audit_logs.actor"), "%"+escapeLike(v)+"%")
 	}
 	if v := r.URL.Query().Get("from_date"); v != "" {
 		if t, err := time.Parse("2006-01-02", v); err == nil {
@@ -359,9 +362,9 @@ func (h *DashboardHandler) GetStats(w http.ResponseWriter, r *http.Request) {
 	}
 	var topSenders []senderCount
 	h.gdb.Model(&db.Scan{}).
-		Select("`from`, count(*) as count").
+		Select(`"from", count(*) as count`).
 		Where("organization_id = ? AND created_at > ?", orgID, since30d).
-		Group("`from`").Order("count desc").Limit(10).
+		Group(`"from"`).Order("count desc").Limit(10).
 		Scan(&topSenders)
 
 	var dailyStats []db.DailyStat

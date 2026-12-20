@@ -14,6 +14,7 @@ import (
 	"github.com/izm1chael/mailhook/connectors"
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/storage"
+	"github.com/izm1chael/mailhook/testdb"
 )
 
 // originTestActions simulates an IMAP server that assigns a new UID whenever a
@@ -49,7 +50,7 @@ func (a *originTestActions) BulkDeleteMessages(context.Context, []connectors.Mes
 func newOriginTestPipeline(t *testing.T, cfg *config.Config, actions connectors.Actions, notifiers ...Notifier) (*Pipeline, *db.DB, *storage.Store) {
 	t.Helper()
 	dir := t.TempDir()
-	gdb, err := db.Open(filepath.Join(dir, "test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}

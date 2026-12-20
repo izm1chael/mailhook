@@ -24,6 +24,7 @@ import (
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/notify"
 	"github.com/izm1chael/mailhook/storage"
+	"github.com/izm1chael/mailhook/testdb"
 	"github.com/izm1chael/mailhook/web"
 	"github.com/izm1chael/mailhook/web/handlers"
 )
@@ -164,7 +165,7 @@ func newTestEnv(t *testing.T) *testEnv {
 
 	dir := t.TempDir()
 
-	gdb, err := db.Open(filepath.Join(dir, "test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}

@@ -11,6 +11,7 @@ import (
 	"github.com/izm1chael/mailhook/config"
 	"github.com/izm1chael/mailhook/connectors"
 	"github.com/izm1chael/mailhook/db"
+	"github.com/izm1chael/mailhook/testdb"
 	"gorm.io/datatypes"
 )
 
@@ -75,7 +76,7 @@ func (a *retroTestActions) BulkDeleteMessages(context.Context, []connectors.Mess
 func newRetroTestDB(t *testing.T) *db.DB {
 	t.Helper()
 	dir := t.TempDir()
-	gdb, err := db.Open(filepath.Join(dir, "retro.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(dir, "retro.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}

@@ -14,3 +14,6 @@ resources:
   - service.yaml
   - ingress.yaml
   - networkpolicy.yaml
+  # Optional PostgreSQL example (Secret template, StatefulSet, Service,
+  # NetworkPolicies). Read postgres.example.yaml first, then uncomment:
+  # - postgres.example.yaml

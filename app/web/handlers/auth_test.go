@@ -20,6 +20,7 @@ import (
 
 	"github.com/izm1chael/mailhook/auth"
 	"github.com/izm1chael/mailhook/db"
+	"github.com/izm1chael/mailhook/testdb"
 	"github.com/izm1chael/mailhook/web"
 )
 
@@ -37,7 +38,7 @@ func newLoginTestHandler(t *testing.T) (*AuthHandler, string) {
 	path := f.Name()
 	t.Cleanup(func() { _ = os.Remove(path) })
 
-	gdb, err := db.Open(path)
+	gdb, err := testdb.OpenPath(t, path)
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}

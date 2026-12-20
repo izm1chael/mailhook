@@ -24,7 +24,7 @@ func appendTestEnterpriseAudit(t *testing.T, gdb *DB, orgID uint, action string)
 		ResourceID:     "42",
 		IPAddress:      "192.0.2.10",
 		UserAgent:      "audit-test",
-		Details:        JSONDetails(map[string]any{"action": action}),
+		Details:        AuditDetails(map[string]any{"action": action}),
 	}
 	if err := gdb.AuditEnterprise(entry); err != nil {
 		t.Fatalf("append enterprise audit %s: %v", action, err)
@@ -347,5 +347,28 @@ func TestDefaultAnchorSinksReadsEnvironment(t *testing.T) {
 	t.Setenv(auditAnchorURLEnv, "")
 	if sinks := DefaultAnchorSinks(""); len(sinks) != 0 {
 		t.Fatalf("sinks without data dir or URL = %d, want none", len(sinks))
+	}
+}
+
+// TestEnterpriseAuditDetailsRoundTrip guards the json-vs-jsonb choice: jsonb
+// normalizes whitespace and key order, so a multi-key Details value would stop
+// matching its sealed hash after being read back.
+func TestEnterpriseAuditDetailsRoundTrip(t *testing.T) {
+	gdb := newAuditTestDB(t)
+	entry := &EnterpriseAuditLog{
+		OrganizationID: 1,
+		Actor:          "user:test",
+		Action:         "DETAILS_TEST",
+		Details:        AuditDetails(map[string]any{"z": 1, "a": "two", "nested": map[string]any{"y": 2, "x": 3}}),
+	}
+	if err := gdb.AuditEnterprise(entry); err != nil {
+		t.Fatalf("append enterprise audit: %v", err)
+	}
+	status, err := gdb.VerifyEnterpriseAuditChain(1)
+	if err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	if !status.OK {
+		t.Fatalf("verify = %+v, want an intact chain after a Details round-trip", status)
 	}
 }

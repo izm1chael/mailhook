@@ -15,6 +15,7 @@ import (
 	"github.com/izm1chael/mailhook/auth"
 	"github.com/izm1chael/mailhook/config"
 	"github.com/izm1chael/mailhook/db"
+	"github.com/izm1chael/mailhook/testdb"
 	"github.com/izm1chael/mailhook/web"
 )
 
@@ -29,7 +30,7 @@ type ssoTestEnv struct {
 
 func newSSOTestEnv(t *testing.T) *ssoTestEnv {
 	t.Helper()
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "sso-handler-test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(t.TempDir(), "sso-handler-test.db"))
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}

@@ -10,13 +10,14 @@ import (
 	connectormock "github.com/izm1chael/mailhook/connectors/mock"
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/sandbox"
+	"github.com/izm1chael/mailhook/testdb"
 	"github.com/izm1chael/mailhook/web/handlers"
 )
 
 // testMigratedDB opens a throwaway SQLite database with the full schema.
 func testMigratedDB(t *testing.T) *db.DB {
 	t.Helper()
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "sandbox-actioner.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(t.TempDir(), "sandbox-actioner.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}

@@ -15,12 +15,13 @@ import (
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/pipeline"
 	"github.com/izm1chael/mailhook/scanners"
+	"github.com/izm1chael/mailhook/testdb"
 	"gorm.io/gorm"
 )
 
 func openVTTestDB(t *testing.T) *db.DB {
 	t.Helper()
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "vt_test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(t.TempDir(), "vt_test.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}

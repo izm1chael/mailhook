@@ -20,10 +20,10 @@ const (
 	pdfMaxMarkers    = 100
 )
 
-// PDFInspect statically inspects PDF attachments without a full parser: it
-// walks every /Name token (decoding #XX escapes), classifies security-relevant
-// names, and counts incremental-update markers. This is deliberately tolerant
-// of malformed files.
+// PDFInspect statically inspects PDF attachments. A cheap raw token scan walks
+// every /Name (decoding #XX escapes), then pdfcpu parses the object graph so
+// active-content names are also found compressed inside object streams. Both
+// layers are tolerant of malformed files.
 type PDFInspect struct{ enabled atomic.Bool }
 
 // PDFFinding is one PDF indicator. Token is the stable vocabulary used in
@@ -75,6 +75,15 @@ func (s *PDFInspect) Scan(ctx context.Context, e *pipeline.Email) pipeline.ScanR
 			data = data[:pdfScanByteLimit]
 		}
 		stats := pdfInspectData(ctx, data)
+		// Merge the object-graph names with the raw prefilter: the graph is a
+		// superset for compressed objects, while the raw scan still catches
+		// names in malformed files pdfcpu refuses. Taking the maximum avoids
+		// double counting the names both layers see.
+		for token, count := range pdfObjectNames(ctx, data) {
+			if count > stats.names[token] {
+				stats.names[token] = count
+			}
+		}
 		attFindings := pdfStatsFindings(att.Filename, stats)
 		if len(attFindings) == 0 {
 			continue

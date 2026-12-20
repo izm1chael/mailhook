@@ -13,11 +13,12 @@ import (
 	"github.com/izm1chael/mailhook/db"
 	imaplib "github.com/izm1chael/mailhook/imap"
 	"github.com/izm1chael/mailhook/imap/testserver"
+	"github.com/izm1chael/mailhook/testdb"
 )
 
 func newIMAPTestDB(t *testing.T) *db.DB {
 	t.Helper()
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "imap-test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(t.TempDir(), "imap-test.db"))
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}

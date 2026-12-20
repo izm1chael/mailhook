@@ -22,11 +22,12 @@ import (
 	"github.com/izm1chael/mailhook/connectors/googleworkspace"
 	"github.com/izm1chael/mailhook/connectors/microsoft365"
 	"github.com/izm1chael/mailhook/db"
+	"github.com/izm1chael/mailhook/testdb"
 )
 
 func newATOTestDB(t *testing.T) *db.DB {
 	t.Helper()
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "ato-test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(t.TempDir(), "ato-test.db"))
 	if err != nil {
 		t.Fatalf("open test db: %v", err)
 	}

@@ -2,97 +2,79 @@ package db
 
 import (
 	"fmt"
-	"os"
 	"sync"
 
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
 
-// DB wraps a gorm.DB. Reads run concurrently via a small connection pool (WAL
-// allows multiple concurrent readers). Writes are serialized through a mutex so
-// only one transaction is in-flight at a time, which prevents SQLITE_BUSY under
-// concurrent write load without needing MaxOpenConns(1) for the whole pool.
+// DB wraps a gorm.DB. On SQLite reads run concurrently via a small connection
+// pool (WAL allows multiple concurrent readers) and writes are serialized
+// through a mutex so only one write transaction is in-flight at a time, which
+// prevents SQLITE_BUSY under concurrent write load without needing
+// MaxOpenConns(1) for the whole pool. On Postgres the mutex is not taken: MVCC,
+// row locks and the audit advisory locks coordinate writers.
 type DB struct {
 	*gorm.DB
+	dialect Dialect
 	writeMu sync.Mutex
 }
 
-// pragmasDSN holds all per-connection pragmas baked into the SQLite DSN so they
-// are applied atomically at connection-open time, before any statement executes.
-// _auto_vacuum=INCREMENTAL enables page-level reclaim via PRAGMA incremental_vacuum
-// without a full blocking VACUUM; _journal_mode=WAL allows concurrent reads.
-// _txlock=immediate makes write transactions take the write lock up front,
-// avoiding SQLITE_BUSY_SNAPSHOT when a deferred transaction upgrades to a writer.
-// _secure_delete=on overwrites deleted cells (mail metadata, session digests,
-// credentials) so they cannot be recovered from free pages. _cache_size is a
-// per-connection limit: 16 MiB × the 4-connection pool caps the page cache at
-// 64 MiB, enough for hot indexes without the 256 MiB worst case of 64 MiB each.
-const pragmasDSN = "?_journal_mode=WAL&_busy_timeout=5000&_synchronous=NORMAL" +
-	"&_foreign_keys=on&_cache_size=-16384&_temp_store=MEMORY&_auto_vacuum=INCREMENTAL" +
-	"&_secure_delete=on&_txlock=immediate"
-
 // Open opens (or creates) the SQLite database at the given path, applies WAL-mode
-// pragmas, and returns a ready-to-use DB.
+// pragmas, and returns a ready-to-use DB. It is the historical entry point; new
+// code that supports both backends should call OpenConfig.
 func Open(path string) (*DB, error) {
+	return OpenConfig(DBConfig{Driver: SQLiteDriver, DSN: path})
+}
+
+// OpenConfig opens a database for the configured driver (SQLite by default,
+// Postgres when cfg.Driver is postgres) and applies the pool settings.
+func OpenConfig(cfg DBConfig) (*DB, error) {
+	dialect, err := DialectFor(cfg.Driver)
+	if err != nil {
+		return nil, err
+	}
 	gormCfg := &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
 	}
-
-	// Embed all pragmas in the DSN so they apply to every connection at open time.
-	// This avoids pragma drift: if the pool ever briefly had >1 connection, pragmas
-	// applied via db.Exec() might miss some connections.
-	dsn := "file:" + path + pragmasDSN
-	gdb, err := gorm.Open(sqlite.Open(dsn), gormCfg)
+	gdb, err := gorm.Open(dialect.Open(cfg), gormCfg)
 	if err != nil {
-		return nil, fmt.Errorf("open sqlite %s: %w", path, err)
+		return nil, fmt.Errorf("open %s: %w", dialect.Name(), err)
 	}
 
 	sqlDB, err := gdb.DB()
 	if err != nil {
 		return nil, fmt.Errorf("get sql.DB: %w", err)
 	}
-
-	// Force the first connection so SQLite creates the main file and its WAL/SHM
-	// sidecars, then tighten permissions: the database holds credentials and
-	// mail metadata that must not be world-readable.
 	if err := sqlDB.Ping(); err != nil {
-		return nil, fmt.Errorf("ping sqlite %s: %w", path, err)
+		return nil, fmt.Errorf("ping %s: %w", dialect.Name(), err)
 	}
-	if err := secureSQLiteFiles(path); err != nil {
-		return nil, err
-	}
-
-	// Allow multiple concurrent readers; WAL mode supports them alongside one writer.
-	// Writes are serialized via DB.writeMu, so only one write transaction runs at a time.
-	sqlDB.SetMaxOpenConns(4)
-	sqlDB.SetMaxIdleConns(4)
-
-	return &DB{DB: gdb}, nil
-}
-
-// secureSQLiteFiles restricts a SQLite database and its WAL/shared-memory
-// sidecars to the owner. Sidecars may not exist yet; missing files are skipped.
-func secureSQLiteFiles(path string) error {
-	for _, name := range []string{path, path + "-wal", path + "-shm"} {
-		if err := os.Chmod(name, 0o600); err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return fmt.Errorf("chmod %s: %w", name, err)
+	// SQLite creates the database file (and WAL/SHM sidecars) on first
+	// connection; tighten their permissions because the database holds
+	// credentials and mail metadata that must not be world-readable.
+	if dialect.Name() == SQLiteDriver {
+		if err := secureSQLiteFiles(cfg.DSN); err != nil {
+			return nil, err
 		}
 	}
-	return nil
+	dialect.ConfigurePool(sqlDB, cfg)
+	return &DB{DB: gdb, dialect: dialect}, nil
 }
 
-// Write executes fn inside a database transaction. The write mutex serializes
-// concurrent callers so only one write transaction is in-flight at a time,
-// preventing SQLITE_BUSY under write contention. fn runs atomically: if it
-// returns an error the transaction is rolled back.
+// Dialect returns the database-specific seam backing this handle.
+func (d *DB) Dialect() Dialect { return d.dialect }
+
+// Write executes fn inside a database transaction. On SQLite the write mutex
+// serializes concurrent callers so only one write transaction is in-flight at a
+// time, preventing SQLITE_BUSY under write contention. On Postgres transactions
+// run concurrently (the mutex is a no-op) and correctness comes from MVCC, row
+// locks and advisory locks. fn runs atomically: if it returns an error the
+// transaction is rolled back.
 func (d *DB) Write(fn func(tx *gorm.DB) error) error {
-	d.writeMu.Lock()
-	defer d.writeMu.Unlock()
+	if d.dialect.Name() == SQLiteDriver {
+		d.writeMu.Lock()
+		defer d.writeMu.Unlock()
+	}
 	return d.DB.Transaction(fn)
 }
 
@@ -102,92 +84,30 @@ func (d *DB) QuickCheck() error {
 	return d.Raw("SELECT 1").Scan(new(int)).Error
 }
 
-// IntegrityCheck runs SQLite integrity_check and returns nil if the database is healthy.
+// IntegrityCheck runs the dialect's integrity check and returns nil if the
+// database is healthy. On SQLite this is PRAGMA integrity_check; on Postgres it
+// is a liveness probe (server-side checks are the DBA's responsibility).
 func (d *DB) IntegrityCheck() error {
-	var result string
-	if err := d.Raw("PRAGMA integrity_check").Scan(&result).Error; err != nil {
-		return fmt.Errorf("integrity_check failed: %w", err)
-	}
-	if result != "ok" {
-		return fmt.Errorf("integrity_check returned: %s", result)
-	}
-	return nil
+	return d.dialect.Maintenance().IntegrityCheck(d.DB)
 }
 
-// VerifySQLiteFile opens an existing SQLite database read-only and runs
-// PRAGMA integrity_check. It is used to validate backups before they are
-// trusted (or before older backups are rotated away).
-func VerifySQLiteFile(path string) error {
-	if _, err := os.Stat(path); err != nil {
-		return err
-	}
-	gdb, err := gorm.Open(sqlite.Open("file:"+path+"?mode=ro"), &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Silent),
-	})
-	if err != nil {
-		return fmt.Errorf("open %s read-only: %w", path, err)
-	}
-	sqlDB, err := gdb.DB()
-	if err != nil {
-		return fmt.Errorf("get sql.DB for %s: %w", path, err)
-	}
-	defer sqlDB.Close()
-	var result string
-	if err := gdb.Raw("PRAGMA integrity_check").Scan(&result).Error; err != nil {
-		return fmt.Errorf("integrity_check %s: %w", path, err)
-	}
-	if result != "ok" {
-		return fmt.Errorf("integrity_check %s returned: %s", path, result)
-	}
-	return nil
-}
-
-// VacuumInto creates a compacted copy of the database at destPath using
-// SQLite's online backup API (VACUUM INTO). Safe to call while readers/writers
-// are active; the destination is always a consistent snapshot. The backup is
-// chmod'ed to 0600 because it contains the same secrets as the live database.
-//
-// The operation is idempotent per destination: if destPath already holds a
-// database that passes integrity_check it is left untouched, so a retried or
-// same-day maintenance run does not fail on an existing file. A corrupt
-// existing file is replaced, and a newly written snapshot is verified before
-// VacuumInto reports success.
+// VacuumInto creates a compacted copy of a SQLite database at destPath (see
+// MaintenanceSupport.Backup). It is unsupported on Postgres.
 func (d *DB) VacuumInto(destPath string) error {
-	if _, err := os.Stat(destPath); err == nil {
-		if verifyErr := VerifySQLiteFile(destPath); verifyErr == nil {
-			return nil // an intact snapshot for this destination already exists
-		}
-		if err := os.Remove(destPath); err != nil {
-			return fmt.Errorf("remove corrupt backup %s: %w", destPath, err)
-		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("stat backup %s: %w", destPath, err)
-	}
-	if err := d.Exec("VACUUM INTO ?", destPath).Error; err != nil {
-		return err
-	}
-	if err := VerifySQLiteFile(destPath); err != nil {
-		return fmt.Errorf("verify backup: %w", err)
-	}
-	if err := os.Chmod(destPath, 0o600); err != nil {
-		return fmt.Errorf("secure backup %s: %w", destPath, err)
-	}
-	return nil
+	return d.dialect.Maintenance().Backup(d.DB, destPath)
 }
 
-// Vacuum runs VACUUM to reclaim unused SQLite pages and defragment the file.
+// Vacuum reclaims unused space: SQLite VACUUM or Postgres VACUUM (ANALYZE).
 func (d *DB) Vacuum() error {
-	return d.Exec("VACUUM").Error
+	return d.dialect.Maintenance().Vacuum(d.DB)
 }
 
-// Size returns the current database file size in bytes.
+// Size returns the current database size in bytes.
 func (d *DB) Size() (int64, error) {
-	var pageCount, pageSize int64
-	if err := d.Raw("PRAGMA page_count").Scan(&pageCount).Error; err != nil {
-		return 0, err
-	}
-	if err := d.Raw("PRAGMA page_size").Scan(&pageSize).Error; err != nil {
-		return 0, err
-	}
-	return pageCount * pageSize, nil
+	return d.dialect.Maintenance().Size(d.DB)
+}
+
+// TryLockSession is the package-level form of Dialect.TryLockSession.
+func (d *DB) TryLockSession(key string) (func() error, bool, error) {
+	return d.dialect.TryLockSession(d.DB, key)
 }

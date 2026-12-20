@@ -119,14 +119,20 @@ func (d *DB) SaveUser(user *User) error {
 
 // SaveUserGuarded persists an existing user while guaranteeing that every
 // organization keeps at least one enabled administrator. The count and the
-// update share one serialized write transaction, so two concurrent demotions
-// cannot both observe another administrator and both commit.
+// update share one write transaction: on SQLite the write mutex serializes
+// them, on Postgres a per-organization advisory lock does, so two concurrent
+// demotions cannot both observe another administrator and both commit.
 func (d *DB) SaveUserGuarded(user *User) error {
 	if err := validateUser(user); err != nil {
 		return err
 	}
 	return d.Write(func(tx *gorm.DB) error {
 		if user.ID != 0 && (user.Role != RoleAdmin || user.Disabled) {
+			if IsPostgres(tx) {
+				if err := (postgresDialect{}).LockXact(tx, fmt.Sprintf("mailhook:user-admin:%d", user.OrganizationID)); err != nil {
+					return err
+				}
+			}
 			var otherAdmins int64
 			if err := tx.Model(&User{}).
 				Where("organization_id = ? AND id <> ? AND role = ? AND disabled = ?", user.OrganizationID, user.ID, RoleAdmin, false).
@@ -161,7 +167,7 @@ func (d *DB) AuditEnterprise(entry *EnterpriseAuditLog) error {
 		entry.CreatedAt = time.Now().UTC()
 	}
 	if len(entry.Details) == 0 {
-		entry.Details = datatypes.JSON([]byte(`{}`))
+		entry.Details = AuditJSON(`{}`)
 	}
 	return d.Write(func(tx *gorm.DB) error { return tx.Create(entry).Error })
 }
@@ -172,6 +178,12 @@ func JSONDetails(value any) datatypes.JSON {
 		return datatypes.JSON([]byte(`{"error":"detail encoding failed"}`))
 	}
 	return datatypes.JSON(b)
+}
+
+// AuditDetails is JSONDetails for the enterprise audit Details column, whose
+// Postgres type is json (not jsonb) so the stored bytes stay canonical.
+func AuditDetails(value any) AuditJSON {
+	return AuditJSON(JSONDetails(value))
 }
 
 func (d *DB) CreatePolicyVersion(policy *PolicySet, assignment *PolicyAssignment) error {
@@ -420,7 +432,7 @@ func (d *DB) PriorCorrespondence(orgID uint, fromAddress string, messageIDs []st
 	if sender != "" {
 		var id uint
 		if err := d.Model(&Scan{}).Select("id").
-			Where(`organization_id = ? AND ("from" = ? OR "from" LIKE ? ESCAPE '\')`, orgID, sender, "%<"+escapeLike(sender)+">%").
+			Where(`organization_id = ? AND ("from" = ? OR `+LikeClause(d.DB, `"from"`)+` ESCAPE '\')`, orgID, sender, "%<"+escapeLike(sender)+">%").
 			Limit(1).Scan(&id).Error; err != nil {
 			return prior, err
 		}
@@ -429,7 +441,7 @@ func (d *DB) PriorCorrespondence(orgID uint, fromAddress string, messageIDs []st
 	if domain := correspondenceDomain(sender); domain != "" {
 		var id uint
 		if err := d.Model(&Scan{}).Select("id").
-			Where(`organization_id = ? AND ("from" LIKE ? ESCAPE '\' OR "from" LIKE ? ESCAPE '\')`, orgID, "%@"+escapeLike(domain)+"%", "%."+escapeLike(domain)+"%").
+			Where(`organization_id = ? AND (`+LikeClause(d.DB, `"from"`)+` ESCAPE '\' OR `+LikeClause(d.DB, `"from"`)+` ESCAPE '\')`, orgID, "%@"+escapeLike(domain)+"%", "%."+escapeLike(domain)+"%").
 			Limit(1).Scan(&id).Error; err != nil {
 			return prior, err
 		}

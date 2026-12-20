@@ -158,7 +158,7 @@ func ListEvents(gdb *db.DB, filter EventFilter) ([]db.ATOEvent, int64, error) {
 		query = query.Where("kind = ?", filter.Kind)
 	}
 	if filter.Mailbox != "" {
-		query = query.Where("mailbox_address LIKE ?", "%"+escapeLike(filter.Mailbox)+"%")
+		query = query.Where(db.LikeClause(query, "mailbox_address"), "%"+escapeLike(filter.Mailbox)+"%")
 	}
 	if filter.From != nil {
 		query = query.Where("last_seen >= ?", *filter.From)
@@ -190,8 +190,8 @@ type MailboxSummary struct {
 
 // SummarizeMailboxes aggregates open ATO exposure per mailbox.
 func SummarizeMailboxes(gdb *db.DB, orgID uint) ([]MailboxSummary, error) {
-	// MAX(last_seen) comes back from SQLite as text, so the aggregate is
-	// scanned raw and parsed afterwards instead of failing on time.Time.
+	// MAX(last_seen) is text on SQLite and time.Time on Postgres, so the
+	// aggregate is scanned raw and normalized afterwards.
 	type summaryRow struct {
 		MailboxID      uint   `gorm:"column:mailbox_id"`
 		MailboxAddress string `gorm:"column:mailbox_address"`
@@ -204,6 +204,12 @@ func SummarizeMailboxes(gdb *db.DB, orgID uint) ([]MailboxSummary, error) {
 		LastSeen       string `gorm:"column:last_seen"`
 	}
 	var raw []summaryRow
+	lastSeenExpr := "MAX(last_seen)"
+	if gdb.Dialect().Name() == db.PostgresDriver {
+		// Postgres returns a time.Time for MAX(timestamptz); render it as
+		// RFC3339 text so both backends share the string parser below.
+		lastSeenExpr = `to_char(MAX(last_seen) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`
+	}
 	err := gdb.Model(&db.ATOEvent{}).
 		Select(`mailbox_id, mailbox_address,
 			COUNT(*) AS total,
@@ -212,7 +218,7 @@ func SummarizeMailboxes(gdb *db.DB, orgID uint) ([]MailboxSummary, error) {
 			COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0) AS resolved_count,
 			COALESCE(SUM(CASE WHEN severity = ? THEN 1 ELSE 0 END), 0) AS critical_count,
 			COALESCE(SUM(CASE WHEN severity = ? THEN 1 ELSE 0 END), 0) AS high_count,
-			MAX(last_seen) AS last_seen`,
+			`+lastSeenExpr+` AS last_seen`,
 			db.ATOStatusOpen, db.ATOStatusAcknowledged, db.ATOStatusResolved,
 			db.ATOSeverityCritical, db.ATOSeverityHigh).
 		Where("organization_id = ?", orgID).
@@ -290,7 +296,7 @@ func SetEventStatus(gdb *db.DB, orgID, id uint, status, actor string, now time.T
 			Action:         action,
 			ResourceType:   "ato_event",
 			ResourceID:     strconv.FormatUint(uint64(id), 10),
-			Details: db.JSONDetails(map[string]any{
+			Details: db.AuditDetails(map[string]any{
 				"kind": event.Kind, "mailbox": event.MailboxAddress, "severity": event.Severity,
 			}),
 			CreatedAt: now,

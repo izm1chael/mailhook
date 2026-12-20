@@ -77,6 +77,11 @@ falls back to the chart's appVersion.
 {{- default (printf "%s-feeds" (include "mailhook.fullname" .)) .Values.feedsCache.persistence.existingClaim }}
 {{- end }}
 
+{{/* Secret holding the PostgreSQL credentials (DSN or password). */}}
+{{- define "mailhook.postgresSecretName" -}}
+{{- default .Values.existingSecret .Values.database.postgres.existingSecret }}
+{{- end }}
+
 {{/* Name of the backup destination PVC. */}}
 {{- define "mailhook.backupClaimName" -}}
 {{- default (printf "%s-backup" (include "mailhook.fullname" .)) .Values.backup.destination.existingClaim }}

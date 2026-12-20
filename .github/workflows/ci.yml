@@ -43,7 +43,45 @@ jobs:
         run: cd app && go vet ./...
 
       - name: Test
-        run: cd app && CGO_ENABLED=1 go test ./... -timeout 60s -race
+        run: cd app && CGO_ENABLED=1 go test -tags sqlite_fts5 ./... -timeout 60s -race
+
+  test-postgres:
+    name: Test (Postgres 16)
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: mailhook
+          POSTGRES_PASSWORD: mailhook
+          POSTGRES_DB: mailhook
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      MAILHOOK_TEST_DB_DRIVER: postgres
+      MAILHOOK_TEST_POSTGRES_DSN: postgres://mailhook:mailhook@127.0.0.1:5432/mailhook?sslmode=disable
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: app/go.mod
+          cache: true
+          cache-dependency-path: app/go.sum
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libyara-dev libssl-dev
+
+      - name: Test (Postgres)
+        run: cd app && CGO_ENABLED=1 go test -tags sqlite_fts5 ./... -timeout 90m -race
 
   build-check:
     name: Build check
@@ -68,7 +106,7 @@ jobs:
         run: |
           cd app
           CGO_ENABLED=1 go build \
-            -tags yara_static \
+            -tags "yara_static sqlite_fts5" \
             -trimpath \
             -ldflags="-s -w -X main.version=ci-${SHORT_SHA:0:8}" \
             -o /dev/null \
@@ -188,7 +226,7 @@ jobs:
             CGO_CFLAGS="-I/usr/local/include/onnxruntime" \
             CGO_LDFLAGS="-L/usr/local/lib -lonnxruntime" \
             go build \
-            -tags "yara_static ai" \
+            -tags "yara_static ai sqlite_fts5" \
             -trimpath \
             -ldflags="-s -w -X main.version=ci-${SHORT_SHA:0:8}" \
             -o /dev/null \

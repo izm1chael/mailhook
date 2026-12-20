@@ -55,7 +55,11 @@ func TestAuditVerificationReportsBothChains(t *testing.T) {
 
 	// Tamper with the enterprise chain only: the scan-action chain must stay OK
 	// while the overall result fails.
-	if err := gdb.Exec("DROP TRIGGER IF EXISTS enterprise_audit_logs_append_only_update").Error; err != nil {
+	dropGuard := "DROP TRIGGER IF EXISTS enterprise_audit_logs_append_only_update"
+	if gdb.Dialect().Name() == db.PostgresDriver {
+		dropGuard += " ON enterprise_audit_logs"
+	}
+	if err := gdb.Exec(dropGuard).Error; err != nil {
 		t.Fatalf("drop trigger: %v", err)
 	}
 	if err := gdb.Model(&db.EnterpriseAuditLog{}).Where("organization_id = ?", org.ID).Update("actor", "attacker").Error; err != nil {
