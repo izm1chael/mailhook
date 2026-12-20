@@ -921,3 +921,350 @@ func TestLoad_SandboxNonPositiveDurationsRejected(t *testing.T) {
 		})
 	}
 }
+
+func TestLoad_PageAnalysisDefaults(t *testing.T) {
+	cfgPath := writeConfigFile(t, validYAML)
+	defer os.Remove(cfgPath)
+	setupEnv(t, cfgPath)
+	for _, key := range []string{
+		"MAILHOOK_PAGE_ANALYSIS_ENABLED",
+		"MAILHOOK_PAGE_ANALYSIS_MAX_URLS",
+		"MAILHOOK_PAGE_ANALYSIS_TIMEOUT",
+		"MAILHOOK_PAGE_ANALYSIS_MAX_BYTES",
+		"MAILHOOK_PAGE_ANALYSIS_ALLOW_PRIVATE_HOSTS",
+	} {
+		t.Setenv(key, "")
+	}
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.PageAnalysisEnabled {
+		t.Error("PageAnalysisEnabled should default to false")
+	}
+	if cfg.PageAnalysisMaxURLs != 3 {
+		t.Errorf("PageAnalysisMaxURLs = %d, want 3", cfg.PageAnalysisMaxURLs)
+	}
+	if cfg.PageAnalysisTimeout != 5*time.Second {
+		t.Errorf("PageAnalysisTimeout = %v, want 5s", cfg.PageAnalysisTimeout)
+	}
+	if cfg.PageAnalysisMaxBytes != 2<<20 {
+		t.Errorf("PageAnalysisMaxBytes = %d, want 2MiB", cfg.PageAnalysisMaxBytes)
+	}
+	if len(cfg.PageAnalysisAllowPrivateHosts) != 0 {
+		t.Errorf("PageAnalysisAllowPrivateHosts = %v, want empty", cfg.PageAnalysisAllowPrivateHosts)
+	}
+}
+
+func TestLoad_PageAnalysisOverrides(t *testing.T) {
+	cfgPath := writeConfigFile(t, validYAML)
+	defer os.Remove(cfgPath)
+	setupEnv(t, cfgPath)
+	t.Setenv("MAILHOOK_PAGE_ANALYSIS_ENABLED", "true")
+	t.Setenv("MAILHOOK_PAGE_ANALYSIS_MAX_URLS", "7")
+	t.Setenv("MAILHOOK_PAGE_ANALYSIS_TIMEOUT", "2s")
+	t.Setenv("MAILHOOK_PAGE_ANALYSIS_MAX_BYTES", "4096")
+	t.Setenv("MAILHOOK_PAGE_ANALYSIS_ALLOW_PRIVATE_HOSTS", "127.0.0.1, intranet.local")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.PageAnalysisEnabled {
+		t.Error("PageAnalysisEnabled = false, want true")
+	}
+	if cfg.PageAnalysisMaxURLs != 7 || cfg.PageAnalysisTimeout != 2*time.Second || cfg.PageAnalysisMaxBytes != 4096 {
+		t.Errorf("page analysis limits = %d/%v/%d", cfg.PageAnalysisMaxURLs, cfg.PageAnalysisTimeout, cfg.PageAnalysisMaxBytes)
+	}
+	if len(cfg.PageAnalysisAllowPrivateHosts) != 2 || cfg.PageAnalysisAllowPrivateHosts[0] != "127.0.0.1" || cfg.PageAnalysisAllowPrivateHosts[1] != "intranet.local" {
+		t.Errorf("PageAnalysisAllowPrivateHosts = %v", cfg.PageAnalysisAllowPrivateHosts)
+	}
+}
+
+func TestLoad_PageAnalysisInvalidValues(t *testing.T) {
+	for _, tc := range []struct{ key, value string }{
+		{"MAILHOOK_PAGE_ANALYSIS_ENABLED", "maybe"},
+		{"MAILHOOK_PAGE_ANALYSIS_MAX_URLS", "0"},
+		{"MAILHOOK_PAGE_ANALYSIS_TIMEOUT", "0s"},
+		{"MAILHOOK_PAGE_ANALYSIS_MAX_BYTES", "0"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			cfgPath := writeConfigFile(t, validYAML)
+			defer os.Remove(cfgPath)
+			setupEnv(t, cfgPath)
+			t.Setenv(tc.key, tc.value)
+			if _, err := Load(); err == nil {
+				t.Fatalf("expected error for %s=%s", tc.key, tc.value)
+			}
+		})
+	}
+}
+
+func TestLoad_ATODefaults(t *testing.T) {
+	cfgPath := writeConfigFile(t, validYAML)
+	defer os.Remove(cfgPath)
+	setupEnv(t, cfgPath)
+	for _, key := range []string{
+		"MAILHOOK_ATO_ENABLED",
+		"MAILHOOK_ATO_INTERVAL",
+		"MAILHOOK_ATO_CORRELATION_WINDOW",
+		"MAILHOOK_ATO_SECURITY_ALERTS",
+	} {
+		t.Setenv(key, "")
+	}
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.ATOEnabled {
+		t.Error("ATOEnabled should default to true")
+	}
+	if cfg.ATOInterval != 15*time.Minute {
+		t.Errorf("ATOInterval = %v, want 15m", cfg.ATOInterval)
+	}
+	if cfg.ATOCorrelationWindow != 24*time.Hour {
+		t.Errorf("ATOCorrelationWindow = %v, want 24h", cfg.ATOCorrelationWindow)
+	}
+	if cfg.ATOSecurityAlerts {
+		t.Error("ATOSecurityAlerts should default to false")
+	}
+}
+
+func TestLoad_ATOOverrides(t *testing.T) {
+	cfgPath := writeConfigFile(t, validYAML)
+	defer os.Remove(cfgPath)
+	setupEnv(t, cfgPath)
+	t.Setenv("MAILHOOK_ATO_ENABLED", "false")
+	t.Setenv("MAILHOOK_ATO_INTERVAL", "5m")
+	t.Setenv("MAILHOOK_ATO_CORRELATION_WINDOW", "48h")
+	t.Setenv("MAILHOOK_ATO_SECURITY_ALERTS", "true")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.ATOEnabled {
+		t.Error("ATOEnabled = true, want false")
+	}
+	if cfg.ATOInterval != 5*time.Minute {
+		t.Errorf("ATOInterval = %v, want 5m", cfg.ATOInterval)
+	}
+	if cfg.ATOCorrelationWindow != 48*time.Hour {
+		t.Errorf("ATOCorrelationWindow = %v, want 48h", cfg.ATOCorrelationWindow)
+	}
+	if !cfg.ATOSecurityAlerts {
+		t.Error("ATOSecurityAlerts = false, want true")
+	}
+}
+
+func TestLoad_ATOInvalidValues(t *testing.T) {
+	for _, tc := range []struct{ key, value string }{
+		{"MAILHOOK_ATO_ENABLED", "maybe"},
+		{"MAILHOOK_ATO_INTERVAL", "0s"},
+		{"MAILHOOK_ATO_CORRELATION_WINDOW", "-1h"},
+		{"MAILHOOK_ATO_SECURITY_ALERTS", "maybe"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			cfgPath := writeConfigFile(t, validYAML)
+			defer os.Remove(cfgPath)
+			setupEnv(t, cfgPath)
+			t.Setenv(tc.key, tc.value)
+			if _, err := Load(); err == nil {
+				t.Fatalf("expected error for %s=%s", tc.key, tc.value)
+			}
+		})
+	}
+}
+
+func TestLoad_MISPPublishDefaults(t *testing.T) {
+	cfgPath := writeConfigFile(t, validYAML)
+	defer os.Remove(cfgPath)
+	setupEnv(t, cfgPath)
+	for _, key := range []string{
+		"MAILHOOK_MISP_PUBLISH_URL",
+		"MAILHOOK_MISP_PUBLISH_API_KEY",
+		"MAILHOOK_MISP_API_KEY",
+		"MAILHOOK_MISP_PUBLISH_EVENT_ID",
+		"MAILHOOK_MISP_PUBLISH_DISTRIBUTION",
+		"MAILHOOK_MISP_PUBLISH_THREAT_LEVEL",
+		"MAILHOOK_MISP_PUBLISH_TLP",
+		"MAILHOOK_MISP_PUBLISH_VERDICTS",
+		"MAILHOOK_MISP_PUBLISH_REDACT_SUBJECT",
+		"MAILHOOK_MISP_PUBLISH_SENDER",
+		"MAILHOOK_MISP_PUBLISH_INSECURE_TLS",
+		"MAILHOOK_MISP_PUBLISH_PUBLISHED",
+	} {
+		t.Setenv(key, "")
+	}
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.MISPPublishURL != "" {
+		t.Errorf("MISPPublishURL = %q, want empty (disabled)", cfg.MISPPublishURL)
+	}
+	if cfg.MISPPublishDistribution != 0 || cfg.MISPPublishThreatLevel != 2 {
+		t.Errorf("distribution/threat = %d/%d, want 0/2", cfg.MISPPublishDistribution, cfg.MISPPublishThreatLevel)
+	}
+	if cfg.MISPPublishTLP != "tlp:amber" {
+		t.Errorf("MISPPublishTLP = %q, want tlp:amber", cfg.MISPPublishTLP)
+	}
+	wantVerdicts := []string{"MALWARE", "PHISH", "SUSPICIOUS"}
+	if len(cfg.MISPPublishVerdicts) != len(wantVerdicts) {
+		t.Fatalf("MISPPublishVerdicts = %v, want %v", cfg.MISPPublishVerdicts, wantVerdicts)
+	}
+	for i := range wantVerdicts {
+		if cfg.MISPPublishVerdicts[i] != wantVerdicts[i] {
+			t.Fatalf("MISPPublishVerdicts = %v, want %v", cfg.MISPPublishVerdicts, wantVerdicts)
+		}
+	}
+	if !cfg.MISPPublishRedactSubject {
+		t.Error("MISPPublishRedactSubject should default to true")
+	}
+	if cfg.MISPPublishIncludeSender || cfg.MISPPublishInsecureTLS || cfg.MISPPublishPublished {
+		t.Errorf("sender/insecure/published = %v/%v/%v, want false",
+			cfg.MISPPublishIncludeSender, cfg.MISPPublishInsecureTLS, cfg.MISPPublishPublished)
+	}
+}
+
+func TestLoad_MISPPublishOverridesAndAPIKeyFallback(t *testing.T) {
+	cfgPath := writeConfigFile(t, validYAML)
+	defer os.Remove(cfgPath)
+	setupEnv(t, cfgPath)
+	t.Setenv("MAILHOOK_MISP_API_KEY", "feed-key")
+	t.Setenv("MAILHOOK_MISP_PUBLISH_API_KEY", "")
+	t.Setenv("MAILHOOK_MISP_PUBLISH_URL", "https://misp.example/")
+	t.Setenv("MAILHOOK_MISP_PUBLISH_EVENT_ID", "42")
+	t.Setenv("MAILHOOK_MISP_PUBLISH_DISTRIBUTION", "3")
+	t.Setenv("MAILHOOK_MISP_PUBLISH_THREAT_LEVEL", "1")
+	t.Setenv("MAILHOOK_MISP_PUBLISH_TLP", "tlp:green")
+	t.Setenv("MAILHOOK_MISP_PUBLISH_VERDICTS", "phish, malware")
+	t.Setenv("MAILHOOK_MISP_PUBLISH_REDACT_SUBJECT", "false")
+	t.Setenv("MAILHOOK_MISP_PUBLISH_SENDER", "true")
+	t.Setenv("MAILHOOK_MISP_PUBLISH_INSECURE_TLS", "true")
+	t.Setenv("MAILHOOK_MISP_PUBLISH_PUBLISHED", "true")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.MISPPublishURL != "https://misp.example" {
+		t.Errorf("MISPPublishURL = %q, want trailing slash trimmed", cfg.MISPPublishURL)
+	}
+	if cfg.MISPPublishAPIKey != "feed-key" {
+		t.Errorf("MISPPublishAPIKey = %q, want fallback to MAILHOOK_MISP_API_KEY", cfg.MISPPublishAPIKey)
+	}
+	if cfg.MISPPublishEventID != "42" || cfg.MISPPublishDistribution != 3 || cfg.MISPPublishThreatLevel != 1 {
+		t.Errorf("event/distribution/threat = %q/%d/%d", cfg.MISPPublishEventID, cfg.MISPPublishDistribution, cfg.MISPPublishThreatLevel)
+	}
+	if cfg.MISPPublishTLP != "tlp:green" {
+		t.Errorf("MISPPublishTLP = %q", cfg.MISPPublishTLP)
+	}
+	if len(cfg.MISPPublishVerdicts) != 2 || cfg.MISPPublishVerdicts[0] != "PHISH" || cfg.MISPPublishVerdicts[1] != "MALWARE" {
+		t.Errorf("MISPPublishVerdicts = %v, want [PHISH MALWARE]", cfg.MISPPublishVerdicts)
+	}
+	if cfg.MISPPublishRedactSubject || !cfg.MISPPublishIncludeSender || !cfg.MISPPublishInsecureTLS || !cfg.MISPPublishPublished {
+		t.Errorf("redact/sender/insecure/published = %v/%v/%v/%v",
+			cfg.MISPPublishRedactSubject, cfg.MISPPublishIncludeSender, cfg.MISPPublishInsecureTLS, cfg.MISPPublishPublished)
+	}
+
+	t.Setenv("MAILHOOK_MISP_PUBLISH_API_KEY", "publish-key")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.MISPPublishAPIKey != "publish-key" {
+		t.Errorf("MISPPublishAPIKey = %q, want explicit publish key", cfg.MISPPublishAPIKey)
+	}
+}
+
+func TestLoad_MISPPublishInvalidValues(t *testing.T) {
+	for _, tc := range []struct{ key, value string }{
+		{"MAILHOOK_MISP_PUBLISH_URL", "not-a-url"},
+		{"MAILHOOK_MISP_PUBLISH_DISTRIBUTION", "6"},
+		{"MAILHOOK_MISP_PUBLISH_THREAT_LEVEL", "5"},
+		{"MAILHOOK_MISP_PUBLISH_REDACT_SUBJECT", "maybe"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			cfgPath := writeConfigFile(t, validYAML)
+			defer os.Remove(cfgPath)
+			setupEnv(t, cfgPath)
+			t.Setenv(tc.key, tc.value)
+			if _, err := Load(); err == nil {
+				t.Fatalf("expected error for %s=%s", tc.key, tc.value)
+			}
+		})
+	}
+}
+
+func TestLoad_ReportFolder(t *testing.T) {
+	cfgPath := writeConfigFile(t, validYAML)
+	defer os.Remove(cfgPath)
+	setupEnv(t, cfgPath)
+	t.Setenv("MAILHOOK_REPORT_FOLDER", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.ReportFolder != "" {
+		t.Errorf("ReportFolder = %q, want empty", cfg.ReportFolder)
+	}
+
+	t.Setenv("MAILHOOK_REPORT_FOLDER", " Abuse Reports ")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.ReportFolder != "Abuse Reports" {
+		t.Errorf("ReportFolder = %q, want trimmed", cfg.ReportFolder)
+	}
+}
+
+func TestLoad_ONNXPlattDefaults(t *testing.T) {
+	cfgPath := writeConfigFile(t, validYAML)
+	defer os.Remove(cfgPath)
+	setupEnv(t, cfgPath)
+	t.Setenv("MAILHOOK_ONNX_PLATT_A", "")
+	t.Setenv("MAILHOOK_ONNX_PLATT_B", "")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.ONNXPlattA != 1 || cfg.ONNXPlattB != 0 {
+		t.Errorf("ONNX Platt = %v/%v, want identity 1/0", cfg.ONNXPlattA, cfg.ONNXPlattB)
+	}
+}
+
+func TestLoad_ONNXPlattOverrides(t *testing.T) {
+	cfgPath := writeConfigFile(t, validYAML)
+	defer os.Remove(cfgPath)
+	setupEnv(t, cfgPath)
+	t.Setenv("MAILHOOK_ONNX_PLATT_A", "0.75")
+	t.Setenv("MAILHOOK_ONNX_PLATT_B", "-1.25")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.ONNXPlattA != 0.75 || cfg.ONNXPlattB != -1.25 {
+		t.Errorf("ONNX Platt = %v/%v, want 0.75/-1.25", cfg.ONNXPlattA, cfg.ONNXPlattB)
+	}
+}
+
+func TestLoad_ONNXPlattInvalid(t *testing.T) {
+	for _, key := range []string{"MAILHOOK_ONNX_PLATT_A", "MAILHOOK_ONNX_PLATT_B"} {
+		t.Run(key, func(t *testing.T) {
+			cfgPath := writeConfigFile(t, validYAML)
+			defer os.Remove(cfgPath)
+			setupEnv(t, cfgPath)
+			t.Setenv(key, "not-a-float")
+			if _, err := Load(); err == nil {
+				t.Fatalf("expected error for %s", key)
+			}
+		})
+	}
+}

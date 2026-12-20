@@ -8,14 +8,17 @@ import (
 	"log/slog"
 	"net"
 	netmail "net/mail"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/izm1chael/mailhook/ato"
 	"github.com/izm1chael/mailhook/config"
 	"github.com/izm1chael/mailhook/connectors"
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/dmarc"
+	"github.com/izm1chael/mailhook/feeds"
 	"github.com/izm1chael/mailhook/metrics"
 	enterprisePolicy "github.com/izm1chael/mailhook/policy"
 	"github.com/izm1chael/mailhook/storage"
@@ -46,10 +49,14 @@ var stageTimeouts = map[string]time.Duration{
 	"identityrisk":     500 * time.Millisecond,
 	"authanalysis":     5 * time.Second,
 	"bec":              500 * time.Millisecond,
+	"vendorfraud":      200 * time.Millisecond,
+	"graymail":         150 * time.Millisecond,
 	"archiveinspect":   2 * time.Second,
 	"oleinspect":       2 * time.Second,
 	"pdfinspect":       1 * time.Second,
 	"pdfqr":            5 * time.Second,
+	"barcode":          2 * time.Second,
+	"pageanalysis":     6 * time.Second,
 	"domainrep":        3 * time.Second,
 	"safebrowsing":     3 * time.Second,
 }
@@ -67,7 +74,7 @@ var scanUpsertColumns = []string{
 	"ya_ramatches", "attachments", "attachment_count",
 	"vt_results", "mb_results",
 	"html_smuggling_hits", "hidden_text_hits", "ip_reputation", "sending_ip",
-	"attachment_findings", "pdf_findings", "pdfqr_hits",
+	"attachment_findings", "pdf_findings", "pdfqr_hits", "barcode_hits",
 	"scanned_urls", "source",
 	"status", "eml_path", "risk_score", "detection_signals",
 	"policy_set_id", "policy_version", "policy_mode", "policy_decision", "policy_matches",
@@ -107,7 +114,23 @@ type Pipeline struct {
 	log       *slog.Logger
 	semaphore chan struct{} // bounds concurrent scans
 	sandbox   SandboxEnqueuer
+	atoAlert  ato.AlertFunc
+	misp      MISPEnqueuer
 }
+
+// MISPEnqueuer accepts one report for asynchronous sharing. The concrete
+// *feeds.MISPPublisher implements it; tests can substitute a fake.
+type MISPEnqueuer interface {
+	Enqueue(report feeds.MISPReport) bool
+}
+
+// SetATOAlert wires the ATO correlation alert callback. A nil alert (the
+// default) disables escalation, and MAILHOOK_ATO_ENABLED=false disables it too.
+func (p *Pipeline) SetATOAlert(alert ato.AlertFunc) { p.atoAlert = alert }
+
+// SetMISPEnqueuer wires the asynchronous MISP publisher. A nil enqueuer (the
+// default) disables sharing.
+func (p *Pipeline) SetMISPEnqueuer(e MISPEnqueuer) { p.misp = e }
 
 // New creates a Pipeline. sem is the global concurrency semaphore shared across all
 // pipeline instances; pass nil to create a per-instance semaphore (useful in tests).
@@ -540,6 +563,17 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 		return
 	}
 
+	// Cluster the persisted scan into a campaign. Best-effort by contract: a
+	// failure is logged inside and never changes the verdict or provider action.
+	p.clusterCampaign(ctx, scanRecord, email, log)
+
+	// Post-verdict integrations. Both are best-effort enrichments: they are
+	// bounded (or asynchronous), log their own failures, and can never change
+	// the verdict or fail the message.
+	p.resolveScanID(scanRecord, log)
+	p.correlateATO(ctx, scanRecord, log)
+	p.enqueueMISP(scanRecord, log)
+
 	// actionSucceeded gates verdict reporting: if the provider action failed the
 	// message is still in the inbox, so metrics, daily stats and notifications
 	// must not claim the original verdict.
@@ -634,6 +668,166 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 		"reason", util_truncate(vd.Reason, 100),
 		"elapsed_ms", time.Since(start).Milliseconds(),
 	)
+}
+
+// atoCorrelationTimeout bounds the post-verdict ATO correlation query so a
+// busy or locked database cannot delay the rest of the message processing.
+const atoCorrelationTimeout = 5 * time.Second
+
+// resolveScanID fills the persisted row id after an upsert conflict, where
+// GORM's ON CONFLICT DO UPDATE path does not reliably return the existing id.
+func (p *Pipeline) resolveScanID(scan *db.Scan, log *slog.Logger) {
+	if scan == nil || scan.ID != 0 || p.gdb == nil {
+		return
+	}
+	var id uint
+	if err := p.gdb.Model(&db.Scan{}).
+		Where("account_uid = ? AND imap_uid = ?", scan.AccountUID, scan.IMAPUID).
+		Pluck("id", &id).Error; err != nil {
+		log.Warn("post-verdict hook: scan id lookup failed", "err", err)
+		return
+	}
+	scan.ID = id
+}
+
+// correlateATO escalates open ATO events that overlap a PHISH/SUSPICIOUS
+// scan. It is best-effort: errors are logged and never change the verdict.
+func (p *Pipeline) correlateATO(ctx context.Context, scan *db.Scan, log *slog.Logger) {
+	if p.atoAlert == nil || p.gdb == nil || scan == nil {
+		return
+	}
+	if p.cfg != nil && !p.cfg.ATOEnabled {
+		return
+	}
+	if scan.Verdict != db.VerdictPhish && scan.Verdict != db.VerdictSuspicious {
+		return
+	}
+	// Backfill replays old mail with a current timestamp; escalating live ATO
+	// events from it would attribute historical phishing to today's activity.
+	if scan.Source == db.SourceBackfill {
+		return
+	}
+	window := ato.DefaultCorrelationWindow
+	if p.cfg != nil {
+		window = p.cfg.ATOCorrelationWindow
+	}
+	cctx, cancel := context.WithTimeout(ctx, atoCorrelationTimeout)
+	defer cancel()
+	if _, err := ato.CorrelateScan(cctx, p.gdb, scan, window, p.atoAlert); err != nil {
+		log.Warn("ato correlation failed", "scan_id", scan.ID, "err", err)
+	}
+}
+
+// enqueueMISP hands one persisted scan to the MISP publisher. Enqueue is
+// non-blocking and the publisher owns retries, so a slow MISP instance can
+// never delay the mail.
+func (p *Pipeline) enqueueMISP(scan *db.Scan, log *slog.Logger) {
+	if p.misp == nil || scan == nil {
+		return
+	}
+	if !p.misp.Enqueue(mispReportFromScan(scan)) {
+		log.Debug("misp report not queued", "scan_id", scan.ID, "verdict", scan.Verdict)
+	}
+}
+
+// mispReportFromScan maps the persisted scan to the shareable MISP report.
+// Every field is optional: the publisher drops empty or malformed indicators.
+func mispReportFromScan(scan *db.Scan) feeds.MISPReport {
+	report := feeds.MISPReport{
+		Verdict:   scan.Verdict,
+		Reason:    scan.VerdictReason,
+		ScanID:    scan.ID,
+		Date:      scan.Date,
+		Sender:    scan.From,
+		MessageID: scan.MessageID,
+		Subject:   scan.Subject,
+	}
+	if report.Date.IsZero() {
+		report.Date = scan.CreatedAt
+	}
+	report.URLs = scanURLStrings(scan)
+	report.Domains = scanDomainStrings(scan, report.URLs)
+	report.SHA256 = scanAttachmentHashes(scan)
+	return report
+}
+
+// scanURLStrings collects the URLs seen while scanning, from both the full URL
+// list kept for retro scans and the URL-reputation hits.
+func scanURLStrings(scan *db.Scan) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	add := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		if _, ok := seen[raw]; ok {
+			return
+		}
+		seen[raw] = struct{}{}
+		out = append(out, raw)
+	}
+	var scanned []string
+	if len(scan.ScannedURLs) > 0 && json.Unmarshal(scan.ScannedURLs, &scanned) == nil {
+		for _, raw := range scanned {
+			add(raw)
+		}
+	}
+	var hits []db.URLHit
+	if len(scan.URLHits) > 0 && json.Unmarshal(scan.URLHits, &hits) == nil {
+		for _, hit := range hits {
+			add(hit.URL)
+		}
+	}
+	return out
+}
+
+// scanDomainStrings derives domains from the From address and the URL hosts.
+func scanDomainStrings(scan *db.Scan, urls []string) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	add := func(domain string) {
+		domain = strings.ToLower(strings.TrimSpace(domain))
+		if domain == "" {
+			return
+		}
+		if _, ok := seen[domain]; ok {
+			return
+		}
+		seen[domain] = struct{}{}
+		out = append(out, domain)
+	}
+	from := scan.From
+	if addr, err := netmail.ParseAddress(from); err == nil {
+		from = addr.Address
+	}
+	if at := strings.LastIndex(from, "@"); at >= 0 {
+		add(strings.Trim(from[at+1:], "> "))
+	}
+	for _, raw := range urls {
+		if u, err := url.Parse(raw); err == nil {
+			add(u.Hostname())
+		}
+	}
+	return out
+}
+
+// scanAttachmentHashes returns the SHA-256 of every stored attachment.
+func scanAttachmentHashes(scan *db.Scan) []string {
+	if len(scan.Attachments) == 0 {
+		return nil
+	}
+	var attachments []db.AttachmentInfo
+	if err := json.Unmarshal(scan.Attachments, &attachments); err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(attachments))
+	for _, attachment := range attachments {
+		if attachment.SHA256 != "" {
+			out = append(out, attachment.SHA256)
+		}
+	}
+	return out
 }
 
 // providerRetryDelays is the backoff schedule for provider actions. Only
@@ -1006,6 +1200,10 @@ func (p *Pipeline) buildScanRecord(email *Email, vd VerdictDecision, emlPath str
 		case "pdfqr":
 			if len(r.Matches) > 0 {
 				s.PDFQRHits = datatypes.JSON(r.Matches)
+			}
+		case "barcode":
+			if len(r.Matches) > 0 {
+				s.BarcodeHits = datatypes.JSON(r.Matches)
 			}
 		case "ipreputation":
 			if len(r.Matches) > 0 {

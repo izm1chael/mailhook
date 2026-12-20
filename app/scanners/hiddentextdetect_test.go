@@ -314,3 +314,38 @@ func TestHiddenText_MatchesJSON_Struct(t *testing.T) {
 		t.Error("Count must be positive")
 	}
 }
+
+func TestHTExtractText(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"", ""},
+		{`<div>apple</div><div>banana</div>`, "apple banana"},
+		{`<p>caf&eacute; &amp; cr&egrave;me</p>`, "café & crème"},
+		{`<a href="https://evil.example">click</a>`, "click"},
+		{`<p>  spaced  
+			out  </p>`, "spaced out"},
+	}
+	for _, tc := range cases {
+		if got := htExtractText(tc.in); got != tc.want {
+			t.Errorf("htExtractText(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// TestHiddenText_SampleJoinsBlockText verifies the sample is extracted with
+// html2text: text in separate block elements is space-separated instead of
+// concatenated into a different token.
+func TestHiddenText_SampleJoinsBlockText(t *testing.T) {
+	s := newHiddenTextScanner(t, true)
+	body := `<div style="font-size:0"><p>alpha</p><p>beta</p></div>`
+	hits, verdict := scanHTMLBody(t, s, body)
+	if verdict != "suspicious" {
+		t.Fatalf("expected suspicious, got %s", verdict)
+	}
+	hit := findTechnique(hits, "zero_font")
+	if hit == nil {
+		t.Fatal("expected zero_font technique")
+	}
+	if hit.Sample != "alpha beta" {
+		t.Errorf("Sample = %q, want %q", hit.Sample, "alpha beta")
+	}
+}

@@ -1,0 +1,144 @@
+# MailHook deployment.
+#
+# SINGLE WRITER: MailHook stores state in SQLite, which allows one writer
+# process. Keep replicas at 1 on a ReadWriteOnce volume with the Recreate
+# strategy. Never add an HPA or scale this Deployment.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mailhook
+  namespace: mailhook
+  labels:
+    app.kubernetes.io/name: mailhook
+    app.kubernetes.io/instance: mailhook
+    app.kubernetes.io/component: gateway
+spec:
+  replicas: 1
+  # The old pod must terminate before the new one starts: no two SQLite writers.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mailhook
+      app.kubernetes.io/instance: mailhook
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mailhook
+        app.kubernetes.io/instance: mailhook
+        app.kubernetes.io/component: gateway
+      annotations:
+        # Plain manifests have no config checksum: after editing ConfigMaps or
+        # Secrets run: kubectl rollout restart deployment/mailhook -n mailhook
+    spec:
+      # MailHook never talks to the Kubernetes API.
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        # The data volume is chowned to this group so UID 1000 can write it.
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mailhook
+          # Pin a release tag or digest in production.
+          image: ghcr.io/izm1chael/mailhook:0.1.5
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: MAILHOOK_CONFIG
+              value: /etc/mailhook/config.yaml
+          envFrom:
+            # Non-secret settings.
+            - configMapRef:
+                name: mailhook-env
+            # Credentials: admin bcrypt hash, CSRF secret, DB encryption key.
+            - secretRef:
+                name: mailhook-secrets
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: feeds-cache
+              mountPath: /feeds-cache
+            # The root filesystem is read-only; attachments are unpacked in /tmp.
+            - name: tmp
+              mountPath: /tmp
+            - name: mailhook-config
+              mountPath: /etc/mailhook
+              readOnly: true
+            # YARA rules: create a ConfigMap or PVC first, then uncomment both
+            # the mount here and the matching volume below. Example:
+            #   kubectl create configmap mailhook-rules -n mailhook \
+            #     --from-file=rules/custom/
+            # - name: rules
+            #   mountPath: /rules
+            #   readOnly: true
+          # /healthz always returns 200 (liveness endpoint without dependency
+          # checks), so it is safe for liveness and readiness.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            failureThreshold: 30
+            periodSeconds: 5
+          # Peak ≈ MAX_CONCURRENT_SCANS (20) × MAX_EMAIL_SIZE_MB (100 MiB)
+          # plus feed buffers and SQLite page cache.
+          resources:
+            requests:
+              cpu: 100m
+              memory: 512Mi
+            limits:
+              memory: 3Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: mailhook-data
+        - name: feeds-cache
+          # Swap for a PVC (mailhook-feeds) to keep downloaded feeds.
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Gi
+        - name: mailhook-config
+          configMap:
+            name: mailhook-config
+            items:
+              - key: config.yaml
+                path: config.yaml
+        # - name: rules
+        #   configMap:
+        #     name: mailhook-rules

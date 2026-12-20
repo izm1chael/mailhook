@@ -3,15 +3,15 @@ package auth
 import (
 	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha1" // #nosec G505 -- TOTP is specified with HMAC-SHA1; not used for collision resistance.
 	"encoding/base32"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/pquerna/otp"
+	"github.com/pquerna/otp/totp"
 	"gorm.io/gorm"
 
 	"github.com/izm1chael/mailhook/db"
@@ -82,22 +82,25 @@ func ConsumeTOTPStep(gdb *db.DB, userID uint, step int64) (bool, error) {
 	return consumed, err
 }
 
+// totpCode returns the RFC 6238 code for secret at counter. Generation is
+// delegated to github.com/pquerna/otp (Apache-2.0); the time-step window and
+// replay prevention stay in VerifyTOTPStep/ConsumeTOTPStep so the accepted
+// step is still known to the caller.
 func totpCode(secret string, counter int64) string {
-	key, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(strings.TrimSpace(secret)))
+	secret = strings.ToUpper(strings.TrimSpace(secret))
+	key, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(secret)
 	if err != nil || len(key) < 10 {
 		return ""
 	}
-	var msg [8]byte
-	binary.BigEndian.PutUint64(msg[:], uint64(counter))
-	mac := hmac.New(sha1.New, key) // #nosec G401 -- RFC 6238 compatibility.
-	_, _ = mac.Write(msg[:])
-	sum := mac.Sum(nil)
-	offset := sum[len(sum)-1] & 0x0f
-	binaryCode := (uint32(sum[offset])&0x7f)<<24 |
-		(uint32(sum[offset+1])&0xff)<<16 |
-		(uint32(sum[offset+2])&0xff)<<8 |
-		(uint32(sum[offset+3]) & 0xff)
-	return fmt.Sprintf("%06d", binaryCode%1_000_000)
+	code, err := totp.GenerateCodeCustom(secret, time.Unix(counter*int64(totpPeriod.Seconds()), 0), totp.ValidateOpts{
+		Period:    uint(totpPeriod.Seconds()),
+		Digits:    otp.DigitsSix,
+		Algorithm: otp.AlgorithmSHA1,
+	})
+	if err != nil {
+		return ""
+	}
+	return code
 }
 
 func TOTPURI(issuer, account, secret string) string {

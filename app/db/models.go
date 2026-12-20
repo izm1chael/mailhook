@@ -99,6 +99,8 @@ type Scan struct {
 	PDFFindings datatypes.JSON // []PDFFinding
 	// QR URLs decoded from PDF attachments.
 	PDFQRHits datatypes.JSON // []PDFQRHit
+	// 1D barcode payloads decoded from image attachments.
+	BarcodeHits datatypes.JSON // []BarcodeHit
 	// Sandbox detonation results. Written asynchronously by the sandbox
 	// worker after the scan row exists, so it is deliberately not part of the
 	// rescan upsert columns (a rescan must not erase an in-flight verdict).
@@ -325,6 +327,47 @@ type Session struct {
 	CreatedAt      time.Time
 	LastSeenAt     time.Time `gorm:"index"`
 	ExpiresAt      time.Time `gorm:"index"`
+}
+
+// APIToken is a long-lived bearer credential for automation and API clients.
+// Only the SHA-256 digest of the raw token is stored: the raw value is returned
+// exactly once at creation and can never be recovered from the database.
+// Role is the effective privilege of the token and may never exceed the
+// owning user's current role (re-checked on every request).
+type APIToken struct {
+	ID             uint       `gorm:"primaryKey"`
+	OrganizationID uint       `gorm:"index:idx_api_token_org_user,priority:1;not null"`
+	UserID         uint       `gorm:"index:idx_api_token_org_user,priority:2;not null"`
+	Name           string     `gorm:"not null"`
+	Prefix         string     `gorm:"not null"`             // first 8 characters of the raw token, safe to display
+	TokenHash      string     `gorm:"uniqueIndex;not null"` // SHA-256 hex of the raw token
+	Role           string     `gorm:"not null;default:viewer"`
+	ExpiresAt      *time.Time `gorm:"index"`
+	LastUsedAt     *time.Time
+	RevokedAt      *time.Time `gorm:"index"`
+	CreatedAt      time.Time
+}
+
+// WebAuthnCredential is one registered passkey. CredentialID is the raw
+// authenticator credential ID (bytes, unique across the deployment);
+// PublicKey is the COSE-encoded public key. Flags is the raw WebAuthn
+// authenticator-flags byte (UP/UV/BE/BS) as defined by the webauthn library's
+// CredentialFlags.ProtocolValue, persisted so the credential record round-trips
+// exactly. SignCount is the last accepted signature counter: a non-increasing
+// counter is rejected as a possible cloned authenticator.
+type WebAuthnCredential struct {
+	ID             uint   `gorm:"primaryKey"`
+	UserID         uint   `gorm:"index:idx_webauthn_user,priority:1;not null"`
+	OrganizationID uint   `gorm:"index;not null"`
+	CredentialID   []byte `gorm:"uniqueIndex;not null"`
+	PublicKey      []byte `gorm:"not null"`
+	SignCount      uint32 `gorm:"not null;default:0"`
+	Flags          uint8  `gorm:"not null;default:0"`
+	Transports     string // comma-separated protocol.AuthenticatorTransport values
+	AAGUID         []byte
+	Name           string `gorm:"not null"`
+	CreatedAt      time.Time
+	LastUsedAt     *time.Time
 }
 
 // AuditLog records every action taken on a scan (quarantine, release, delete, learn).
@@ -803,3 +846,162 @@ type DMARCRecord struct {
 	ReasonType    string
 	ReasonComment string
 }
+
+// Campaign groups related malicious or suspicious messages that share
+// clustering indicators (an exact URL, an attachment hash, or the same sender
+// domain with the same subject skeleton). One campaign is one incident: an
+// analyst can quarantine or delete every still-inbox member in one action.
+//
+// Key is the indicator that seeded the campaign (see CampaignKind* constants)
+// and is stored normalized so matching is deterministic. The composite index
+// (organization_id, key, last_seen) serves the bounded match query.
+type Campaign struct {
+	ID             uint      `gorm:"primaryKey"`
+	OrganizationID uint      `gorm:"not null;index:idx_campaign_org_key_last_seen,priority:1;index:idx_campaign_org_status,priority:1;index"`
+	Key            string    `gorm:"not null;index:idx_campaign_org_key_last_seen,priority:2;index"`
+	Kind           string    `gorm:"not null;index"`
+	FirstSeen      time.Time `gorm:"index"`
+	LastSeen       time.Time `gorm:"index:idx_campaign_org_key_last_seen,priority:3;index:idx_campaign_org_status,priority:2"`
+	MessageCount   int       `gorm:"not null;default:0"`
+	Verdict        string    `gorm:"index"`
+	Status         string    `gorm:"not null;default:open;index"`
+	Risk           float64
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
+// CampaignMember links one scan to a campaign. ScanID is globally unique: a
+// message belongs to at most one campaign, which makes re-clustering a rescan
+// idempotent and guarantees a message can never be counted (or purged) twice.
+type CampaignMember struct {
+	ID         uint   `gorm:"primaryKey"`
+	CampaignID uint   `gorm:"not null;index:idx_campaign_member_campaign,priority:1;index"`
+	ScanID     uint   `gorm:"not null;uniqueIndex"`
+	Indicator  string `gorm:"index"` // the normalized indicator that matched
+	AddedAt    time.Time
+}
+
+// Campaign kinds identify the indicator family that seeded a campaign.
+const (
+	CampaignKindAttachment    = "attachment"
+	CampaignKindURL           = "url"
+	CampaignKindSenderSubject = "sender_subject"
+	CampaignKindURLHost       = "url_host"
+	CampaignKindSender        = "sender"
+)
+
+// Campaign lifecycle states. Joined messages reopen a purged campaign so the
+// list never shows a stale "purged" label for an incident that is active again.
+const (
+	CampaignStatusOpen   = "open"
+	CampaignStatusPurged = "purged"
+)
+
+// UserReport is a message report submitted by a user (API, Outlook add-in) or
+// arriving through the abuse mailbox. ScanID is nullable: a report is kept even
+// when the message is not in the local scan database, and RawEMLPath then holds
+// the supplied RFC822 message under DataDir/reports for later analysis.
+// Status moves new -> triaged -> confirmed|false_positive and is the CAS field
+// for triage actions, exactly like the sandbox followthrough claims a scan.
+type UserReport struct {
+	ID                uint       `gorm:"primaryKey" json:"id"`
+	OrganizationID    uint       `gorm:"not null;index;index:idx_user_report_org_status,priority:1;index:idx_user_report_org_reported,priority:1" json:"organization_id"`
+	ScanID            *uint      `gorm:"index" json:"scan_id"`
+	ReporterEmail     string     `gorm:"index" json:"reporter_email"`
+	ReporterName      string     `json:"reporter_name"`
+	Source            string     `gorm:"not null;default:api;index" json:"source"` // api | addin | abuse_mailbox
+	ReportedAt        time.Time  `gorm:"index;index:idx_user_report_org_reported,priority:2" json:"reported_at"`
+	Status            string     `gorm:"not null;default:new;index:idx_user_report_org_status,priority:2" json:"status"`
+	VerdictAtReport   string     `json:"verdict_at_report"`
+	Notes             string     `json:"notes"`
+	HandledBy         string     `json:"handled_by"`
+	HandledAt         *time.Time `json:"handled_at"`
+	MessageID         string     `gorm:"index" json:"message_id"`
+	ProviderMessageID string     `gorm:"index" json:"provider_message_id"`
+	RawEMLPath        string     `json:"raw_eml_path"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+}
+
+// ATOEvent is one account-takeover indicator observed in a mailbox's provider
+// configuration (inbox rule, forwarding, filter, send-as identity, POP/IMAP
+// toggle) or in provider sign-in alerts. Rows are deduplicated per
+// (mailbox, kind, fingerprint): a repeated observation only refreshes LastSeen.
+// Severity is raised to critical when a PHISH/SUSPICIOUS scan for the same
+// mailbox falls inside the correlation window (see ato.CorrelateMailbox).
+type ATOEvent struct {
+	ID             uint   `gorm:"primaryKey" json:"id"`
+	OrganizationID uint   `gorm:"index:idx_ato_org_status_seen,priority:1;index:idx_ato_org_mailbox,priority:1" json:"organization_id"`
+	ConnectorID    uint   `gorm:"index" json:"connector_id"`
+	MailboxID      uint   `gorm:"uniqueIndex:idx_ato_event_dedup,priority:1;index:idx_ato_org_mailbox,priority:2" json:"mailbox_id"`
+	MailboxAddress string `gorm:"index" json:"mailbox_address"`
+	Provider       string `gorm:"index" json:"provider"`
+
+	// Kind is the ato.Kind* value (inbox_rule_forward, filter_trash, ...).
+	Kind        string         `gorm:"uniqueIndex:idx_ato_event_dedup,priority:2;index" json:"kind"`
+	Severity    string         `gorm:"index:idx_ato_org_status_seen,priority:2" json:"severity"` // low | medium | high | critical
+	RiskScore   float64        `json:"risk_score"`
+	Fingerprint string         `gorm:"uniqueIndex:idx_ato_event_dedup,priority:3" json:"-"`
+	Details     datatypes.JSON `json:"details"`
+
+	FirstSeen  time.Time `json:"first_seen"`
+	LastSeen   time.Time `gorm:"index:idx_ato_org_status_seen,priority:3" json:"last_seen"`
+	Status     string    `gorm:"index;not null;default:open" json:"status"` // open | acknowledged | resolved
+	ResolvedBy string
+	ResolvedAt *time.Time
+
+	// CorrelatedScanID is the first PHISH/SUSPICIOUS scan that escalated this
+	// event. The compare-and-set update on this column guarantees exactly one
+	// alert per event even when the poller and the pipeline race.
+	CorrelatedScanID uint `gorm:"index" json:"correlated_scan_id"`
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+}
+
+// ATOPollState is the per-mailbox incremental cursor and health snapshot for
+// ATO configuration polling. LastSuccessAt bounds how far back the next poll
+// asks the provider for changes (mailboxes are polled once per cycle), and
+// Status records a missing-scope (forbidden) or partial (degraded) poll without
+// failing the connector's mail processing.
+type ATOPollState struct {
+	ID             uint   `gorm:"primaryKey"`
+	OrganizationID uint   `gorm:"index"`
+	ConnectorID    uint   `gorm:"uniqueIndex:idx_ato_poll_mailbox,priority:1;index"`
+	MailboxID      uint   `gorm:"uniqueIndex:idx_ato_poll_mailbox,priority:2"`
+	MailboxAddress string `gorm:"index"`
+	LastPolledAt   *time.Time
+	LastSuccessAt  *time.Time
+	Status         string `gorm:"index"` // healthy | degraded | forbidden
+	LastError      string
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
+// ATO event lifecycle states.
+const (
+	ATOStatusOpen         = "open"
+	ATOStatusAcknowledged = "acknowledged"
+	ATOStatusResolved     = "resolved"
+)
+
+// ATO event severities, ordered low -> critical.
+const (
+	ATOSeverityLow      = "low"
+	ATOSeverityMedium   = "medium"
+	ATOSeverityHigh     = "high"
+	ATOSeverityCritical = "critical"
+)
+
+// ATO poll health states.
+const (
+	ATOPollHealthy   = "healthy"
+	ATOPollDegraded  = "degraded"
+	ATOPollForbidden = "forbidden"
+)
+
+// Enterprise audit actions for ATO events.
+const (
+	ActionATOSuspected    = "ATO_SUSPECTED"
+	ActionATOAcknowledged = "ATO_ACKNOWLEDGED"
+	ActionATOResolved     = "ATO_RESOLVED"
+)

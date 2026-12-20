@@ -1,0 +1,12 @@
+# Dedicated namespace for MailHook.
+# The "restricted" Pod Security admission label matches the hardening applied in
+# deployment.yaml (non-root, seccomp RuntimeDefault, all capabilities dropped).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mailhook
+  labels:
+    app.kubernetes.io/name: mailhook
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted

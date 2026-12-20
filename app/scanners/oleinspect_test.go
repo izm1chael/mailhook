@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"unicode/utf16"
 
 	"github.com/izm1chael/mailhook/pipeline"
 )
@@ -188,5 +189,160 @@ func TestAttachIndexUTF16LE(t *testing.T) {
 	}
 	if got := attachIndexUTF16LE(b.Bytes(), "Workbook_Open"); got != -1 {
 		t.Fatalf("attachIndexUTF16LE(missing) = %d, want -1", got)
+	}
+}
+
+// oleTestStream is one stream placed in a crafted compound file.
+type oleTestStream struct {
+	name    string
+	content []byte
+}
+
+// oleTestCFB builds a valid version-3 Compound File Binary whose root storage
+// holds one 4096-byte stream per entry. 4096 is exactly the mini-stream
+// cutoff, so every stream lives in the regular FAT and no mini FAT/mini stream
+// is needed. The file is small but structurally valid: header, one FAT sector,
+// one directory sector and the stream sectors.
+func oleTestCFB(t *testing.T, streams []oleTestStream) []byte {
+	t.Helper()
+	if len(streams) == 0 || len(streams) > 3 {
+		t.Fatalf("oleTestCFB supports 1..3 streams, got %d", len(streams))
+	}
+	const (
+		sectorSize    = 512
+		streamSectors = 8 // 4096 bytes: exactly the mini-stream cutoff
+		fatSector     = 0
+		dirSector     = 1
+		firstData     = 2
+		endOfChain    = 0xFFFFFFFE
+		freeSector    = 0xFFFFFFFF
+		fatMarker     = 0xFFFFFFFD
+		noStream      = 0xFFFFFFFF
+	)
+	totalSectors := firstData + streamSectors*len(streams)
+	buf := make([]byte, sectorSize+totalSectors*sectorSize)
+
+	// Header.
+	copy(buf, oleCompoundMagic)
+	binary.LittleEndian.PutUint16(buf[24:], 0x003E)     // minor version
+	binary.LittleEndian.PutUint16(buf[26:], 3)          // major version
+	binary.LittleEndian.PutUint16(buf[28:], 0xFFFE)     // byte order
+	binary.LittleEndian.PutUint16(buf[30:], 9)          // sector shift (512)
+	binary.LittleEndian.PutUint16(buf[32:], 6)          // mini sector shift (64)
+	binary.LittleEndian.PutUint32(buf[44:], 1)          // number of FAT sectors
+	binary.LittleEndian.PutUint32(buf[48:], dirSector)  // first directory sector
+	binary.LittleEndian.PutUint32(buf[56:], 4096)       // mini stream cutoff
+	binary.LittleEndian.PutUint32(buf[60:], endOfChain) // first mini FAT sector
+	binary.LittleEndian.PutUint32(buf[68:], endOfChain) // first DIFAT sector
+	for i := 0; i < 109; i++ {
+		binary.LittleEndian.PutUint32(buf[76+4*i:], freeSector)
+	}
+	binary.LittleEndian.PutUint32(buf[76:], fatSector) // DIFAT[0]
+
+	// FAT: one entry per sector.
+	fatOff := sectorSize + fatSector*sectorSize
+	fat := func(i int, v uint32) { binary.LittleEndian.PutUint32(buf[fatOff+4*i:], v) }
+	for i := 0; i < 128; i++ {
+		fat(i, freeSector)
+	}
+	fat(fatSector, fatMarker)
+	fat(dirSector, endOfChain)
+	for s := range streams {
+		for j := 0; j < streamSectors; j++ {
+			sn := firstData + s*streamSectors + j
+			if j == streamSectors-1 {
+				fat(sn, endOfChain)
+			} else {
+				fat(sn, uint32(sn+1))
+			}
+		}
+	}
+
+	// Directory: root entry, then one stream entry per stream, linked as
+	// right siblings of the root's child.
+	dirOff := sectorSize + dirSector*sectorSize
+	entry := func(idx int, name string, typ byte, right, child, start uint32, size uint64) {
+		base := dirOff + idx*128
+		u16 := utf16.Encode([]rune(name))
+		for i, v := range u16 {
+			binary.LittleEndian.PutUint16(buf[base+2*i:], v)
+		}
+		binary.LittleEndian.PutUint16(buf[base+64:], uint16((len(u16)+1)*2))
+		buf[base+66] = typ
+		buf[base+67] = 1 // black
+		binary.LittleEndian.PutUint32(buf[base+68:], noStream)
+		binary.LittleEndian.PutUint32(buf[base+72:], right)
+		binary.LittleEndian.PutUint32(buf[base+76:], child)
+		binary.LittleEndian.PutUint32(buf[base+116:], start)
+		binary.LittleEndian.PutUint64(buf[base+120:], size)
+	}
+	entry(0, "Root Entry", 5, noStream, 1, endOfChain, 0)
+	for i, s := range streams {
+		right := uint32(noStream)
+		if i+1 < len(streams) {
+			right = uint32(i + 2)
+		}
+		entry(i+1, s.name, 2, right, noStream,
+			uint32(firstData+i*streamSectors), streamSectors*sectorSize)
+	}
+
+	// Stream contents, zero padded to the sector-aligned stream size.
+	for i, s := range streams {
+		off := sectorSize + (firstData+i*streamSectors)*sectorSize
+		copy(buf[off:], s.content)
+	}
+	return buf
+}
+
+// TestOLEInspectCFBWalksStreams verifies the mscfb path reads real CFB stream
+// contents: a trigger spanning a sector boundary, a PE inside a stream and a
+// VBA-named container are all found.
+func TestOLEInspectCFBWalksStreams(t *testing.T) {
+	module := make([]byte, 4096)
+	copy(module, []byte("Attribute VB_Name = \"Module1\"\r\n"))
+	copy(module[510:], []byte("AutoOpen")) // spans the sector boundary at 512
+	copy(module[1024:], oleTestPE())
+
+	raw := oleTestCFB(t, []oleTestStream{
+		{name: "Module1", content: module},
+		{name: "Macros", content: []byte("Workbook_Open")},
+	})
+
+	// The crafted file must be parsed, not handled by the raw fallback.
+	var findings []OLEFinding
+	seen := make(map[string]struct{})
+	if !oleInspectCFBStreams(context.Background(), "invoice.doc", raw, &findings, seen) {
+		t.Fatal("crafted CFB did not parse")
+	}
+	for _, token := range []string{"ole_macro", "ole_autoexec", "ole_embedded_executable"} {
+		if !oleTestHasToken(findings, token) {
+			t.Errorf("CFB walk: missing token %q in %+v", token, findings)
+		}
+	}
+
+	// And end to end through Scan.
+	r, findings := oleTestScan(t, NewOLEInspect(), "invoice.doc", raw)
+	if r.Verdict != "malicious" {
+		t.Fatalf("verdict = %q, want malicious (%+v)", r.Verdict, findings)
+	}
+}
+
+func TestOLEMacroPath(t *testing.T) {
+	cases := []struct {
+		name string
+		path []string
+		want bool
+	}{
+		{"Module1", []string{"VBA"}, true},
+		{"VBA", nil, true},
+		{"Macros", nil, true},
+		{"vbaProject.bin", []string{"Word"}, true},
+		{"WordDocument", nil, false},
+		{"1Table", nil, false},
+	}
+	for _, tc := range cases {
+		if got := oleMacroPath(tc.name, tc.path); got != tc.want {
+			t.Errorf("oleMacroPath(%q, %v) = %v, want %v", tc.name, tc.path, got, tc.want)
+		}
 	}
 }

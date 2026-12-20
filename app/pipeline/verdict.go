@@ -60,6 +60,11 @@ type Thresholds struct {
 	RejectScore float64
 }
 
+// graymailMitigationThreshold is the minimum graymail score (0-100) needed to
+// mitigate a spam-score-only verdict. The graymail scanner reports the same
+// scale in ScanResult.Score.
+const graymailMitigationThreshold = 50.0
+
 // Decide applies verdict rules to the collected scan results and returns the
 // final action for the pipeline to take. Rules are applied in priority order —
 // the first matching rule wins.
@@ -95,6 +100,9 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 		becHit              bool
 		becDetail           string
 		becSignals          []string
+		vendorFraudHit      bool
+		vendorFraudDetail   string
+		vendorFraudSignals  []string
 		archiveRiskHit      bool
 		archiveRiskDetail   string
 		oleHit              bool
@@ -105,6 +113,8 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 		pdfDetail           string
 		pdfQRHit            bool
 		pdfQRDetail         string
+		barcodeHit          bool
+		barcodeDetail       string
 		domainRepHit        bool
 		domainRepDetail     string
 		safeBrowsingHit     bool
@@ -115,6 +125,11 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 		urlLexicalHit       bool
 		urlLexicalDetail    string
 		urlLexicalTokens    []string
+		pageAnalysisHit     bool
+		pageAnalysisDetail  string
+		pageAnalysisTokens  []string
+		graymailScore       float64
+		graymailTokens      []string
 	)
 
 	for _, r := range results {
@@ -186,6 +201,12 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 				becDetail = r.Detail
 				becSignals = enterprisePolicy.ParseSignalTypes(r.Matches)
 			}
+		case "vendorfraud":
+			if r.Verdict == "suspicious" || r.Verdict == "malicious" {
+				vendorFraudHit = true
+				vendorFraudDetail = r.Detail
+				vendorFraudSignals = enterprisePolicy.ParseSignalTypes(r.Matches)
+			}
 		case "archiveinspect":
 			if r.Verdict == "suspicious" || r.Verdict == "malicious" {
 				archiveRiskHit = true
@@ -207,6 +228,11 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 			if r.Verdict == "suspicious" || r.Verdict == "malicious" {
 				pdfQRHit = true
 				pdfQRDetail = r.Detail
+			}
+		case "barcode":
+			if r.Verdict == "suspicious" || r.Verdict == "malicious" {
+				barcodeHit = true
+				barcodeDetail = r.Detail
 			}
 		case "domainrep":
 			if r.Verdict == "suspicious" || r.Verdict == "malicious" {
@@ -230,6 +256,12 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 				urlLexicalDetail = r.Detail
 				urlLexicalTokens = enterprisePolicy.ParseSignalTypes(r.Matches)
 			}
+		case "pageanalysis":
+			if r.Verdict == "suspicious" || r.Verdict == "malicious" {
+				pageAnalysisHit = true
+				pageAnalysisDetail = r.Detail
+				pageAnalysisTokens = enterprisePolicy.ParseSignalTypes(r.Matches)
+			}
 		case "onnx":
 			if r.Verdict == "malicious" {
 				onnxMalicious = true
@@ -238,8 +270,34 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 				onnxSuspicious = true
 				onnxDetail = r.Detail
 			}
+		case "graymail":
+			// Graymail is mitigating evidence, never a suspicious reason: it is
+			// captured here and deliberately not appended to suspiciousReasons.
+			graymailScore = r.Score
+			graymailTokens = enterprisePolicy.ParseSignalTypes(r.Matches)
 		}
 	}
+
+	// ── Graymail mitigation eligibility ─────────────────────────────────────
+	// Graymail is legitimate bulk mail, so it can only soften a verdict: a
+	// spam score with nothing else behind it, or a single weak suspicious
+	// reason. It never overrides malware, phishing, fail-closed scanner
+	// errors, authentication failures, or an explicit DMARC failure. Any
+	// strong threat signal keeps the original rules.
+	strongThreat := clamHit || yaraHit || vtPositives >= 3 || mbHit || ipMalicious ||
+		urlHit || safeBrowsingHit || onnxMalicious || (identityRiskHit && identityRiskScore >= 55) ||
+		archiveRiskHit || oleHit || pdfHit || pdfQRHit || domainRepHit ||
+		email.HasExecutable || htmlSmugglingHit || becHit || vendorFraudHit
+	if _, ok := dmarcFailureStrongSignal(email); ok {
+		strongThreat = true
+	}
+	for _, r := range results {
+		if r.Verdict == "error" && (r.Scanner == "clamav" || r.Scanner == "yara" || r.Scanner == "rspamd") {
+			strongThreat = true
+		}
+	}
+	graymailMitigates := graymailMitigationEligible(email, graymailScore, graymailTokens) &&
+		!strongThreat && !email.HadMIMEErrors && truncatedAttachmentCount(email.Attachments) == 0
 
 	// ── Priority 1: Definite malware ──────────────────────────────────────────
 	if clamHit {
@@ -259,7 +317,7 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 	}
 
 	// ── Priority 2: Rspamd reject score ──────────────────────────────────────
-	if rspamdScore >= t.RejectScore {
+	if rspamdScore >= t.RejectScore && !graymailMitigates {
 		return decided("delete", "SPAM",
 			fmt.Sprintf("Rspamd score %.1f ≥ reject threshold %.1f", rspamdScore, t.RejectScore),
 			scaleConfidence(rspamdScore, t.SpamScore, t.RejectScore), results)
@@ -300,7 +358,7 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 	}
 
 	// ── Priority 4: Rspamd spam threshold ────────────────────────────────────
-	if rspamdScore >= t.SpamScore {
+	if rspamdScore >= t.SpamScore && !graymailMitigates {
 		return decided("quarantine", "SPAM",
 			fmt.Sprintf("Rspamd score %.1f ≥ spam threshold %.1f", rspamdScore, t.SpamScore),
 			scaleConfidence(rspamdScore, t.SpamScore, t.RejectScore), results)
@@ -386,8 +444,14 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 	if urlLexicalHit {
 		suspiciousReasons = append(suspiciousReasons, "URL heuristics: "+urlLexicalDetail)
 	}
+	if pageAnalysisHit {
+		suspiciousReasons = append(suspiciousReasons, "page analysis: "+pageAnalysisDetail)
+	}
 	if pdfQRHit {
 		suspiciousReasons = append(suspiciousReasons, "QR code in PDF: "+pdfQRDetail)
+	}
+	if barcodeHit {
+		suspiciousReasons = append(suspiciousReasons, "barcode in attachment: "+barcodeDetail)
 	}
 	if len(suspiciousReasons) >= 2 {
 		return decided("quarantine", "SUSPICIOUS", strings.Join(suspiciousReasons, "; "), 0.60, results)
@@ -402,6 +466,9 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 	}
 	if urlLexicalHit && (authFailures > 0 || len(urlLexicalTokens) >= 2) {
 		return decided("quarantine", "SUSPICIOUS", "URL heuristics: "+urlLexicalDetail, 0.60, results)
+	}
+	if pageAnalysisHit && (authFailures > 0 || len(pageAnalysisTokens) >= 2) {
+		return decided("quarantine", "SUSPICIOUS", "page analysis: "+pageAnalysisDetail, 0.62, results)
 	}
 
 	// ── Fail-closed: critical scanner unavailable, errored, or timed out ────────
@@ -418,6 +485,27 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 		}
 	}
 
+	// Vendor/supplier invoice fraud: a bank-detail change tied to a domain
+	// mismatch or a spoofed vendor identity is a payment-diversion attempt and
+	// quarantines as phishing. Any other vendor signal flags for review. These
+	// signals never delete and are evaluated after the malware rules above.
+	if vendorFraudHit {
+		bankChange := containsSignal(vendorFraudSignals, "vendor_bank_change")
+		domainMismatch := containsSignal(vendorFraudSignals, "vendor_domain_mismatch")
+		displaySpoof := containsSignal(vendorFraudSignals, "vendor_display_name_spoof")
+		firstContact := containsSignal(vendorFraudSignals, "vendor_first_contact_payment")
+		switch {
+		case bankChange && (domainMismatch || displaySpoof):
+			return decided("quarantine", "PHISH", "Vendor invoice fraud: "+vendorFraudDetail, 0.78, results)
+		case bankChange && firstContact:
+			return decided("quarantine", "SUSPICIOUS", "Vendor invoice fraud: "+vendorFraudDetail, 0.68, results)
+		case len(vendorFraudSignals) >= 2 || (authFailures > 0 && len(vendorFraudSignals) >= 1):
+			return decided("quarantine", "SUSPICIOUS", "Vendor invoice fraud: "+vendorFraudDetail, 0.65, results)
+		default:
+			return decided("flag", "SUSPICIOUS", "Vendor invoice fraud: "+vendorFraudDetail, 0.45, results)
+		}
+	}
+
 	// BEC: one weak indicator only flags the message. Two indicators, an
 	// authentication failure, or a payment-change request raise it to
 	// quarantine; a BEC signal alone never deletes.
@@ -429,7 +517,16 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 	}
 
 	if len(suspiciousReasons) == 1 {
+		if graymailMitigates {
+			return decided("pass", "CLEAN", graymailMitigationReason(graymailScore, graymailTokens), 0.75, results)
+		}
 		return decided("flag", "SUSPICIOUS", suspiciousReasons[0], 0.40, results)
+	}
+
+	// Graymail with aligned authentication softens a verdict that rested only
+	// on the rspamd score. Every other rule above has already had its chance.
+	if graymailMitigates && rspamdScore >= t.SpamScore {
+		return decided("pass", "CLEAN", graymailMitigationReason(graymailScore, graymailTokens), 0.80, results)
 	}
 
 	// ── Clean ─────────────────────────────────────────────────────────────────
@@ -466,6 +563,39 @@ func containsSignal(signals []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// graymailMitigationEligible reports whether graymail evidence may soften a
+// verdict: the score must clear the threshold and the sender must have an
+// aligned authentication pass with no explicit failure. Ambiguous or failed
+// authentication is never mitigated.
+func graymailMitigationEligible(email *Email, score float64, tokens []string) bool {
+	if score < graymailMitigationThreshold || len(tokens) == 0 {
+		return false
+	}
+	if !alignedAuthPass(email) {
+		return false
+	}
+	for _, result := range []string{
+		effectiveAuthValue(email.VerifiedSPF, email.SPFResult),
+		effectiveAuthValue(email.VerifiedDKIM, email.DKIMResult),
+		effectiveAuthValue(email.VerifiedDMARC, email.DMARCResult),
+	} {
+		if explicitAuthFailure(result) {
+			return false
+		}
+	}
+	return true
+}
+
+// graymailMitigationReason is the distinct reason prefix for a mitigated
+// verdict; the scanner tokens stay inspectable.
+func graymailMitigationReason(score float64, tokens []string) string {
+	reason := fmt.Sprintf("graymail: legitimate bulk mail with aligned authentication (score %.0f", score)
+	if len(tokens) > 0 {
+		reason += "; " + strings.Join(tokens, ", ")
+	}
+	return reason + ")"
 }
 
 // effectiveAuthValue prefers a native verification result over a header value.
@@ -602,6 +732,11 @@ func scaleConfidence(score, low, high float64) float64 {
 // when the scanner reports a raw score (e.g. ONNX emits its best probability
 // for clean mail too).
 func findingRiskScoreForResult(r ScanResult) float64 {
+	if r.Scanner == "graymail" {
+		// Graymail is mitigation evidence, not risk: its score must never feed
+		// the policy engine's risk aggregation, whatever verdict it carries.
+		return 0
+	}
 	if r.Verdict == "clean" || r.Verdict == "skip" {
 		return 0
 	}

@@ -191,9 +191,5 @@ func headerAnomalyScore(signals []HeaderAnomalySignal) float64 {
 }
 
 func truncateHeaderAnomaly(value string) string {
-	runes := []rune(value)
-	if len(runes) <= headerAnomalyDetailRunes {
-		return value
-	}
-	return string(runes[:headerAnomalyDetailRunes]) + "…"
+	return truncateGraphemes(value, headerAnomalyDetailRunes)
 }

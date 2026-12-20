@@ -101,8 +101,12 @@ func identifyClient(c *imapclient.Client) {
 // optional operator-provided CA bundle.
 func accountTLSConfig(account config.AccountConfig) (*tls.Config, error) {
 	cfg := &tls.Config{
-		ServerName:         account.Host,
-		MinVersion:         tls.VersionTLS12,
+		ServerName: account.Host,
+		MinVersion: tls.VersionTLS12,
+		// Pin the post-quantum hybrid first so a future change to the Go
+		// defaults (or a GODEBUG=tlsmlkem=0 in the environment) cannot
+		// silently downgrade key exchange to a classical curve.
+		CurvePreferences:   []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256},
 		InsecureSkipVerify: account.TLSSkipVerify, // #nosec G402 -- per-account opt-in (TLSSkipVerify); MITM risk is warned about by callers
 	}
 	if account.TLSCAFile == "" {

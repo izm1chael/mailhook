@@ -18,6 +18,8 @@
   </a>
   <a href="/" class="text-sm hover:text-white {{if eq .Nav "dashboard"}}text-white font-semibold{{else}}text-gray-400{{end}}">Dashboard</a>
   <a href="/quarantine" class="text-sm hover:text-white {{if eq .Nav "quarantine"}}text-white font-semibold{{else}}text-gray-400{{end}}">Quarantine</a>
+  <a href="/campaigns" class="text-sm hover:text-white {{if eq .Nav "campaigns"}}text-white font-semibold{{else}}text-gray-400{{end}}">Campaigns</a>
+  {{if .CanAudit}}<a href="/reports" class="text-sm hover:text-white {{if eq .Nav "reports"}}text-white font-semibold{{else}}text-gray-400{{end}}">Reports</a>{{end}}
   <a href="/mail" class="text-sm hover:text-white {{if eq .Nav "mail"}}text-white font-semibold{{else}}text-gray-400{{end}}">All mail</a>
   <a href="/backfill" class="text-sm hover:text-white {{if eq .Nav "backfill"}}text-white font-semibold{{else}}text-gray-400{{end}}">Backfill</a>
   <a href="/stats" class="text-sm hover:text-white {{if eq .Nav "stats"}}text-white font-semibold{{else}}text-gray-400{{end}}">Stats</a>
@@ -25,6 +27,8 @@
   {{if .CanAudit}}<a href="/audit" class="text-sm hover:text-white {{if eq .Nav "audit"}}text-white font-semibold{{else}}text-gray-400{{end}}">Audit</a>{{end}}
   {{if .IsAdmin}}<a href="/settings" class="text-sm hover:text-white {{if eq .Nav "settings"}}text-white font-semibold{{else}}text-gray-400{{end}}">Settings</a>{{end}}
   {{if .CanAudit}}<a href="/enterprise" class="text-sm hover:text-white {{if eq .Nav "enterprise"}}text-white font-semibold{{else}}text-gray-400{{end}}">Enterprise</a>{{end}}
+  {{if .CanAudit}}<a href="/dmarc" class="text-sm hover:text-white {{if eq .Nav "dmarc"}}text-white font-semibold{{else}}text-gray-400{{end}}">DMARC</a>{{end}}
+  {{if .CanAudit}}<a href="/ato" class="text-sm hover:text-white {{if eq .Nav "ato"}}text-white font-semibold{{else}}text-gray-400{{end}}">ATO</a>{{end}}
   <div class="ml-auto flex items-center gap-4">
     {{if .CurrentUser}}<span class="text-xs text-gray-400">{{.CurrentUser.Username}} · {{.CurrentUser.Role}}</span>{{end}}
     <span x-data="healthDot" class="flex items-center gap-1.5 text-xs text-gray-400">

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net"
 	"net/url"
 	"os"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	tokenizerpkg "github.com/sugarme/tokenizer"
 	"github.com/sugarme/tokenizer/pretrained"
 	ort "github.com/yalue/onnxruntime_go"
+	"golang.org/x/net/publicsuffix"
 
 	"github.com/izm1chael/mailhook/config"
 	"github.com/izm1chael/mailhook/pipeline"
@@ -61,6 +63,10 @@ type ONNXScanner struct {
 	dgaThreshold float32
 	dgaClasses   int // output class count read from the model metadata
 
+	// calibration rescales raw model probabilities before thresholding.
+	// The zero value is the identity; see PlattCalibration.
+	calibration PlattCalibration
+
 	tranco  map[string]struct{}
 	enabled bool
 
@@ -75,6 +81,7 @@ func NewONNXScanner(cfg *config.Config, log *slog.Logger) (*ONNXScanner, error) 
 		log:           log,
 		bertThreshold: float32(cfg.ONNXBERTThreshold),
 		dgaThreshold:  float32(cfg.ONNXDGAThreshold),
+		calibration:   IdentityCalibration,
 		tranco:        make(map[string]struct{}),
 		enabled:       true,
 	}
@@ -150,6 +157,77 @@ func (o *ONNXScanner) IsEnabled() bool {
 	return o.enabled
 }
 
+// SetThresholds overrides the phishing-URL and DGA decision thresholds.
+// Values outside (0,1) are ignored, so passing 0 keeps the current threshold.
+// It is safe to call while scans are running; Scan snapshots the values.
+func (o *ONNXScanner) SetThresholds(bert, dga float64) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if bert > 0 && bert < 1 {
+		o.bertThreshold = float32(bert)
+	}
+	if dga > 0 && dga < 1 {
+		o.dgaThreshold = float32(dga)
+	}
+}
+
+// Thresholds returns the active phishing-URL and DGA decision thresholds.
+func (o *ONNXScanner) Thresholds() (bert, dga float64) {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return float64(o.bertThreshold), float64(o.dgaThreshold)
+}
+
+// SetCalibration sets the Platt calibration applied to raw model scores
+// before thresholding. The zero value is the identity.
+func (o *ONNXScanner) SetCalibration(c PlattCalibration) {
+	o.mu.Lock()
+	o.calibration = c
+	o.mu.Unlock()
+}
+
+// Calibration returns the active Platt calibration.
+func (o *ONNXScanner) Calibration() PlattCalibration {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return o.calibration
+}
+
+// HasURLModel reports whether the DistilBERT phishing-URL model is loaded.
+func (o *ONNXScanner) HasURLModel() bool {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return o.bertSession != nil && o.bertTokenizer != nil
+}
+
+// HasDGAModel reports whether the DGA CNN model is loaded.
+func (o *ONNXScanner) HasDGAModel() bool {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return o.dgaSession != nil
+}
+
+// ScoreURL returns the raw, uncalibrated DistilBERT phishing probability for a
+// URL. It runs the same inference path as Scan and is used by the modeleval
+// harness; apply Calibration before comparing against a threshold.
+func (o *ONNXScanner) ScoreURL(rawURL string) (float64, error) {
+	if !o.HasURLModel() {
+		return 0, fmt.Errorf("distilbert phishing model not loaded")
+	}
+	score, err := o.runBERT(rawURL)
+	return float64(score), err
+}
+
+// ScoreDomain returns the raw, uncalibrated DGA probability for a domain. It
+// scores the registrable domain (eTLD+1), the same input Scan uses.
+func (o *ONNXScanner) ScoreDomain(domain string) (float64, error) {
+	if !o.HasDGAModel() {
+		return 0, fmt.Errorf("dga model not loaded")
+	}
+	score, err := o.runDGA(RegistrableDomain(domain))
+	return float64(score), err
+}
+
 // Close releases ONNX sessions. Call on shutdown.
 func (o *ONNXScanner) Close() {
 	o.mu.Lock()
@@ -170,6 +248,9 @@ func (o *ONNXScanner) Scan(ctx context.Context, email *pipeline.Email) pipeline.
 	enabled := o.enabled
 	bertOK := o.bertSession != nil && o.bertTokenizer != nil
 	dgaOK := o.dgaSession != nil
+	bertThreshold := o.bertThreshold
+	dgaThreshold := o.dgaThreshold
+	calibration := o.calibration
 	o.mu.RUnlock()
 
 	if !enabled {
@@ -199,46 +280,48 @@ func (o *ONNXScanner) Scan(ctx context.Context, email *pipeline.Email) pipeline.
 			if domain := extractDomain(rawURL); o.isTrancoGreylisted(domain) {
 				continue
 			}
-			score, err := o.runBERT(rawURL)
+			score, err := o.ScoreURL(rawURL)
 			if err != nil {
 				o.log.Debug("onnx bert inference error", "url", rawURL, "err", err)
 				continue
 			}
-			o.log.Debug("onnx bert score", "url", rawURL, "score", score, "threshold", o.bertThreshold)
-			if score > bertScore {
-				bertScore = score
-				bertDetail = fmt.Sprintf("bert_phish=%.3f url=%s", score, rawURL)
+			calibrated := float32(calibration.Apply(float64(score)))
+			o.log.Debug("onnx bert score", "url", rawURL, "raw", score, "score", calibrated, "threshold", bertThreshold)
+			if calibrated > bertScore {
+				bertScore = calibrated
+				bertDetail = fmt.Sprintf("bert_phish=%.3f url=%s", calibrated, rawURL)
 			}
 		}
 	}
 
 	// ── DGA CNN: algorithmically generated domains ────────────────────────────
 	if dgaOK && len(email.URLs) > 0 {
-		for _, domain := range extractDomains(email.URLs) {
+		for _, domain := range extractDGADomains(email.URLs) {
 			if ctx.Err() != nil {
 				break
 			}
 			if o.isTrancoGreylisted(domain) {
 				continue
 			}
-			score, err := o.runDGA(domain)
+			score, err := o.ScoreDomain(domain)
 			if err != nil {
 				o.log.Debug("onnx dga inference error", "domain", domain, "err", err)
 				continue
 			}
-			if score > dgaScore {
-				dgaScore = score
-				dgaDetail = fmt.Sprintf("dga_score=%.3f domain=%s", score, domain)
+			calibrated := float32(calibration.Apply(float64(score)))
+			if calibrated > dgaScore {
+				dgaScore = calibrated
+				dgaDetail = fmt.Sprintf("dga_score=%.3f domain=%s", calibrated, domain)
 			}
 		}
 	}
 
 	// ── Verdict ───────────────────────────────────────────────────────────────
 	// A scan cut short by cancellation has no trustworthy "clean" result.
-	if ctx.Err() != nil && bertScore <= o.bertThreshold && dgaScore <= o.dgaThreshold {
+	if ctx.Err() != nil && bertScore <= bertThreshold && dgaScore <= dgaThreshold {
 		return pipeline.ScanResult{Scanner: o.Name(), Verdict: "skip", Detail: "context cancelled"}
 	}
-	if bertScore > o.bertThreshold {
+	if bertScore > bertThreshold {
 		return pipeline.ScanResult{
 			Scanner: o.Name(),
 			Verdict: "malicious",
@@ -246,7 +329,7 @@ func (o *ONNXScanner) Scan(ctx context.Context, email *pipeline.Email) pipeline.
 			Detail:  "DistilBERT phishing URL: " + bertDetail,
 		}
 	}
-	if dgaScore > o.dgaThreshold {
+	if dgaScore > dgaThreshold {
 		return pipeline.ScanResult{
 			Scanner: o.Name(),
 			Verdict: "suspicious",
@@ -350,6 +433,9 @@ func (o *ONNXScanner) runBERT(text string) (float32, error) {
 	tk := o.bertTokenizer
 	classes := o.bertClasses
 	o.mu.RUnlock()
+	if session == nil || tk == nil {
+		return 0, fmt.Errorf("distilbert phishing model not loaded")
+	}
 	if classes <= 0 {
 		classes = 4
 	}
@@ -363,17 +449,9 @@ func (o *ONNXScanner) runBERT(text string) (float32, error) {
 		return 0, fmt.Errorf("tokenize: %w", err)
 	}
 
-	ids := padOrTruncateInt(encoding.Ids, bertMaxTokens, 0)
-	mask := padOrTruncateInt(encoding.AttentionMask, bertMaxTokens, 0)
-
-	inputIDs := make([]int64, bertMaxTokens)
-	attMask := make([]int64, bertMaxTokens)
-	for i := range ids {
-		inputIDs[i] = int64(ids[i])
-		attMask[i] = int64(mask[i])
-	}
-
-	shape := ort.NewShape(1, int64(bertMaxTokens))
+	inputIDs, attMask := bertInputs(encoding.Ids, encoding.AttentionMask)
+	seqLen := len(inputIDs)
+	shape := ort.NewShape(1, int64(seqLen))
 
 	idsT, err := ort.NewTensor(shape, inputIDs)
 	if err != nil {
@@ -460,6 +538,9 @@ func (o *ONNXScanner) runDGA(domain string) (float32, error) {
 	session := o.dgaSession
 	classes := o.dgaClasses
 	o.mu.RUnlock()
+	if session == nil {
+		return 0, fmt.Errorf("dga model not loaded")
+	}
 	if classes <= 0 {
 		classes = 2
 	}
@@ -531,25 +612,48 @@ func (o *ONNXScanner) parseTranco(data []byte) {
 	o.mu.Unlock()
 }
 
-// isTrancoGreylisted reports whether domain OR any of its parent registered
-// domains appears in the Tranco top-10k list. Subdomain lookup prevents false
-// positives on auth/CDN subdomains (e.g. accounts.google.com → google.com).
+// isTrancoGreylisted reports whether domain or its registrable domain
+// (public-suffix eTLD+1) appears in the Tranco top-10k list. Using eTLD+1
+// instead of walking every parent label avoids greylisting every tenant of a
+// shared public suffix (foo.github.io must not inherit github.io's popularity).
 func (o *ONNXScanner) isTrancoGreylisted(domain string) bool {
-	d := strings.ToLower(domain)
+	d := normalizeHost(domain)
+	if d == "" {
+		return false
+	}
 	o.mu.RLock()
 	defer o.mu.RUnlock()
-	for {
-		if _, ok := o.tranco[d]; ok {
-			return true
-		}
-		dot := strings.IndexByte(d, '.')
-		if dot < 0 || strings.IndexByte(d[dot+1:], '.') < 0 {
-			// Stop once we've reached the bare TLD — don't match ".com" alone.
-			break
-		}
-		d = d[dot+1:]
+	if _, ok := o.tranco[d]; ok {
+		return true
 	}
-	return false
+	reg := RegistrableDomain(d)
+	if reg == d {
+		return false
+	}
+	_, ok := o.tranco[reg]
+	return ok
+}
+
+// RegistrableDomain returns the eTLD+1 of host using the public suffix list
+// (for example a.b.example.co.uk → example.co.uk and x.github.io → x.github.io).
+// IP addresses, the empty string and hosts without a registrable domain are
+// returned unchanged (lowercased, without a trailing dot).
+func RegistrableDomain(host string) string {
+	h := normalizeHost(host)
+	if h == "" || net.ParseIP(h) != nil {
+		return h
+	}
+	reg, err := publicsuffix.EffectiveTLDPlusOne(h)
+	if err != nil {
+		return h
+	}
+	return reg
+}
+
+// normalizeHost lowercases a hostname and strips whitespace and the trailing
+// root dot.
+func normalizeHost(host string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 }
 
 // ── Utilities ─────────────────────────────────────────────────────────────────
@@ -599,6 +703,59 @@ func extractDomains(urls []string) []string {
 		}
 	}
 	return out
+}
+
+// extractDGADomains returns the deduplicated registrable domains (eTLD+1) of
+// the URLs. The DGA CNN was trained on domain names, so feeding it the full
+// subdomain chain (a.b.example.com) is out-of-distribution input.
+func extractDGADomains(urls []string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, host := range extractDomains(urls) {
+		d := RegistrableDomain(host)
+		if d == "" {
+			continue
+		}
+		if _, ok := seen[d]; !ok {
+			seen[d] = struct{}{}
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// bertSequenceLength returns the padded sequence length for one inference
+// batch: the longest token sequence, capped at the model maximum and never
+// zero. Padding every input to 512 wastes compute on short URLs.
+func bertSequenceLength(tokenCounts ...int) int {
+	longest := 0
+	for _, n := range tokenCounts {
+		if n > longest {
+			longest = n
+		}
+	}
+	if longest <= 0 {
+		return 1
+	}
+	if longest > bertMaxTokens {
+		return bertMaxTokens
+	}
+	return longest
+}
+
+// bertInputs builds int64 input_ids and attention_mask tensors, padded or
+// truncated to the batch's longest sequence. Padded positions have mask 0.
+func bertInputs(ids, mask []int) (inputIDs, attMask []int64) {
+	seqLen := bertSequenceLength(len(ids), len(mask))
+	ids = padOrTruncateInt(ids, seqLen, 0)
+	mask = padOrTruncateInt(mask, seqLen, 0)
+	inputIDs = make([]int64, seqLen)
+	attMask = make([]int64, seqLen)
+	for i := range ids {
+		inputIDs[i] = int64(ids[i])
+		attMask[i] = int64(mask[i])
+	}
+	return inputIDs, attMask
 }
 
 func softmax2(logit0, logit1 float32) float32 {

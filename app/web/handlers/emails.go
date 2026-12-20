@@ -73,10 +73,12 @@ func (h *EmailsHandler) GetScan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Include the managed mailbox address (when known) so the detail drawer can
-	// show a human-readable mailbox next to the durable MailboxID.
+	// show a human-readable mailbox next to the durable MailboxID, plus the
+	// bounded evidence DTO the drawer renders (skippable with ?evidence=0).
 	resp := struct {
 		db.Scan
 		MailboxAddress string
+		Evidence       *ScanEvidence `json:"Evidence,omitempty"`
 	}{Scan: scan}
 	if scan.MailboxID != 0 {
 		var mailbox db.ManagedMailbox
@@ -86,6 +88,9 @@ func (h *EmailsHandler) GetScan(w http.ResponseWriter, r *http.Request) {
 				resp.MailboxAddress = mailbox.ExternalID
 			}
 		}
+	}
+	if include := r.URL.Query().Get("evidence"); include != "0" && include != "false" {
+		resp.Evidence = buildScanEvidence(&scan)
 	}
 
 	respondJSON(w, http.StatusOK, resp)

@@ -1,0 +1,71 @@
+# Baseline NetworkPolicy: deny everything not listed below.
+#
+# Adjust to your cluster:
+#  - ingress: restrict port 8080 to your ingress controller and monitoring
+#    namespaces rather than every source;
+#  - egress: add rules for external Rspamd/ClamAV or an SMTP relay if used.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mailhook
+  namespace: mailhook
+  labels:
+    app.kubernetes.io/name: mailhook
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: mailhook
+      app.kubernetes.io/instance: mailhook
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Web UI, API and /metrics. An empty "from" allows any source in the
+    # cluster, which keeps the UI reachable through an ingress controller in
+    # another namespace. Tighten it, for example:
+    #   from:
+    #     - namespaceSelector:
+    #         matchLabels:
+    #           kubernetes.io/metadata.name: ingress-nginx
+    #     - namespaceSelector:
+    #         matchLabels:
+    #           kubernetes.io/metadata.name: monitoring
+    - ports:
+        - port: 8080
+          protocol: TCP
+  egress:
+    # DNS (CoreDNS in kube-system).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    # In-namespace Rspamd.
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: rspamd
+      ports:
+        - port: 11333
+          protocol: TCP
+    # In-namespace ClamAV.
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: clamav
+      ports:
+        - port: 3310
+          protocol: TCP
+    # Outbound HTTPS (feeds, Microsoft Graph, Google APIs, webhooks, ntfy) and
+    # IMAP (993 implicit TLS, 143 STARTTLS).
+    - ports:
+        - port: 443
+          protocol: TCP
+        - port: 993
+          protocol: TCP
+        - port: 143
+          protocol: TCP

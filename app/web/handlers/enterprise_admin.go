@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
@@ -140,7 +139,7 @@ func (h *EnterpriseAdminHandler) CreateUser(w http.ResponseWriter, r *http.Reque
 		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "username, a 12+ character password, and a valid role are required"})
 		return
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), 12)
+	hash, err := auth.HashPassword(password)
 	if err != nil {
 		respondJSON(w, 500, map[string]string{"error": "password hashing failed"})
 		return
@@ -184,7 +183,7 @@ func (h *EnterpriseAdminHandler) UpdateUser(w http.ResponseWriter, r *http.Reque
 			respondJSON(w, 400, map[string]string{"error": "password must be at least 12 characters"})
 			return
 		}
-		hash, err := bcrypt.GenerateFromPassword([]byte(password), 12)
+		hash, err := auth.HashPassword(password)
 		if err != nil {
 			if h.log != nil {
 				h.log.Error("password hashing failed", "err", err)
@@ -322,7 +321,7 @@ func (h *EnterpriseAdminHandler) DisableUserMFA(w http.ResponseWriter, r *http.R
 		var admin db.User
 		password := r.FormValue("password")
 		if password == "" || h.gdb.First(&admin, sess.UserID).Error != nil ||
-			bcrypt.CompareHashAndPassword([]byte(admin.PasswordHash), []byte(password)) != nil {
+			!auth.VerifyPassword(password, admin.PasswordHash) {
 			respondMFAError(w, r, http.StatusForbidden, "re-authentication failed: your administrator password is required to disable MFA for another user")
 			return
 		}

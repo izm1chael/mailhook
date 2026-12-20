@@ -34,7 +34,7 @@ func (s *ArchiveInspect) Scan(_ context.Context, e *pipeline.Email) pipeline.Sca
 	}
 	var signals []ArchiveSignal
 	for _, att := range e.Attachments {
-		if strings.ToLower(att.Extension) != ".zip" && att.ContentType != "application/zip" {
+		if strings.ToLower(att.Extension) != ".zip" && att.ContentType != "application/zip" && att.DetectedType != "application/zip" {
 			continue
 		}
 		zr, err := zip.NewReader(bytes.NewReader(att.Raw), int64(len(att.Raw)))

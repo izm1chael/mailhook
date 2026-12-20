@@ -1,0 +1,33 @@
+# Ingress for the MailHook web UI and API.
+# Change the host, configure the ingress class and TLS. With cert-manager the
+# annotation below issues the certificate into secretName.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: mailhook
+  namespace: mailhook
+  labels:
+    app.kubernetes.io/name: mailhook
+    app.kubernetes.io/instance: mailhook
+  annotations:
+    # cert-manager.io/cluster-issuer: letsencrypt-prod
+    # nginx.ingress.kubernetes.io/proxy-body-size: 128m
+    # If the app is behind this proxy, set MAILHOOK_TRUSTED_PROXIES to the
+    # ingress controller pod CIDRs so client IPs come from X-Forwarded-For.
+spec:
+  # ingressClassName: nginx
+  rules:
+    - host: mailhook.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: mailhook
+                port:
+                  name: http
+  tls:
+    - secretName: mailhook-tls
+      hosts:
+        - mailhook.example.com

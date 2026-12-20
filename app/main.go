@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -21,6 +22,7 @@ import (
 
 	"gorm.io/gorm"
 
+	"github.com/izm1chael/mailhook/ato"
 	"github.com/izm1chael/mailhook/auth"
 	"github.com/izm1chael/mailhook/config"
 	"github.com/izm1chael/mailhook/connectors"
@@ -169,7 +171,12 @@ func main() {
 	csrfSecret := []byte(cfg.CSRFSecret)
 
 	authMiddleware := auth.NewMiddleware(sessions, cfg.TrustedProxies, csrfSecret, !cfg.InsecureCookies)
+	// API tokens are an alternative to the session cookie; their last_used_at
+	// writes are throttled and failures share the login limiter under a
+	// separate key space.
+	authMiddleware.SetAPITokenAuth(auth.NewAPITokenAuth(gdb))
 	rateLimiter := auth.NewLoginRateLimiter()
+	authMiddleware.SetTokenRateLimiter(rateLimiter)
 
 	hub := web.NewSSEHub()
 	notifier := notify.New(cfg, log)
@@ -189,6 +196,29 @@ func main() {
 	}
 	feedManager := feeds.New(cfg.FeedsCacheDir, gdb, log)
 	feedManager.SetPhishTankKey(cfg.PhishTankKey)
+	// Outbound MISP sharing is opt-in (an empty URL disables it). The publisher
+	// is an asynchronous bounded queue: Enqueue never blocks mail processing.
+	var mispPublisher *feeds.MISPPublisher
+	if cfg.MISPPublishURL != "" {
+		mispPublisher, err = feeds.NewMISPPublisher(feeds.MISPPublishConfig{
+			URL:           cfg.MISPPublishURL,
+			APIKey:        cfg.MISPPublishAPIKey,
+			EventID:       cfg.MISPPublishEventID,
+			TLP:           cfg.MISPPublishTLP,
+			Verdicts:      cfg.MISPPublishVerdicts,
+			Distribution:  cfg.MISPPublishDistribution,
+			ThreatLevel:   cfg.MISPPublishThreatLevel,
+			Publish:       cfg.MISPPublishPublished,
+			IncludeSender: cfg.MISPPublishIncludeSender,
+			KeepSubject:   !cfg.MISPPublishRedactSubject,
+			InsecureTLS:   cfg.MISPPublishInsecureTLS,
+		}, log)
+		if err != nil {
+			log.Error("misp publisher init failed", "err", err)
+			os.Exit(1)
+		}
+		feedManager.SetMISPPublisher(mispPublisher)
+	}
 	// Generic MISP/CSV feeds are optional: a malformed spec is logged and
 	// skipped so a typo can never stop mail processing.
 	if defs, err := feeds.ParseFeedDefinitions(cfg.MISPFeeds); err != nil {
@@ -218,21 +248,28 @@ func main() {
 	identityRisk := scanners.NewIdentityRisk(cfg.ProtectedDomains, cfg.VIPIdentities)
 	authAnalysis := scanners.NewAuthAnalysis()
 	becScanner := scanners.NewBEC(cfg)
+	vendorFraud := scanners.NewVendorFraud(gdb)
 	archiveInspect := scanners.NewArchiveInspect()
 	oleInspect := scanners.NewOLEInspect()
 	pdfInspect := scanners.NewPDFInspect()
 	pdfQR := scanners.NewPDFQR()
 	domainRep := scanners.NewDomainReputation(cfg, log)
 	safeBrowsing := scanners.NewSafeBrowsing(cfg, log)
+	graymail := scanners.NewGraymail()
+	barcode := scanners.NewBarcode()
 	mbScanner := scanners.NewMalwareBazaar(feedManager, log)
+	pageAnalysis := scanners.NewPageAnalysis(cfg, log)
 	onnxScanner, err := scanners.NewONNXScanner(cfg, log)
 	if err != nil {
 		log.Error("ONNX scanner init failed", "err", err)
 		os.Exit(1)
 	}
 	defer onnxScanner.Close()
+	if cfg.ONNXPlattA != 1 || cfg.ONNXPlattB != 0 {
+		onnxScanner.SetCalibration(scanners.PlattCalibration{A: cfg.ONNXPlattA, B: cfg.ONNXPlattB})
+	}
 
-	allScanners := []pipeline.Scanner{rspamd, clamav, yaraScanner, urlCheck, urlUnshorten, urlLexical, headerAnomaly, nrdCheck, ipRep, vt, htmlSmuggling, hiddenText, identityRisk, authAnalysis, becScanner, archiveInspect, oleInspect, pdfInspect, pdfQR, domainRep, safeBrowsing, mbScanner, onnxScanner}
+	allScanners := []pipeline.Scanner{rspamd, clamav, yaraScanner, urlCheck, urlUnshorten, urlLexical, headerAnomaly, nrdCheck, ipRep, vt, htmlSmuggling, hiddenText, identityRisk, authAnalysis, becScanner, vendorFraud, archiveInspect, oleInspect, pdfInspect, pdfQR, barcode, domainRep, safeBrowsing, graymail, mbScanner, pageAnalysis, onnxScanner}
 
 	// Apply persisted scanner enabled states
 	for _, sc := range allScanners {
@@ -246,7 +283,7 @@ func main() {
 		}
 	}
 
-	settingsScanners := []handlers.ScannerEnabler{rspamd, clamav, yaraScanner, urlCheck, urlUnshorten, urlLexical, headerAnomaly, nrdCheck, ipRep, vt, htmlSmuggling, hiddenText, identityRisk, authAnalysis, becScanner, archiveInspect, oleInspect, pdfInspect, pdfQR, domainRep, safeBrowsing, mbScanner, onnxScanner}
+	settingsScanners := []handlers.ScannerEnabler{rspamd, clamav, yaraScanner, urlCheck, urlUnshorten, urlLexical, headerAnomaly, nrdCheck, ipRep, vt, htmlSmuggling, hiddenText, identityRisk, authAnalysis, becScanner, archiveInspect, oleInspect, pdfInspect, pdfQR, barcode, domainRep, safeBrowsing, graymail, mbScanner, pageAnalysis, onnxScanner}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -301,6 +338,14 @@ func main() {
 		if sandboxProvider.Enabled() {
 			p.SetSandboxEnqueuer(sandboxQueue)
 		}
+		if mispPublisher != nil {
+			p.SetMISPEnqueuer(mispPublisher)
+		}
+		if cfg.ATOEnabled {
+			p.SetATOAlert(func(ctx context.Context, event *db.ATOEvent, scan *db.Scan, reason string) {
+				announceATOAlert(hub, notifier, event, scan, reason)
+			})
+		}
 		return p
 	}
 
@@ -332,6 +377,16 @@ func main() {
 	// race-free, and newly created accounts are immediately available for actions.
 	registry := handlers.NewAccountRegistry()
 
+	// reportIntake is shared by the HTTP intake and the IMAP abuse mailbox so
+	// deduplication covers both entry points. Raw EMLs for messages that are
+	// not in the local scan database are kept under DataDir/reports.
+	reportIntake := db.NewReportIntake(gdb, cfg.DataDir)
+
+	// MAILHOOK_REPORT_FOLDER names the IMAP folder that receives abuse reports;
+	// config.Load parses it and the watcher is configured through
+	// imap.NewReportWatcher.
+	reportFolder := cfg.ReportFolder
+
 	// The sandbox worker escalates asynchronously and has no per-account
 	// actions of its own: resolve them through the same live registry the
 	// pipeline and the HTTP action handlers use (IMAP accounts, Microsoft 365
@@ -348,6 +403,18 @@ func main() {
 			registry.Add(key, actions, processor)
 		},
 		Unregister: registry.Remove,
+	})
+
+	// Account-takeover detection polls mailbox configuration through the same
+	// provider connectors. It is independent of the enterprise manager's
+	// runtime map: it builds its own bounded, short-lived clients so a slow
+	// settings API can never stall mail ingestion.
+	atoRunner := ato.NewRunner(gdb, log, ato.RunnerConfig{
+		CorrelationWindow: cfg.ATOCorrelationWindow,
+		SecurityAlerts:    cfg.ATOSecurityAlerts,
+		Alert: func(ctx context.Context, event *db.ATOEvent, scan *db.Scan, reason string) {
+			announceATOAlert(hub, notifier, event, scan, reason)
+		},
 	})
 
 	// Bound IMAP fetch memory by the same per-email size the pipeline accepts.
@@ -394,6 +461,16 @@ func main() {
 		if err := accountMgr.Start(acfg, makeOnEmail(acfg)); err != nil {
 			log.Warn("imap listener failed to start", "account", a.Name, "err", err)
 		}
+		if reportFolder != "" {
+			watcher := imaplib.NewReportWatcher(acfg, reportFolder,
+				&imapReportSink{intake: reportIntake, gdb: gdb, log: log}, log,
+				imaplib.WithLimits(imapLimits))
+			wg.Add(1)
+			go func(w *imaplib.ReportWatcher) {
+				defer wg.Done()
+				w.Run(bgCtx)
+			}(watcher)
+		}
 		if acfg.BackfillDays != 0 {
 			makeBackfillEmail := func(account config.AccountConfig) imaplib.OnEmailFn {
 				pipelineAct := imaplib.NewActions(account, log)
@@ -421,6 +498,14 @@ func main() {
 		defer wg.Done()
 		feedManager.Run(bgCtx, cfg.FeedRefreshInterval)
 	}()
+
+	if mispPublisher != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			mispPublisher.Run(bgCtx)
+		}()
+	}
 
 	wg.Add(1)
 	go func() {
@@ -497,6 +582,34 @@ func main() {
 		}()
 	}
 
+	// ATO configuration polling. Each cycle holds the shutdown gate so a poll
+	// in flight finishes (or is cancelled by bgCtx) before the DB closes.
+	if cfg.ATOEnabled {
+		log.Info("ato polling enabled", "interval", cfg.ATOInterval, "correlation_window", cfg.ATOCorrelationWindow)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ticker := time.NewTicker(cfg.ATOInterval)
+			defer ticker.Stop()
+			for {
+				func() {
+					if !pipelineGate.begin() {
+						return
+					}
+					defer pipelineGate.done()
+					if err := atoRunner.PollOnce(bgCtx); err != nil && bgCtx.Err() == nil {
+						log.Warn("ato poll cycle failed", "err", err)
+					}
+				}()
+				select {
+				case <-ticker.C:
+				case <-bgCtx.Done():
+					return
+				}
+			}
+		}()
+	}
+
 	healthHandler := handlers.NewHealthHandler(gdb, rspamd, clamav, feedManager, yaraScanner, version, log)
 	metricsHandler, err := handlers.NewMetricsHandler(cfg.MetricsAllowedCIDRs, authMiddleware)
 	if err != nil {
@@ -504,12 +617,49 @@ func main() {
 		os.Exit(1)
 	}
 	authHandler := handlers.NewAuthHandler(gdb, cfg, sessions, rateLimiter, authMiddleware, log)
+	// Optional enterprise identity providers. A configuration error is fatal:
+	// silently starting with SSO "enabled" but no provider would lock users out.
+	if cfg.OIDCEnabled {
+		provider, err := auth.NewOIDCProvider(auth.OIDCConfig{
+			IssuerURL:       cfg.OIDCIssuerURL,
+			ClientID:        cfg.OIDCClientID,
+			ClientSecret:    cfg.OIDCClientSecret,
+			RedirectURL:     cfg.OIDCRedirectURL,
+			Scopes:          cfg.OIDCScopes,
+			DefaultRole:     cfg.OIDCDefaultRole,
+			AllowedDomains:  cfg.OIDCAllowedDomains,
+			AllowedGroups:   cfg.OIDCAllowedGroups,
+			AutoCreateUsers: cfg.OIDCAutoCreateUsers,
+			GroupRoleClaim:  cfg.OIDCGroupRoleClaim,
+			RoleMap:         cfg.OIDCRoleMap,
+		})
+		if err != nil {
+			log.Error("OIDC provider init failed", "err", err)
+			os.Exit(1)
+		}
+		authHandler.SetOIDC(provider)
+	}
+	if cfg.WebAuthnEnabled {
+		service, err := auth.NewWebAuthnService(auth.WebAuthnConfig{
+			RPID:          cfg.WebAuthnRPID,
+			RPOrigins:     cfg.WebAuthnRPOrigins,
+			RPDisplayName: cfg.WebAuthnRPDisplayName,
+		}, gdb)
+		if err != nil {
+			log.Error("WebAuthn init failed", "err", err)
+			os.Exit(1)
+		}
+		authHandler.SetWebAuthn(service)
+	}
 	dashHandler := handlers.NewDashboardHandler(gdb, authMiddleware, cfg.DataDir, log)
 	emailsHandler := handlers.NewEmailsHandler(gdb, store)
 	actionsHandler := handlers.NewActionsHandler(gdb, store, registry, rspamd, log)
+	reportsHandler := handlers.NewReportsHandler(gdb, store, registry, rspamd, reportIntake, log)
+	campaignHandler := handlers.NewCampaignHandler(gdb, registry, log)
 	microsoftWebhook := enterprise.NewMicrosoftWebhookHandler(gdb, log, enterpriseMgr.Wake)
 	googleWebhook := enterprise.NewGoogleWebhookHandler(gdb, log, enterpriseMgr.Wake)
 	connectorStatusHandler := handlers.NewConnectorStatusHandler(gdb)
+	atoHandler := handlers.NewATOHandler(gdb, log)
 	dmarcHandler := handlers.NewDMARCHandler(gdb)
 	enterpriseAdmin := handlers.NewEnterpriseAdminHandler(gdb, authMiddleware, sessions, enterpriseMgr.Wake, enterpriseMgr.Reconfigure, log)
 	allowlistsHandler := handlers.NewAllowlistsHandler(gdb, authMiddleware, log)
@@ -536,6 +686,12 @@ func main() {
 	// POST is guarded by Origin/Sec-Fetch-Site validation instead.
 	mux.HandleFunc("POST /login", authMiddleware.SameOrigin(authHandler.PostLogin))
 	mux.HandleFunc("POST /logout", authMiddleware.Require(authHandler.PostLogout))
+	// Enterprise SSO and passkey login. Both are public but state/challenge
+	// bound; the handlers rate-limit attempts per IP.
+	mux.HandleFunc("GET /auth/oidc/login", authHandler.GetOIDCLogin)
+	mux.HandleFunc("GET /auth/oidc/callback", authHandler.GetOIDCCallback)
+	mux.HandleFunc("POST /auth/webauthn/login/begin", authMiddleware.SameOrigin(authHandler.PostWebAuthnLoginBegin))
+	mux.HandleFunc("POST /auth/webauthn/login/finish", authMiddleware.SameOrigin(authHandler.PostWebAuthnLoginFinish))
 	// Microsoft Graph validates and delivers notifications to these public endpoints.
 	// The handler durably queues authenticated subscription events before returning.
 	mux.Handle("POST /api/connectors/microsoft365/webhook", microsoftWebhook)
@@ -545,6 +701,8 @@ func main() {
 	// Protected pages
 	mux.HandleFunc("GET /", authMiddleware.Require(dashHandler.GetDashboard))
 	mux.HandleFunc("GET /quarantine", authMiddleware.Require(dashHandler.GetQuarantine))
+	mux.HandleFunc("GET /campaigns", authMiddleware.Require(campaignHandler.GetCampaigns))
+	mux.HandleFunc("GET /campaigns/{id}", authMiddleware.Require(campaignHandler.GetCampaign))
 	mux.HandleFunc("GET /mail", authMiddleware.Require(dashHandler.GetMail))
 	mux.HandleFunc("GET /backfill", authMiddleware.Require(dashHandler.GetBackfill))
 	mux.HandleFunc("GET /stats", authMiddleware.Require(dashHandler.GetStats))
@@ -556,11 +714,16 @@ func main() {
 	mux.HandleFunc("GET /enterprise/users", authMiddleware.RequireRole(db.RoleAdmin)(enterpriseAdmin.GetUsers))
 	mux.HandleFunc("GET /enterprise/policies", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(enterpriseAdmin.GetPolicies))
 	mux.HandleFunc("GET /enterprise/sandbox", authMiddleware.RequireRole(db.RoleAdmin)(enterpriseAdmin.GetSandbox))
+	mux.HandleFunc("GET /dmarc", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(dmarcHandler.GetPage))
+	mux.HandleFunc("GET /ato", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(atoHandler.GetPage))
+	mux.HandleFunc("GET /reports", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(reportsHandler.GetReports))
 
 	// API — read-only
 	mux.HandleFunc("POST /api/scan", authMiddleware.Require(scanHandler.PostScan))
 	mux.HandleFunc("GET /api/events", authMiddleware.Require(sseHandler.GetEvents))
 	mux.HandleFunc("GET /api/scans", authMiddleware.Require(emailsHandler.ListScans))
+	mux.HandleFunc("GET /api/campaigns", authMiddleware.Require(campaignHandler.ListCampaigns))
+	mux.HandleFunc("GET /api/campaigns/{id}", authMiddleware.Require(campaignHandler.GetCampaignAPI))
 	mux.HandleFunc("GET /api/mail", authMiddleware.Require(emailsHandler.ListMail))
 	mux.HandleFunc("GET /api/scans/", authMiddleware.Require(emailsHandler.GetScan))
 	mux.HandleFunc("GET /api/eml/", authMiddleware.Require(emailsHandler.DownloadEML))
@@ -571,6 +734,10 @@ func main() {
 	mux.HandleFunc("GET /api/export", authMiddleware.Require(emailsHandler.Export))
 	mux.HandleFunc("GET /api/connectors", authMiddleware.Require(connectorStatusHandler.List))
 	mux.HandleFunc("GET /api/dmarc/summary", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(dmarcHandler.GetSummary))
+	mux.HandleFunc("GET /api/ato", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(atoHandler.List))
+	mux.HandleFunc("GET /api/reports", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(reportsHandler.ListReports))
+	mux.HandleFunc("GET /api/reports/{id}", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(reportsHandler.GetReportAPI))
+	mux.HandleFunc("GET /api/reports/{id}/eml", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(reportsHandler.DownloadReportEML))
 
 	// API — mutating (CSRF required)
 	csrf := authMiddleware.CSRF
@@ -579,6 +746,15 @@ func main() {
 	mux.HandleFunc("POST /api/release-learn/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(actionsHandler.ReleaseAndLearn)))
 	mux.HandleFunc("POST /api/delete/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(actionsHandler.Delete)))
 	mux.HandleFunc("POST /api/quarantine/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(actionsHandler.Quarantine)))
+	mux.HandleFunc("POST /api/campaigns/{id}/purge", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(campaignHandler.Purge)))
+	// ATO triage: acknowledge or resolve one event. The org scope comes from
+	// the session, so an id from another organization is a 404.
+	mux.HandleFunc("POST /api/ato/{id}/{action}", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(atoHandler.PostAction)))
+	// Report intake is open to every authenticated role: reporting a message is
+	// not an administrative action. API tokens skip CSRF through the middleware;
+	// cookie clients still need the token. Triage stays admin/analyst only.
+	mux.HandleFunc("POST /api/report", authMiddleware.Require(csrf(reportsHandler.PostReport)))
+	mux.HandleFunc("POST /api/reports/{id}/action", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(reportsHandler.PostReportAction)))
 	mux.HandleFunc("POST /api/learn-spam/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(actionsHandler.LearnSpam)))
 	mux.HandleFunc("POST /api/rescan/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(actionsHandler.Rescan)))
 	mux.HandleFunc("POST /api/whitelist", authMiddleware.RequireRole(db.RoleAdmin)(csrf(allowlistsHandler.AddWhitelist)))
@@ -596,6 +772,20 @@ func main() {
 	// Any authenticated role may change its own password; the handler only
 	// touches the current user's row.
 	mux.HandleFunc("POST /api/settings/password", authMiddleware.Require(csrf(settingsHandler.ChangePassword)))
+	// Passkey management for the signed-in user. Registration re-checks the
+	// password before any ceremony starts.
+	mux.HandleFunc("GET /api/settings/security", authMiddleware.Require(authHandler.GetSecuritySettings))
+	mux.HandleFunc("POST /api/settings/webauthn/register/begin", authMiddleware.Require(csrf(authHandler.PostWebAuthnRegisterBegin)))
+	mux.HandleFunc("POST /api/settings/webauthn/register/finish", authMiddleware.Require(csrf(authHandler.PostWebAuthnRegisterFinish)))
+	mux.HandleFunc("GET /api/settings/webauthn/credentials", authMiddleware.Require(authHandler.GetWebAuthnCredentials))
+	mux.HandleFunc("POST /api/settings/webauthn/credentials/", authMiddleware.Require(csrf(authHandler.PostWebAuthnCredentialRename)))
+	mux.HandleFunc("DELETE /api/settings/webauthn/credentials/", authMiddleware.Require(csrf(authHandler.DeleteWebAuthnCredential)))
+	// API tokens: admins and analysts may manage their own; admins can see and
+	// revoke every token in their organization. Token-authenticated requests
+	// bypass CSRF, cookie-authenticated ones still require it.
+	mux.HandleFunc("GET /api/settings/tokens", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(settingsHandler.ListAPITokens))
+	mux.HandleFunc("POST /api/settings/tokens", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(settingsHandler.CreateAPIToken)))
+	mux.HandleFunc("DELETE /api/settings/tokens/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(settingsHandler.RevokeAPIToken)))
 	mux.HandleFunc("GET /api/settings/custom-feed", authMiddleware.Require(settingsHandler.ListCustomFeed))
 	mux.HandleFunc("POST /api/settings/custom-feed", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.AddCustomFeed)))
 	mux.HandleFunc("DELETE /api/settings/custom-feed/", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.DeleteCustomFeed)))
@@ -712,6 +902,36 @@ func main() {
 	case <-time.After(30 * time.Second):
 		log.Warn("MailHook shutdown timed out — forcing exit")
 	}
+}
+
+// imapReportSink adapts the IMAP report-folder watcher to the shared report
+// intake. Organization ownership comes from the account's managed mailbox, so
+// a report can never land in another organization's triage queue.
+type imapReportSink struct {
+	intake *db.ReportIntake
+	gdb    *db.DB
+	log    *slog.Logger
+}
+
+// IngestReport resolves ownership and submits one mailbox message. The intake
+// deduplicates repeated deliveries, so acknowledging a retry is safe.
+func (s *imapReportSink) IngestReport(_ context.Context, msg imaplib.ReportMessage) error {
+	ref := enterprise.IMAPMessageRef(s.gdb, msg.AccountName, msg.Mailbox, msg.UID)
+	report, created, err := s.intake.Intake(db.ReportSubmission{
+		OrganizationID: ref.OrganizationID,
+		MessageID:      msg.MessageID,
+		ReporterEmail:  msg.ReporterEmail,
+		ReporterName:   msg.ReporterName,
+		Source:         db.ReportSourceAbuseMailbox,
+		RawEML:         msg.Raw,
+	}, "abuse-mailbox")
+	if err != nil {
+		return err
+	}
+	if created {
+		s.log.Info("abuse report received", "report_id", report.ID, "account", msg.AccountName, "uid", msg.UID)
+	}
+	return nil
 }
 
 // sandboxActioner implements sandbox.MessageActioner. The detonation worker
@@ -852,6 +1072,40 @@ func isTransientActionError(err error) bool {
 		return opErr.Op == "dial"
 	}
 	return false
+}
+
+// announceATOAlert fans an escalated ATO event out to the dashboard (SSE) and
+// the existing notifier. The ATO_SUSPECTED audit row is written by the ato
+// package before this runs, so a notifier failure can never lose the trail.
+func announceATOAlert(hub *web.SSEHub, notifier *notify.Notifier, event *db.ATOEvent, scan *db.Scan, reason string) {
+	if hub != nil {
+		if data, err := json.Marshal(map[string]any{"type": "ato", "event": event, "scan_id": scan.ID}); err == nil {
+			hub.Broadcast(data)
+		}
+	}
+	if notifier == nil {
+		return
+	}
+	email := &pipeline.Email{
+		Ref: connectors.MessageRef{
+			OrganizationID: event.OrganizationID,
+			ConnectorID:    event.ConnectorID,
+			MailboxID:      event.MailboxID,
+			Provider:       event.Provider,
+			FolderID:       "ato",
+		},
+		AccountName: event.Provider,
+		Subject:     fmt.Sprintf("ATO suspected: %s on %s", event.Kind, event.MailboxAddress),
+		From:        event.MailboxAddress,
+	}
+	// Detached context: an alert must not be dropped because the poll cycle
+	// ended (or shutdown started) at the same moment.
+	notifier.Send(context.Background(), email, pipeline.VerdictDecision{
+		Verdict:    db.VerdictSuspicious,
+		Decision:   "flag",
+		Reason:     reason,
+		Confidence: 0.9,
+	})
 }
 
 // durationUntilHour returns the time until the next occurrence of hour:00 local time.

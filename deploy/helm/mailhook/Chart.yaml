@@ -1,0 +1,23 @@
+# Helm chart for MailHook, a self-hosted email security gateway.
+# The chart runs exactly one MailHook replica: state lives in SQLite, which
+# allows a single writer process only (see values.yaml and templates/deployment.yaml).
+apiVersion: v2
+name: mailhook
+description: Self-hosted email security gateway for IMAP, Microsoft 365 and Google Workspace mailboxes
+type: application
+# Chart version: bump on every change to this chart.
+version: 0.1.0
+# App version: the MailHook release the chart defaults to (image.tag empty).
+# Keep in sync with the image tags published by the release workflow.
+appVersion: "0.1.5"
+kubeVersion: ">=1.25.0-0"
+home: https://github.com/izm1chael/MailHook
+sources:
+  - https://github.com/izm1chael/MailHook
+keywords:
+  - email
+  - security
+  - phishing
+  - spam
+  - imap
+  - gateway

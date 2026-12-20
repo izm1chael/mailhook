@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 
 	"github.com/izm1chael/mailhook/auth"
@@ -140,6 +139,15 @@ func (h *SettingsHandler) GetSettings(w http.ResponseWriter, r *http.Request) {
 	for _, s := range h.scanners {
 		scannerStates = append(scannerStates, scannerState{Name: s.Name(), Enabled: s.IsEnabled()})
 	}
+	assignableRoles := []string{}
+	defaultTokenRole := ""
+	if sess := auth.SessionFromContext(r); sess != nil {
+		assignableRoles = auth.AssignableRoles(sess.Role)
+		if len(assignableRoles) > 0 {
+			// Least privilege by default: the lowest role the caller may grant.
+			defaultTokenRole = assignableRoles[len(assignableRoles)-1]
+		}
+	}
 	web.Render(w, r, "settings.html", map[string]interface{}{
 		"CSRFToken":           csrfToken,
 		"SpamScore":           h.cfg.SpamScore,
@@ -155,6 +163,8 @@ func (h *SettingsHandler) GetSettings(w http.ResponseWriter, r *http.Request) {
 		"DataDir":             h.cfg.DataDir,
 		"Nav":                 "settings",
 		"Scanners":            scannerStates,
+		"AssignableRoles":     assignableRoles,
+		"DefaultTokenRole":    defaultTokenRole,
 	})
 }
 
@@ -746,7 +756,7 @@ func (h *SettingsHandler) ChangePassword(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var user db.User
-	if err := h.gdb.First(&user, sess.UserID).Error; err != nil || bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.Current)) != nil {
+	if err := h.gdb.First(&user, sess.UserID).Error; err != nil || !auth.VerifyPassword(req.Current, user.PasswordHash) {
 		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "current password incorrect"})
 		return
 	}
@@ -758,7 +768,7 @@ func (h *SettingsHandler) ChangePassword(w http.ResponseWriter, r *http.Request)
 		respondJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "password must be at least 12 characters"})
 		return
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.New), bcrypt.DefaultCost)
+	hash, err := auth.HashPassword(req.New)
 	if err != nil {
 		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "hash error"})
 		return
@@ -792,6 +802,228 @@ func (h *SettingsHandler) ChangePassword(w http.ResponseWriter, r *http.Request)
 	// Invalidate all active sessions so anyone holding an old session must re-authenticate.
 	h.sessions.DeleteAll()
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// maxTokenExpiryDays bounds token lifetime to avoid time.AddDate overflow and
+// accidental effectively-eternal credentials.
+const maxTokenExpiryDays = 3650
+
+// apiTokenResponse is the safe projection of an API token for the management
+// UI and API. Neither the raw token nor its hash is ever part of it.
+type apiTokenResponse struct {
+	ID         uint       `json:"id"`
+	Name       string     `json:"name"`
+	Prefix     string     `json:"prefix"`
+	Role       string     `json:"role"`
+	Username   string     `json:"username,omitempty"`
+	LastUsedAt *time.Time `json:"last_used_at"`
+	ExpiresAt  *time.Time `json:"expires_at"`
+	RevokedAt  *time.Time `json:"revoked_at"`
+	CreatedAt  time.Time  `json:"created_at"`
+}
+
+func apiTokenView(tok db.APIToken) apiTokenResponse {
+	return apiTokenResponse{
+		ID: tok.ID, Name: tok.Name, Prefix: tok.Prefix, Role: tok.Role,
+		LastUsedAt: tok.LastUsedAt, ExpiresAt: tok.ExpiresAt,
+		RevokedAt: tok.RevokedAt, CreatedAt: tok.CreatedAt,
+	}
+}
+
+// clientIP is nil-safe so handlers remain usable in unit tests without a
+// middleware.
+func (h *SettingsHandler) clientIP(r *http.Request) string {
+	if h.middleware == nil {
+		return ""
+	}
+	return h.middleware.ClientIP(r)
+}
+
+// ListAPITokens handles GET /api/settings/tokens. Administrators see every
+// token in their organization; other roles see only their own.
+func (h *SettingsHandler) ListAPITokens(w http.ResponseWriter, r *http.Request) {
+	sess := auth.SessionFromContext(r)
+	if sess == nil {
+		respondJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		return
+	}
+	query := h.gdb.Where("organization_id = ?", sess.OrganizationID)
+	if sess.Role != db.RoleAdmin {
+		query = query.Where("user_id = ?", sess.UserID)
+	}
+	var tokens []db.APIToken
+	if err := query.Order("created_at DESC, id DESC").Find(&tokens).Error; err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "db error"})
+		return
+	}
+
+	usernames := make(map[uint]string)
+	if len(tokens) > 0 {
+		ids := make([]uint, 0, len(tokens))
+		seen := make(map[uint]struct{}, len(tokens))
+		for _, tok := range tokens {
+			if _, ok := seen[tok.UserID]; !ok {
+				seen[tok.UserID] = struct{}{}
+				ids = append(ids, tok.UserID)
+			}
+		}
+		var users []db.User
+		if err := h.gdb.Where("id IN ?", ids).Find(&users).Error; err == nil {
+			for _, u := range users {
+				usernames[u.ID] = u.Username
+			}
+		}
+	}
+
+	resp := make([]apiTokenResponse, 0, len(tokens))
+	for _, tok := range tokens {
+		view := apiTokenView(tok)
+		view.Username = usernames[tok.UserID]
+		resp = append(resp, view)
+	}
+	respondJSON(w, http.StatusOK, resp)
+}
+
+// CreateAPIToken handles POST /api/settings/tokens. The raw token is returned
+// exactly once; the database stores only its SHA-256 digest.
+func (h *SettingsHandler) CreateAPIToken(w http.ResponseWriter, r *http.Request) {
+	sess := auth.SessionFromContext(r)
+	if sess == nil || sess.UserID == 0 {
+		respondJSON(w, http.StatusUnauthorized, map[string]string{"error": "named user session required"})
+		return
+	}
+	var req struct {
+		Name          string `json:"name"`
+		Role          string `json:"role"`
+		ExpiresInDays int    `json:"expires_in_days"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" || len(name) > 100 {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "name is required (max 100 characters)"})
+		return
+	}
+	role := strings.ToLower(strings.TrimSpace(req.Role))
+	if role == "" {
+		role = sess.Role
+	}
+	if !db.ValidRole(role) {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid role"})
+		return
+	}
+	if !auth.RoleAtMost(role, sess.Role) {
+		respondJSON(w, http.StatusForbidden, map[string]string{"error": "token role may not exceed your own role"})
+		return
+	}
+	if req.ExpiresInDays < 0 || req.ExpiresInDays > maxTokenExpiryDays {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "expires_in_days must be between 0 and 3650"})
+		return
+	}
+
+	raw, prefix, hash := auth.GenerateAPIToken()
+	now := time.Now().UTC()
+	tok := db.APIToken{
+		OrganizationID: sess.OrganizationID,
+		UserID:         sess.UserID,
+		Name:           name,
+		Prefix:         prefix,
+		TokenHash:      hash,
+		Role:           role,
+		CreatedAt:      now,
+	}
+	if req.ExpiresInDays > 0 {
+		expires := now.AddDate(0, 0, req.ExpiresInDays)
+		tok.ExpiresAt = &expires
+	}
+	if err := h.gdb.Write(func(tx *gorm.DB) error {
+		if err := tx.Create(&tok).Error; err != nil {
+			return err
+		}
+		return tx.Create(&db.EnterpriseAuditLog{
+			OrganizationID: sess.OrganizationID,
+			UserID:         sess.UserID,
+			Actor:          "user:" + sess.Username,
+			Action:         "TOKEN_CREATE",
+			ResourceType:   "api_token",
+			ResourceID:     strconv.FormatUint(uint64(tok.ID), 10),
+			IPAddress:      h.clientIP(r),
+			UserAgent:      r.UserAgent(),
+			Details:        db.JSONDetails(map[string]any{"name": name, "role": role, "prefix": prefix}),
+			CreatedAt:      now,
+		}).Error
+	}); err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "db write failed"})
+		return
+	}
+	h.log.Info("api token created", "token_id", tok.ID, "role", role, "by", actorFromRequest(r))
+	respondJSON(w, http.StatusCreated, map[string]any{
+		"token":      raw,
+		"token_type": "Bearer",
+		"id":         tok.ID,
+		"name":       tok.Name,
+		"prefix":     tok.Prefix,
+		"role":       tok.Role,
+		"expires_at": tok.ExpiresAt,
+		"created_at": tok.CreatedAt,
+	})
+}
+
+// RevokeAPIToken handles DELETE /api/settings/tokens/{id}. Administrators may
+// revoke any token in their organization; other roles only their own.
+func (h *SettingsHandler) RevokeAPIToken(w http.ResponseWriter, r *http.Request) {
+	sess := auth.SessionFromContext(r)
+	if sess == nil {
+		respondJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		return
+	}
+	parts := strings.Split(strings.TrimSuffix(r.URL.Path, "/"), "/")
+	idVal, err := strconv.ParseUint(parts[len(parts)-1], 10, 64)
+	if err != nil || idVal == 0 {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
+		return
+	}
+	query := h.gdb.Where("id = ? AND organization_id = ?", uint(idVal), sess.OrganizationID)
+	if sess.Role != db.RoleAdmin {
+		query = query.Where("user_id = ?", sess.UserID)
+	}
+	var tok db.APIToken
+	if err := query.First(&tok).Error; err != nil {
+		// Same response for missing, foreign-org and other-user tokens so an
+		// id probe cannot reveal what exists elsewhere.
+		respondJSON(w, http.StatusNotFound, map[string]string{"error": "token not found"})
+		return
+	}
+	now := time.Now().UTC()
+	if err := h.gdb.Write(func(tx *gorm.DB) error {
+		res := tx.Model(&db.APIToken{}).
+			Where("id = ? AND revoked_at IS NULL", tok.ID).
+			Update("revoked_at", now)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return nil // already revoked: idempotent, no duplicate audit row
+		}
+		return tx.Create(&db.EnterpriseAuditLog{
+			OrganizationID: sess.OrganizationID,
+			UserID:         sess.UserID,
+			Actor:          "user:" + sess.Username,
+			Action:         "TOKEN_REVOKE",
+			ResourceType:   "api_token",
+			ResourceID:     strconv.FormatUint(uint64(tok.ID), 10),
+			IPAddress:      h.clientIP(r),
+			UserAgent:      r.UserAgent(),
+			Details:        db.JSONDetails(map[string]any{"name": tok.Name, "role": tok.Role, "prefix": tok.Prefix}),
+			CreatedAt:      now,
+		}).Error
+	}); err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "db write failed"})
+		return
+	}
+	h.log.Info("api token revoked", "token_id", tok.ID, "by", actorFromRequest(r))
+	respondJSON(w, http.StatusOK, map[string]any{"status": "revoked", "id": tok.ID})
 }
 
 // ListCustomFeed handles GET /api/settings/custom-feed

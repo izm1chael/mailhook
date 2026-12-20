@@ -1,0 +1,118 @@
+{{- if .Values.backup.enabled }}
+{{- if not .Values.persistence.enabled }}
+{{- fail "backup.enabled requires persistence.enabled: the backup job mounts the /data PVC" }}
+{{- end }}
+{{- /*
+Archives the newest verified SQLite snapshot MailHook produced with VACUUM
+INTO (/data/mailhook-backup-YYYY-MM-DD.db) plus the EML store. The live
+database and its WAL are never copied: copying them from a running process is
+not a consistent backup.
+*/}}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "mailhook.fullname" . }}-backup
+  labels:
+    {{- include "mailhook.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backup
+spec:
+  schedule: {{ .Values.backup.schedule | quote }}
+  suspend: {{ .Values.backup.suspend }}
+  concurrencyPolicy: {{ .Values.backup.concurrencyPolicy }}
+  successfulJobsHistoryLimit: {{ .Values.backup.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.backup.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      backoffLimit: {{ .Values.backup.backoffLimit }}
+      template:
+        metadata:
+          labels:
+            {{- include "mailhook.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: backup
+        spec:
+          restartPolicy: OnFailure
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          {{- /*
+          The data PVC is ReadWriteOnce. Co-locating the job with the MailHook
+          pod lets both mount it on the same node. If you use RWX storage (or a
+          ReadWriteOncePod claim, which this cannot work with), drop this.
+          */}}
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchLabels:
+                      {{- include "mailhook.selectorLabels" . | nindent 22 }}
+                  topologyKey: kubernetes.io/hostname
+          containers:
+            - name: backup
+              image: "{{ .Values.backup.image.repository }}:{{ .Values.backup.image.tag }}"
+              imagePullPolicy: {{ .Values.backup.image.pullPolicy }}
+              command:
+                - /bin/sh
+                - -ec
+              args:
+                - |
+                  set -eu
+                  ts="$(date -u +%Y%m%dT%H%M%SZ)"
+                  base="/backup/${SUB_PATH}"
+                  dest="${base}/${ts}"
+                  mkdir -p "$dest"
+
+                  # Newest snapshot written by MailHook's daily maintenance.
+                  db="$(ls -1t /data/mailhook-backup-*.db 2>/dev/null | head -n 1 || true)"
+                  if [ -z "$db" ]; then
+                    echo "ERROR: no /data/mailhook-backup-*.db found; has MailHook completed a maintenance run?" >&2
+                    exit 1
+                  fi
+                  echo "copying consistent database snapshot ${db}"
+                  cp -p "$db" "$dest/"
+
+                  # EMLs are immutable once written, so a plain copy is fine.
+                  if [ -d /data/emls ]; then
+                    cp -a /data/emls "$dest/emls"
+                  fi
+
+                  # Drop archives older than the retention window.
+                  find "$base" -mindepth 1 -maxdepth 1 -type d -mtime "+${RETENTION_DAYS}" -exec rm -rf {} +
+
+                  echo "backup complete: ${dest}"
+              env:
+                - name: SUB_PATH
+                  value: {{ .Values.backup.destination.subPath | quote }}
+                - name: RETENTION_DAYS
+                  value: {{ .Values.backup.retentionDays | quote }}
+              volumeMounts:
+                - name: data
+                  mountPath: /data
+                  readOnly: true
+                - name: backup
+                  mountPath: /backup
+                - name: tmp
+                  mountPath: /tmp
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              resources:
+                {{- toYaml .Values.backup.resources | nindent 16 }}
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: {{ include "mailhook.dataClaimName" . }}
+                readOnly: true
+            - name: backup
+              persistentVolumeClaim:
+                claimName: {{ include "mailhook.backupClaimName" . }}
+            - name: tmp
+              emptyDir: {}
+{{- end }}

@@ -364,11 +364,7 @@ func safeURL(raw string) string {
 }
 
 func truncateURLLexical(value string) string {
-	runes := []rune(value)
-	if len(runes) <= urlLexicalDetailRunes {
-		return value
-	}
-	return string(runes[:urlLexicalDetailRunes]) + "…"
+	return truncateGraphemes(value, urlLexicalDetailRunes)
 }
 
 func urlLexicalScore(signals []URLLexicalSignal) float64 {

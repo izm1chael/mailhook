@@ -183,6 +183,9 @@ func isHTMLAttachment(att pipeline.Attachment) bool {
 	if strings.HasPrefix(att.ContentType, "text/html") {
 		return true
 	}
+	if att.DetectedType == "text/html" {
+		return true
+	}
 	ext := strings.ToLower(att.Extension)
 	return ext == ".html" || ext == ".htm"
 }

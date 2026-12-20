@@ -9,6 +9,8 @@ import (
 	"sync"
 
 	"github.com/PuerkitoBio/goquery"
+	"github.com/jaytaylor/html2text"
+
 	"github.com/izm1chael/mailhook/config"
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/pipeline"
@@ -79,13 +81,27 @@ func (h *HiddenTextDetect) Scan(ctx context.Context, email *pipeline.Email) pipe
 	}
 	counts := make(map[string]*techniqueInfo)
 
+	// extractText converts an element's inner HTML to normalized text. The
+	// number of conversions is bounded because html2text parses the fragment:
+	// a body with thousands of hidden elements must not multiply that cost.
+	extractions := 0
+	extractText := func(s *goquery.Selection) string {
+		if extractions >= htMaxTextExtractions {
+			return ""
+		}
+		extractions++
+		inner, err := s.Html()
+		if err != nil {
+			return ""
+		}
+		return htExtractText(inner)
+	}
+
 	record := func(technique, text string) {
 		info, ok := counts[technique]
 		if !ok {
 			sample := strings.TrimSpace(text)
-			if len(sample) > 80 {
-				sample = sample[:80]
-			}
+			sample, _ = cutGraphemes(sample, 80)
 			counts[technique] = &techniqueInfo{count: 1, sample: sample}
 		} else {
 			info.count++
@@ -122,9 +138,9 @@ func (h *HiddenTextDetect) Scan(ctx context.Context, email *pipeline.Email) pipe
 			return
 		}
 
-		// s.Text() walks the entire subtree; only pay for it once a hiding
+		// The element's HTML is converted to text only once a hiding
 		// technique has actually matched.
-		text := strings.TrimSpace(s.Text())
+		text := extractText(s)
 		if text == "" {
 			return // no text to hide — not an evasion attempt
 		}
@@ -143,7 +159,7 @@ func (h *HiddenTextDetect) Scan(ctx context.Context, email *pipeline.Email) pipe
 		if size != "0" && size != "1" {
 			return
 		}
-		text := strings.TrimSpace(s.Text())
+		text := extractText(s)
 		if text == "" {
 			return
 		}
@@ -175,6 +191,30 @@ func (h *HiddenTextDetect) Scan(ctx context.Context, email *pipeline.Email) pipe
 		Detail:  detail,
 		Matches: matchData,
 	}
+}
+
+// Bounds for html2text-based text extraction inside one HTML body.
+const (
+	htMaxTextExtractions = 512      // max elements converted per body
+	htMaxExtractBytes    = 64 << 10 // max HTML bytes converted per element
+)
+
+// htExtractText returns the readable text of an HTML fragment on one line.
+// html2text is used instead of goquery's Text() because it inserts whitespace
+// at block boundaries, so hidden words separated by tags cannot be glued into
+// a different token, and its output is deterministic.
+func htExtractText(fragment string) string {
+	if fragment == "" {
+		return ""
+	}
+	if len(fragment) > htMaxExtractBytes {
+		fragment = fragment[:htMaxExtractBytes]
+	}
+	txt, err := html2text.FromString(fragment, html2text.Options{OmitLinks: true})
+	if err != nil {
+		return ""
+	}
+	return strings.Join(strings.Fields(txt), " ")
 }
 
 var (

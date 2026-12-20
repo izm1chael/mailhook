@@ -124,3 +124,29 @@ func TestParseSignalTypes(t *testing.T) {
 		t.Errorf("empty payload = %v, want nil", got)
 	}
 }
+
+func TestVendorFraudDefaultRules(t *testing.T) {
+	doc := DefaultDocument()
+	high, err := EvaluateDocument(doc, "enforce", Input{
+		BaseAction: "pass", BaseVerdict: "CLEAN",
+		Findings: []Finding{{Scanner: "vendorfraud", Verdict: "suspicious", Score: 80,
+			SignalTypes: []string{"vendor_bank_change", "vendor_domain_mismatch"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if high.Action != "quarantine" || high.Verdict != "PHISH" {
+		t.Fatalf("high-risk vendor fraud = %s/%s, want quarantine/PHISH", high.Action, high.Verdict)
+	}
+	single, err := EvaluateDocument(doc, "enforce", Input{
+		BaseAction: "pass", BaseVerdict: "CLEAN",
+		Findings: []Finding{{Scanner: "vendorfraud", Verdict: "suspicious", Score: 35,
+			SignalTypes: []string{"vendor_bank_change"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if single.Action != "quarantine" || single.Verdict != "SUSPICIOUS" {
+		t.Fatalf("bank change alone = %s/%s, want quarantine/SUSPICIOUS", single.Action, single.Verdict)
+	}
+}

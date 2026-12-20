@@ -312,6 +312,23 @@ func readResponseBody(r io.Reader, limit int64) ([]byte, error) {
 	return data, nil
 }
 
+// APIError is a non-2xx Microsoft Graph response. The Error text matches the
+// historical formatted errors, while callers that can degrade (ATO mailbox
+// configuration polling) inspect Status instead of parsing the message.
+type APIError struct {
+	Status  int
+	Code    string
+	Message string
+	Body    string
+}
+
+func (e *APIError) Error() string {
+	if e.Code != "" || e.Message != "" {
+		return fmt.Sprintf("microsoft graph %d %s: %s", e.Status, e.Code, e.Message)
+	}
+	return fmt.Sprintf("microsoft graph HTTP %d: %s", e.Status, e.Body)
+}
+
 func graphError(status int, body []byte) error {
 	var envelope struct {
 		Error struct {
@@ -321,13 +338,13 @@ func graphError(status int, body []byte) error {
 	}
 	_ = json.Unmarshal(body, &envelope)
 	if envelope.Error.Code != "" || envelope.Error.Message != "" {
-		return fmt.Errorf("microsoft graph %d %s: %s", status, envelope.Error.Code, envelope.Error.Message)
+		return &APIError{Status: status, Code: envelope.Error.Code, Message: envelope.Error.Message}
 	}
 	text := strings.TrimSpace(string(body))
 	if len(text) > 300 {
 		text = text[:300]
 	}
-	return fmt.Errorf("microsoft graph HTTP %d: %s", status, text)
+	return &APIError{Status: status, Body: text}
 }
 
 // Test verifies OAuth client credentials without requiring broad directory permissions.
@@ -534,4 +551,186 @@ func (c *Client) EnsureMailFolder(ctx context.Context, mailboxExternalID, displa
 		return "", errors.New("created mail folder response did not contain id")
 	}
 	return created.ID, nil
+}
+
+// Account-takeover (ATO) configuration primitives.
+//
+// Required Microsoft Graph application permissions:
+//   - MailboxSettings.Read  (inbox message rules)
+//   - Mail.Read             (mail folder names and well-known ids)
+//   - SecurityEvents.Read.All (optional security alerts; the caller degrades
+//     gracefully when this permission is absent, the endpoint returns 403)
+//
+// Graph does not expose Exchange transport-level SMTP forwarding
+// (Set-Mailbox -ForwardingSmtpAddress); inbox rules with forwardTo/redirectTo
+// are the observable forwarding path and are collected here. sendAs /
+// sendOnBehalfOf are intentionally not collected: they need
+// Mail.Send/MailboxSettings.ReadWrite and their semantics vary per tenant.
+const (
+	atoMaxGraphPages     = 10
+	atoMaxInboxRules     = 500
+	atoMaxMailFolders    = 1000
+	atoMaxSecurityAlerts = 100
+)
+
+// GraphRecipient is the Graph emailAddress envelope used by rule conditions
+// and actions.
+type GraphRecipient struct {
+	EmailAddress struct {
+		Name    string `json:"name"`
+		Address string `json:"address"`
+	} `json:"emailAddress"`
+}
+
+// Address returns the bare email address of a recipient.
+func (r GraphRecipient) Address() string { return strings.TrimSpace(r.EmailAddress.Address) }
+
+// InboxRule is one Outlook inbox message rule.
+type InboxRule struct {
+	ID              string    `json:"id"`
+	DisplayName     string    `json:"displayName"`
+	Enabled         bool      `json:"isEnabled"`
+	Sequence        int       `json:"sequence"`
+	CreatedDateTime time.Time `json:"createdDateTime"`
+	Conditions      struct {
+		FromAddresses         []GraphRecipient `json:"fromAddresses"`
+		SubjectContains       []string         `json:"subjectContains"`
+		SenderContains        []string         `json:"senderContains"`
+		BodyContains          []string         `json:"bodyContains"`
+		SubjectOrBodyContains []string         `json:"subjectOrBodyContains"`
+	} `json:"conditions"`
+	Actions struct {
+		ForwardTo      []GraphRecipient `json:"forwardTo"`
+		RedirectTo     []GraphRecipient `json:"redirectTo"`
+		MoveToFolder   string           `json:"moveToFolder"`
+		CopyToFolder   string           `json:"copyToFolder"`
+		Delete         bool             `json:"delete"`
+		MarkAsRead     bool             `json:"markAsRead"`
+		MarkImportance string           `json:"markImportance"`
+	} `json:"actions"`
+}
+
+// MailFolder is one mailbox folder with its stable Graph well-known name
+// (inbox, archive, deleteditems, junkemail, rsssubscriptions, ...) when it has
+// one. Rule destinations are folder ids, so this mapping is what lets ATO
+// detection explain where a rule sends mail.
+type MailFolder struct {
+	ID            string `json:"id"`
+	DisplayName   string `json:"displayName"`
+	WellKnownName string `json:"wellKnownName"`
+}
+
+// SecurityAlert is one Microsoft Defender/Entra security alert. UserStates
+// carries the affected account when the alert has one.
+type SecurityAlert struct {
+	ID              string    `json:"id"`
+	Title           string    `json:"title"`
+	Severity        string    `json:"severity"`
+	Category        string    `json:"category"`
+	Status          string    `json:"status"`
+	ServiceSource   string    `json:"serviceSource"`
+	CreatedDateTime time.Time `json:"createdDateTime"`
+	UserStates      []struct {
+		EmailAddress string `json:"emailAddress"`
+	} `json:"userStates"`
+}
+
+// ListInboxRules returns the inbox message rules of one mailbox, bounded to
+// atoMaxInboxRules entries across atoMaxGraphPages pages.
+func (c *Client) ListInboxRules(ctx context.Context, mailboxExternalID string) ([]InboxRule, error) {
+	if strings.TrimSpace(mailboxExternalID) == "" {
+		return nil, errors.New("mailbox external id is required")
+	}
+	endpoint := c.graphURL("users/" + url.PathEscape(mailboxExternalID) + "/mailFolders/inbox/messageRules?$top=100")
+	rules := make([]InboxRule, 0, 16)
+	for page := 0; page < atoMaxGraphPages && endpoint != ""; page++ {
+		_, body, err := c.do(ctx, http.MethodGet, endpoint, nil, "application/json")
+		if err != nil {
+			return nil, err
+		}
+		var out struct {
+			Value    []InboxRule `json:"value"`
+			NextLink string      `json:"@odata.nextLink"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil {
+			return nil, fmt.Errorf("decode graph inbox rules: %w", err)
+		}
+		rules = append(rules, out.Value...)
+		if len(rules) >= atoMaxInboxRules {
+			return rules[:atoMaxInboxRules], nil
+		}
+		endpoint = ""
+		if out.NextLink != "" {
+			if endpoint, err = c.validateCursor(out.NextLink); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return rules, nil
+}
+
+// ListMailFolders returns the top-level folders of one mailbox, bounded to
+// atoMaxMailFolders entries. Only id/displayName/wellKnownName are requested.
+func (c *Client) ListMailFolders(ctx context.Context, mailboxExternalID string) ([]MailFolder, error) {
+	if strings.TrimSpace(mailboxExternalID) == "" {
+		return nil, errors.New("mailbox external id is required")
+	}
+	endpoint := c.graphURL("users/" + url.PathEscape(mailboxExternalID) + "/mailFolders?$top=100&$select=id,displayName,wellKnownName")
+	folders := make([]MailFolder, 0, 16)
+	for page := 0; page < atoMaxGraphPages && endpoint != ""; page++ {
+		_, body, err := c.do(ctx, http.MethodGet, endpoint, nil, "application/json")
+		if err != nil {
+			return nil, err
+		}
+		var out struct {
+			Value    []MailFolder `json:"value"`
+			NextLink string       `json:"@odata.nextLink"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil {
+			return nil, fmt.Errorf("decode graph mail folders: %w", err)
+		}
+		folders = append(folders, out.Value...)
+		if len(folders) >= atoMaxMailFolders {
+			return folders[:atoMaxMailFolders], nil
+		}
+		endpoint = ""
+		if out.NextLink != "" {
+			if endpoint, err = c.validateCursor(out.NextLink); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return folders, nil
+}
+
+// ListSecurityAlerts returns tenant security alerts created since the given
+// time, newest first, bounded to atoMaxSecurityAlerts. Alerts are tenant-wide,
+// so callers fetch them once per connector and match UserStates to a mailbox.
+// A 403 (SecurityEvents.Read.All not granted) is returned as *APIError so the
+// caller can degrade instead of aborting the poll.
+func (c *Client) ListSecurityAlerts(ctx context.Context, since time.Time, top int) ([]SecurityAlert, error) {
+	if top <= 0 || top > atoMaxSecurityAlerts {
+		top = 25
+	}
+	query := url.Values{}
+	query.Set("$top", strconv.Itoa(top))
+	query.Set("$select", "id,title,severity,category,status,serviceSource,createdDateTime,userStates")
+	if !since.IsZero() {
+		query.Set("$filter", "createdDateTime ge "+since.UTC().Format(time.RFC3339))
+	}
+	endpoint := c.graphURL("security/alerts_v2?" + query.Encode())
+	_, body, err := c.do(ctx, http.MethodGet, endpoint, nil, "application/json")
+	if err != nil {
+		return nil, err
+	}
+	var out struct {
+		Value []SecurityAlert `json:"value"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("decode graph security alerts: %w", err)
+	}
+	if len(out.Value) > atoMaxSecurityAlerts {
+		out.Value = out.Value[:atoMaxSecurityAlerts]
+	}
+	return out.Value, nil
 }

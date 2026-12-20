@@ -105,6 +105,25 @@ type Config struct {
 	MISPFeeds  string
 	MISPAPIKey string
 
+	// MISP publishing (outbound). An empty MISP publish URL disables sharing.
+	// The publish API key falls back to MISPAPIKey when unset. Distribution is
+	// the MISP sharing scope (0-5), ThreatLevel 1-4, and Verdicts is the
+	// allowlist of verdicts worth sharing. RedactSubject keeps the subject out
+	// of the event; IncludeSender shares the sender address instead of only its
+	// domain. Published marks newly created events as published, and
+	// InsecureTLS accepts self-signed MISP certificates.
+	MISPPublishURL           string
+	MISPPublishAPIKey        string
+	MISPPublishEventID       string
+	MISPPublishDistribution  int
+	MISPPublishThreatLevel   int
+	MISPPublishTLP           string
+	MISPPublishVerdicts      []string
+	MISPPublishRedactSubject bool
+	MISPPublishIncludeSender bool
+	MISPPublishInsecureTLS   bool
+	MISPPublishPublished     bool
+
 	// Verdict thresholds
 	SpamScore   float64
 	RejectScore float64
@@ -116,9 +135,12 @@ type Config struct {
 	MetricsAllowedCIDRs []string
 
 	// Storage
-	DataDir                    string
-	FeedsCacheDir              string
-	DBPath                     string
+	DataDir       string
+	FeedsCacheDir string
+	DBPath        string
+	// ReportFolder is the IMAP folder watched for abuse reports. Empty
+	// disables the report watcher.
+	ReportFolder               string
 	RetentionDays              int
 	EMLCleanRetain             bool // store EMLs for clean mail
 	EMLQuarantineRetentionDays int  // longer retention for quarantined items
@@ -171,6 +193,17 @@ type Config struct {
 	URLUnshortenRateLimit     int // requests/second
 	URLUnshortenRateBurst     int // token bucket burst size
 
+	// URL Page Analysis fetches the landing pages behind a bounded subset of
+	// message URLs and inspects their HTML for credential-phishing structure.
+	// It is opt-in because it performs outbound network requests.
+	// AllowPrivateHosts exempts specific hosts from the SSRF guard for tests
+	// and self-hosted intranet pages.
+	PageAnalysisEnabled           bool
+	PageAnalysisMaxURLs           int
+	PageAnalysisTimeout           time.Duration
+	PageAnalysisMaxBytes          int64
+	PageAnalysisAllowPrivateHosts []string
+
 	// NRD Detection
 	NRDEnabled       bool
 	NRDMaxAgeDays    int
@@ -194,10 +227,14 @@ type Config struct {
 	URLHeuristicsEnabled bool
 	HeaderAnomalyEnabled bool
 
-	// ONNX AI scanner (only active with -tags ai)
+	// ONNX AI scanner (only active with -tags ai). PlattA/PlattB are the
+	// Platt-scaling parameters applied to raw model scores; 1/0 is the
+	// identity.
 	ONNXModelsDir     string
 	ONNXBERTThreshold float64
 	ONNXDGAThreshold  float64
+	ONNXPlattA        float64
+	ONNXPlattB        float64
 
 	// Enterprise provider connectors. Microsoft 365 is seeded from environment
 	// variables for the first corporate pilot; credentials are then encrypted in DB.
@@ -226,6 +263,37 @@ type Config struct {
 	GooglePushServiceAccount      string
 	GoogleMailboxes               []string
 	GoogleInitialLookback         time.Duration
+
+	// Account-takeover (ATO) detection polls provider mailbox configuration
+	// and correlates findings with PHISH/SUSPICIOUS verdicts. SecurityAlerts
+	// additionally reads Microsoft Graph security alerts, which needs the
+	// SecurityEvents.Read.All permission.
+	ATOEnabled           bool
+	ATOInterval          time.Duration
+	ATOCorrelationWindow time.Duration
+	ATOSecurityAlerts    bool
+
+	// Enterprise SSO (OIDC) and WebAuthn/passkey login. Both are opt-in.
+	// OIDCRedirectURL defaults to PublicBaseURL + /auth/oidc/callback.
+	OIDCEnabled         bool
+	OIDCIssuerURL       string
+	OIDCClientID        string
+	OIDCClientSecret    string
+	OIDCRedirectURL     string
+	OIDCScopes          []string
+	OIDCDefaultRole     string
+	OIDCAllowedDomains  []string
+	OIDCAllowedGroups   []string
+	OIDCAutoCreateUsers bool
+	OIDCGroupRoleClaim  string
+	// OIDCRoleMap maps IdP group name to MailHook role, parsed from
+	// MAILHOOK_OIDC_ROLE_MAP ("group=admin,group2=analyst").
+	OIDCRoleMap map[string]string
+
+	WebAuthnEnabled       bool
+	WebAuthnRPID          string
+	WebAuthnRPOrigins     []string
+	WebAuthnRPDisplayName string
 
 	// Enterprise identity and detection tuning.
 	ProtectedDomains []string // domains attackers may impersonate
@@ -328,6 +396,7 @@ func Load() (*Config, error) {
 	}
 
 	cfg.PublicBaseURL = strings.TrimRight(getEnv("MAILHOOK_PUBLIC_BASE_URL", ""), "/")
+	cfg.ReportFolder = strings.TrimSpace(getEnv("MAILHOOK_REPORT_FOLDER", ""))
 	for _, host := range strings.Split(getEnv("MAILHOOK_NTFY_ALLOWED_PRIVATE_HOSTS", ""), ",") {
 		if host = strings.TrimSpace(host); host != "" {
 			cfg.NtfyAllowedPrivateHosts = append(cfg.NtfyAllowedPrivateHosts, host)
@@ -456,6 +525,78 @@ func Load() (*Config, error) {
 	if cfg.GoogleInitialLookback, parseErr = getEnvDuration("MAILHOOK_GOOGLE_INITIAL_LOOKBACK", 15*time.Minute); parseErr != nil {
 		return nil, parseErr
 	}
+	if cfg.ATOEnabled, parseErr = getEnvBool("MAILHOOK_ATO_ENABLED", true); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.ATOInterval, parseErr = getEnvDuration("MAILHOOK_ATO_INTERVAL", 15*time.Minute); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.ATOCorrelationWindow, parseErr = getEnvDuration("MAILHOOK_ATO_CORRELATION_WINDOW", 24*time.Hour); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.ATOSecurityAlerts, parseErr = getEnvBool("MAILHOOK_ATO_SECURITY_ALERTS", false); parseErr != nil {
+		return nil, parseErr
+	}
+
+	// Enterprise SSO (OIDC). The redirect URL defaults to the public origin so
+	// a reverse-proxy deployment only has to set MAILHOOK_PUBLIC_BASE_URL.
+	if cfg.OIDCEnabled, parseErr = getEnvBool("MAILHOOK_OIDC_ENABLED", false); parseErr != nil {
+		return nil, parseErr
+	}
+	cfg.OIDCIssuerURL = strings.TrimRight(strings.TrimSpace(getEnv("MAILHOOK_OIDC_ISSUER_URL", "")), "/")
+	cfg.OIDCClientID = strings.TrimSpace(getEnv("MAILHOOK_OIDC_CLIENT_ID", ""))
+	cfg.OIDCClientSecret = getEnv("MAILHOOK_OIDC_CLIENT_SECRET", "")
+	cfg.OIDCRedirectURL = strings.TrimSpace(getEnv("MAILHOOK_OIDC_REDIRECT_URL", ""))
+	if cfg.OIDCRedirectURL == "" && cfg.PublicBaseURL != "" {
+		cfg.OIDCRedirectURL = cfg.PublicBaseURL + "/auth/oidc/callback"
+	}
+	for _, scope := range strings.FieldsFunc(getEnv("MAILHOOK_OIDC_SCOPES", "openid email profile"), func(r rune) bool { return r == ' ' || r == ',' }) {
+		if scope = strings.TrimSpace(scope); scope != "" {
+			cfg.OIDCScopes = append(cfg.OIDCScopes, scope)
+		}
+	}
+	cfg.OIDCDefaultRole = strings.ToLower(strings.TrimSpace(getEnv("MAILHOOK_OIDC_DEFAULT_ROLE", "viewer")))
+	for _, domain := range strings.Split(getEnv("MAILHOOK_OIDC_ALLOWED_DOMAINS", ""), ",") {
+		if domain = strings.TrimSpace(strings.ToLower(domain)); domain != "" {
+			cfg.OIDCAllowedDomains = append(cfg.OIDCAllowedDomains, domain)
+		}
+	}
+	for _, group := range strings.Split(getEnv("MAILHOOK_OIDC_ALLOWED_GROUPS", ""), ",") {
+		if group = strings.TrimSpace(group); group != "" {
+			cfg.OIDCAllowedGroups = append(cfg.OIDCAllowedGroups, group)
+		}
+	}
+	if cfg.OIDCAutoCreateUsers, parseErr = getEnvBool("MAILHOOK_OIDC_AUTO_CREATE_USERS", true); parseErr != nil {
+		return nil, parseErr
+	}
+	cfg.OIDCGroupRoleClaim = strings.TrimSpace(getEnv("MAILHOOK_OIDC_GROUP_ROLE_CLAIM", ""))
+	roleMap, roleMapErr := parseOIDCRoleMap(getEnv("MAILHOOK_OIDC_ROLE_MAP", ""))
+	if roleMapErr != nil && cfg.OIDCEnabled {
+		return nil, roleMapErr
+	}
+	cfg.OIDCRoleMap = roleMap
+
+	// WebAuthn/passkeys. RP ID and origins derive from the public origin when
+	// not set explicitly; the RP ID is the origin's hostname (no port).
+	if cfg.WebAuthnEnabled, parseErr = getEnvBool("MAILHOOK_WEBAUTHN_ENABLED", false); parseErr != nil {
+		return nil, parseErr
+	}
+	cfg.WebAuthnRPID = strings.TrimSpace(getEnv("MAILHOOK_WEBAUTHN_RP_ID", ""))
+	cfg.WebAuthnRPDisplayName = strings.TrimSpace(getEnv("MAILHOOK_WEBAUTHN_RP_DISPLAY_NAME", "MailHook"))
+	for _, origin := range strings.Split(getEnv("MAILHOOK_WEBAUTHN_RP_ORIGINS", ""), ",") {
+		if origin = strings.TrimSpace(origin); origin != "" {
+			cfg.WebAuthnRPOrigins = append(cfg.WebAuthnRPOrigins, origin)
+		}
+	}
+	if base, err := url.Parse(cfg.PublicBaseURL); err == nil && base.Hostname() != "" {
+		if cfg.WebAuthnRPID == "" {
+			cfg.WebAuthnRPID = base.Hostname()
+		}
+		if len(cfg.WebAuthnRPOrigins) == 0 {
+			cfg.WebAuthnRPOrigins = []string{cfg.PublicBaseURL}
+		}
+	}
+
 	cfg.DBEncryptionKey = getEnv("MAILHOOK_DB_ENCRYPTION_KEY", "")
 	cfg.DBEncryptionKeyID = getEnv("MAILHOOK_DB_ENCRYPTION_KEY_ID", "")
 	cfg.DBEncryptionPreviousKeys = getEnv("MAILHOOK_DB_ENCRYPTION_PREVIOUS_KEYS", "")
@@ -474,6 +615,25 @@ func Load() (*Config, error) {
 	}
 	if cfg.URLUnshortenRateBurst, parseErr = getEnvInt("MAILHOOK_URLUNSHORTEN_RATE_BURST", 5); parseErr != nil {
 		return nil, parseErr
+	}
+	// Page analysis is off by default: it makes outbound requests to URLs an
+	// attacker controls the selection of, so operators opt in explicitly.
+	if cfg.PageAnalysisEnabled, parseErr = getEnvBool("MAILHOOK_PAGE_ANALYSIS_ENABLED", false); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.PageAnalysisMaxURLs, parseErr = getEnvInt("MAILHOOK_PAGE_ANALYSIS_MAX_URLS", 3); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.PageAnalysisTimeout, parseErr = getEnvDuration("MAILHOOK_PAGE_ANALYSIS_TIMEOUT", 5*time.Second); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.PageAnalysisMaxBytes, parseErr = getEnvInt64("MAILHOOK_PAGE_ANALYSIS_MAX_BYTES", 2<<20); parseErr != nil {
+		return nil, parseErr
+	}
+	for _, host := range strings.Split(getEnv("MAILHOOK_PAGE_ANALYSIS_ALLOW_PRIVATE_HOSTS", ""), ",") {
+		if host = strings.TrimSpace(host); host != "" {
+			cfg.PageAnalysisAllowPrivateHosts = append(cfg.PageAnalysisAllowPrivateHosts, host)
+		}
 	}
 	if cfg.NRDEnabled, parseErr = getEnvBool("MAILHOOK_NRD_ENABLED", true); parseErr != nil {
 		return nil, parseErr
@@ -533,6 +693,36 @@ func Load() (*Config, error) {
 	cfg.MISPFeeds = getEnv("MAILHOOK_MISP_FEEDS", "")
 	cfg.MISPAPIKey = getEnv("MAILHOOK_MISP_API_KEY", "")
 
+	// Outbound MISP sharing is opt-in through MAILHOOK_MISP_PUBLISH_URL. The
+	// publish key falls back to the feed key so one MISP credential is enough.
+	cfg.MISPPublishURL = strings.TrimRight(strings.TrimSpace(getEnv("MAILHOOK_MISP_PUBLISH_URL", "")), "/")
+	cfg.MISPPublishAPIKey = getEnv("MAILHOOK_MISP_PUBLISH_API_KEY", cfg.MISPAPIKey)
+	cfg.MISPPublishEventID = strings.TrimSpace(getEnv("MAILHOOK_MISP_PUBLISH_EVENT_ID", ""))
+	if cfg.MISPPublishDistribution, parseErr = getEnvInt("MAILHOOK_MISP_PUBLISH_DISTRIBUTION", 0); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.MISPPublishThreatLevel, parseErr = getEnvInt("MAILHOOK_MISP_PUBLISH_THREAT_LEVEL", 2); parseErr != nil {
+		return nil, parseErr
+	}
+	cfg.MISPPublishTLP = strings.TrimSpace(getEnv("MAILHOOK_MISP_PUBLISH_TLP", "tlp:amber"))
+	for _, verdict := range strings.Split(getEnv("MAILHOOK_MISP_PUBLISH_VERDICTS", "MALWARE,PHISH,SUSPICIOUS"), ",") {
+		if verdict = strings.ToUpper(strings.TrimSpace(verdict)); verdict != "" {
+			cfg.MISPPublishVerdicts = append(cfg.MISPPublishVerdicts, verdict)
+		}
+	}
+	if cfg.MISPPublishRedactSubject, parseErr = getEnvBool("MAILHOOK_MISP_PUBLISH_REDACT_SUBJECT", true); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.MISPPublishIncludeSender, parseErr = getEnvBool("MAILHOOK_MISP_PUBLISH_SENDER", false); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.MISPPublishInsecureTLS, parseErr = getEnvBool("MAILHOOK_MISP_PUBLISH_INSECURE_TLS", false); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.MISPPublishPublished, parseErr = getEnvBool("MAILHOOK_MISP_PUBLISH_PUBLISHED", false); parseErr != nil {
+		return nil, parseErr
+	}
+
 	cfg.SandboxURL = strings.TrimRight(strings.TrimSpace(getEnv("MAILHOOK_SANDBOX_URL", "")), "/")
 	cfg.SandboxAPIKey = getEnv("MAILHOOK_SANDBOX_API_KEY", "")
 	cfg.SandboxAPIKeyHeader = getEnv("MAILHOOK_SANDBOX_API_KEY_HEADER", "Authorization")
@@ -568,6 +758,12 @@ func Load() (*Config, error) {
 		return nil, parseErr
 	}
 	if cfg.ONNXDGAThreshold, parseErr = getEnvFloat("MAILHOOK_ONNX_DGA_THRESHOLD", 0.80); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.ONNXPlattA, parseErr = getEnvFloat("MAILHOOK_ONNX_PLATT_A", 1); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.ONNXPlattB, parseErr = getEnvFloat("MAILHOOK_ONNX_PLATT_B", 0); parseErr != nil {
 		return nil, parseErr
 	}
 
@@ -732,8 +928,8 @@ func (c *Config) validate() error {
 	if c.AdminPasswordBcrypt == "" {
 		return fmt.Errorf("MAILHOOK_ADMIN_PASSWORD_BCRYPT is required")
 	}
-	if _, err := bcrypt.Cost([]byte(c.AdminPasswordBcrypt)); err != nil {
-		return fmt.Errorf("MAILHOOK_ADMIN_PASSWORD_BCRYPT is not a valid bcrypt hash: %w", err)
+	if !validAdminPasswordHash(c.AdminPasswordBcrypt) {
+		return fmt.Errorf("MAILHOOK_ADMIN_PASSWORD_BCRYPT is not a valid bcrypt or Argon2id hash")
 	}
 
 	if c.SpamScore >= c.RejectScore {
@@ -742,6 +938,12 @@ func (c *Config) validate() error {
 	}
 	if c.BECScoreThreshold <= 0 || c.BECScoreThreshold > 100 {
 		return fmt.Errorf("MAILHOOK_BEC_SCORE_THRESHOLD must be greater than zero and at most 100")
+	}
+	if c.ATOInterval <= 0 {
+		return fmt.Errorf("MAILHOOK_ATO_INTERVAL must be greater than zero")
+	}
+	if c.ATOCorrelationWindow <= 0 {
+		return fmt.Errorf("MAILHOOK_ATO_CORRELATION_WINDOW must be greater than zero")
 	}
 
 	// A negative retention turns the purge cutoff into the future, which would
@@ -776,6 +978,36 @@ func (c *Config) validate() error {
 	}
 	if c.SafeBrowsingTimeout <= 0 {
 		return fmt.Errorf("MAILHOOK_SAFEBROWSING_TIMEOUT must be greater than zero")
+	}
+
+	// MISP publish settings are validated even when publishing is disabled so
+	// a bad value fails at startup rather than at the first shared verdict.
+	if c.MISPPublishDistribution < 0 || c.MISPPublishDistribution > 5 {
+		return fmt.Errorf("MAILHOOK_MISP_PUBLISH_DISTRIBUTION must be between 0 and 5")
+	}
+	if c.MISPPublishThreatLevel < 1 || c.MISPPublishThreatLevel > 4 {
+		return fmt.Errorf("MAILHOOK_MISP_PUBLISH_THREAT_LEVEL must be between 1 and 4")
+	}
+	if c.MISPPublishURL != "" {
+		u, err := url.Parse(c.MISPPublishURL)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return fmt.Errorf("MAILHOOK_MISP_PUBLISH_URL must be an absolute http(s) URL")
+		}
+		if len(c.MISPPublishVerdicts) == 0 {
+			return fmt.Errorf("MAILHOOK_MISP_PUBLISH_VERDICTS must list at least one verdict")
+		}
+	}
+
+	// Page analysis settings are validated even when disabled so a typo in a
+	// duration or size fails at startup instead of at the first fetched page.
+	if c.PageAnalysisMaxURLs < 1 {
+		return fmt.Errorf("MAILHOOK_PAGE_ANALYSIS_MAX_URLS must be at least 1")
+	}
+	if c.PageAnalysisTimeout <= 0 {
+		return fmt.Errorf("MAILHOOK_PAGE_ANALYSIS_TIMEOUT must be greater than zero")
+	}
+	if c.PageAnalysisMaxBytes <= 0 {
+		return fmt.Errorf("MAILHOOK_PAGE_ANALYSIS_MAX_BYTES must be greater than zero")
 	}
 
 	// Sandbox settings are validated even when disabled so a typo in a
@@ -879,7 +1111,85 @@ func (c *Config) validate() error {
 		}
 	}
 
+	if c.OIDCEnabled {
+		issuer, err := url.Parse(c.OIDCIssuerURL)
+		if err != nil || issuer.Scheme != "https" || issuer.Host == "" || issuer.User != nil {
+			return fmt.Errorf("MAILHOOK_OIDC_ISSUER_URL must be an absolute https URL")
+		}
+		if c.OIDCClientID == "" || c.OIDCClientSecret == "" {
+			return fmt.Errorf("OIDC requires MAILHOOK_OIDC_CLIENT_ID and MAILHOOK_OIDC_CLIENT_SECRET")
+		}
+		redirect, err := url.Parse(c.OIDCRedirectURL)
+		if err != nil || !redirect.IsAbs() || redirect.Host == "" || (redirect.Scheme != "https" && redirect.Scheme != "http") {
+			return fmt.Errorf("MAILHOOK_OIDC_REDIRECT_URL must be an absolute http(s) URL (set MAILHOOK_PUBLIC_BASE_URL to derive it)")
+		}
+		if !validRoleName(c.OIDCDefaultRole) {
+			return fmt.Errorf("MAILHOOK_OIDC_DEFAULT_ROLE %q must be one of admin, analyst, auditor, viewer", c.OIDCDefaultRole)
+		}
+		for group, role := range c.OIDCRoleMap {
+			if group == "" || !validRoleName(role) {
+				return fmt.Errorf("MAILHOOK_OIDC_ROLE_MAP entry %q=%q must map a non-empty group to admin, analyst, auditor or viewer", group, role)
+			}
+		}
+		if len(c.OIDCScopes) == 0 || !slicesContains(c.OIDCScopes, "openid") {
+			return fmt.Errorf("MAILHOOK_OIDC_SCOPES must include openid")
+		}
+	}
+
+	if c.WebAuthnEnabled {
+		if c.WebAuthnRPID == "" {
+			return fmt.Errorf("MAILHOOK_WEBAUTHN_RP_ID is required (set MAILHOOK_PUBLIC_BASE_URL to derive it)")
+		}
+		if len(c.WebAuthnRPOrigins) == 0 {
+			return fmt.Errorf("MAILHOOK_WEBAUTHN_RP_ORIGINS is required (set MAILHOOK_PUBLIC_BASE_URL to derive it)")
+		}
+		for _, origin := range c.WebAuthnRPOrigins {
+			u, err := url.Parse(origin)
+			if err != nil || !u.IsAbs() || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || u.Path != "" && u.Path != "/" {
+				return fmt.Errorf("MAILHOOK_WEBAUTHN_RP_ORIGINS entry %q must be an absolute http(s) origin", origin)
+			}
+		}
+	}
+
 	return nil
+}
+
+// validRoleName mirrors db.ValidRole for startup validation without making the
+// config package depend on the database layer.
+func validRoleName(role string) bool {
+	switch role {
+	case "admin", "analyst", "auditor", "viewer":
+		return true
+	}
+	return false
+}
+
+func slicesContains(values []string, want string) bool {
+	for _, v := range values {
+		if v == want {
+			return true
+		}
+	}
+	return false
+}
+
+// parseOIDCRoleMap parses "group=admin,group2=analyst" into a map.
+func parseOIDCRoleMap(raw string) (map[string]string, error) {
+	out := make(map[string]string)
+	for _, item := range strings.Split(raw, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		group, role, ok := strings.Cut(item, "=")
+		group = strings.TrimSpace(group)
+		role = strings.ToLower(strings.TrimSpace(role))
+		if !ok || group == "" || role == "" {
+			return nil, fmt.Errorf("MAILHOOK_OIDC_ROLE_MAP entry %q must be group=role", item)
+		}
+		out[group] = role
+	}
+	return out, nil
 }
 
 // EncryptionKeyring parses the active and previous database encryption keys.
@@ -1041,4 +1351,15 @@ func (c *Config) SetAdminPasswordBcrypt(v string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.AdminPasswordBcrypt = v
+}
+
+// validAdminPasswordHash accepts a legacy bcrypt hash or a modern Argon2id PHC
+// string for MAILHOOK_ADMIN_PASSWORD_BCRYPT (the environment variable name is
+// historic; the value may be either scheme).
+func validAdminPasswordHash(hash string) bool {
+	if strings.HasPrefix(hash, "$argon2id$") {
+		return true
+	}
+	_, err := bcrypt.Cost([]byte(hash))
+	return err == nil
 }

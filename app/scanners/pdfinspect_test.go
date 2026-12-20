@@ -114,6 +114,24 @@ endstream endobj`))
 	}
 }
 
+// TestPDFAttachmentUsesSniffedType verifies an attachment whose extension and
+// Content-Type lie is still dispatched to the PDF scanner from its sniffed type.
+func TestPDFAttachmentUsesSniffedType(t *testing.T) {
+	att := pipeline.Attachment{
+		Filename:     "invoice.txt",
+		Extension:    ".txt",
+		ContentType:  "text/plain",
+		DetectedType: "application/pdf",
+		Raw:          pdfTestDoc("/OpenAction 2 0 R"),
+	}
+	if !pdfAttachment(att) {
+		t.Fatal("pdfAttachment = false for sniffed application/pdf")
+	}
+	if pdfAttachment(pipeline.Attachment{Extension: ".txt", ContentType: "text/plain", Raw: []byte("hello")}) {
+		t.Fatal("pdfAttachment = true for non-PDF content")
+	}
+}
+
 func TestPDFInspectMalformedInputsDoNotPanic(t *testing.T) {
 	cases := [][]byte{
 		nil,

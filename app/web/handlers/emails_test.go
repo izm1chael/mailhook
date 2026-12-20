@@ -16,7 +16,10 @@ import (
 	"time"
 
 	"github.com/izm1chael/mailhook/db"
+	"github.com/izm1chael/mailhook/policy"
 	"github.com/izm1chael/mailhook/storage"
+	"github.com/izm1chael/mailhook/web"
+	"gorm.io/datatypes"
 )
 
 // newTestDB opens a fully migrated temporary SQLite database.
@@ -279,5 +282,245 @@ func TestGetScanIncludesMailboxAddress(t *testing.T) {
 	}
 	if resp.ID != scan.ID || resp.MailboxAddress != mailbox.Address {
 		t.Errorf("got id=%d mailbox=%q, want id=%d mailbox=%q", resp.ID, resp.MailboxAddress, scan.ID, mailbox.Address)
+	}
+}
+
+// getScanEvidence calls GetScan and decodes the evidence DTO.
+func getScanEvidence(t *testing.T, h *EmailsHandler, id uint, query string) *ScanEvidence {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/scans/%d%s", id, query), nil)
+	rec := httptest.NewRecorder()
+	h.GetScan(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	var resp struct {
+		db.Scan
+		Evidence *ScanEvidence `json:"Evidence"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	return resp.Evidence
+}
+
+func mustJSON(t *testing.T, v any) datatypes.JSON {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal fixture: %v", err)
+	}
+	return datatypes.JSON(raw)
+}
+
+func TestGetScanReturnsEvidenceDTO(t *testing.T) {
+	gdb := newTestDB(t)
+	scan := createScan(t, gdb, &db.Scan{
+		AccountName: "alice@example.com",
+		SPFResult:   "fail", DKIMResult: "pass", DMARCResult: "fail",
+		Verdict: db.VerdictPhish, RiskScore: 42, Confidence: 0.9,
+		DetectionSignals: mustJSON(t, []policy.DetectionSignal{
+			{Type: "phishing_url", Source: "urlcheck", Severity: "high", Score: 22, Detail: "feed match"},
+			{Type: "spam_score", Source: "rspamd", Severity: "medium", Score: 8, Detail: "score 8"},
+			{Type: "auth_fail", Source: "urlcheck", Severity: "critical", Score: 10, Detail: "bad"},
+		}),
+		PolicyMatches: mustJSON(t, []policy.PolicyMatch{
+			{RuleID: "r1", RuleName: "Block phishing", Action: "quarantine", Verdict: db.VerdictPhish, Mode: "enforce"},
+		}),
+		URLHits: mustJSON(t, []db.URLHit{
+			{URL: "https://evil.example/x", Domain: "evil.example", Feed: "urlhaus", ThreatType: "malware"},
+		}),
+		Attachments: mustJSON(t, []db.AttachmentInfo{
+			{Filename: "invoice.pdf", Extension: "pdf", ContentType: "application/pdf", SizeBytes: 2048, SHA256: strings.Repeat("a", 64), IsDangerous: true, ClamAVResult: "VIRUS:test", YARAMatches: []string{"pdf_js"}},
+		}),
+		IPReputation:     mustJSON(t, db.IPReputationResult{IP: "203.0.113.9", AbuseScore: 80, TotalReports: 12, CountryCode: "RU", ISP: "Evil ISP", Source: "api"}),
+		YARAMatches:      datatypes.JSON(`["rule_one"]`),
+		ScannedURLs:      datatypes.JSON(`["https://a.example","https://b.example"]`),
+		DMARCReportCount: 2,
+	})
+
+	h := NewEmailsHandler(gdb, nil)
+	ev := getScanEvidence(t, h, scan.ID, "")
+	if ev == nil {
+		t.Fatal("Evidence is nil")
+	}
+	if ev.SignalTotal != 3 {
+		t.Errorf("SignalTotal = %d, want 3", ev.SignalTotal)
+	}
+	if len(ev.Signals) != 2 {
+		t.Fatalf("got %d signal groups, want 2 (one per source)", len(ev.Signals))
+	}
+	// Groups are ordered by score: urlcheck (32) before rspamd (8).
+	if ev.Signals[0].Source != "urlcheck" || ev.Signals[0].Count != 2 || ev.Signals[0].Score != 32 {
+		t.Errorf("first group = %+v, want urlcheck count=2 score=32", ev.Signals[0])
+	}
+	if ev.Signals[1].Source != "rspamd" {
+		t.Errorf("second group source = %q, want rspamd", ev.Signals[1].Source)
+	}
+	if len(ev.SeverityCounts) == 0 || ev.SeverityCounts[0].Severity != "critical" {
+		t.Errorf("severity counts = %+v, want critical first", ev.SeverityCounts)
+	}
+	if len(ev.PolicyMatches) != 1 || ev.PolicyMatches[0].RuleName != "Block phishing" || ev.PolicyMatches[0].Action != "quarantine" || ev.PolicyTotal != 1 {
+		t.Errorf("policy matches = %+v total=%d", ev.PolicyMatches, ev.PolicyTotal)
+	}
+	if len(ev.Auth) != 3 || ev.Auth[0].Mechanism != "SPF" || ev.Auth[0].Severity != "fail" {
+		t.Errorf("auth = %+v, want SPF fail, DKIM pass, DMARC fail", ev.Auth)
+	}
+	if len(ev.URLHits) != 1 || ev.URLHits[0].Feed != "urlhaus" {
+		t.Errorf("url hits = %+v", ev.URLHits)
+	}
+	if len(ev.Attachments) != 1 || ev.Attachments[0].SizeLabel != "2.0 KB" || ev.Attachments[0].YARA != "pdf_js" {
+		t.Errorf("attachments = %+v", ev.Attachments)
+	}
+	if ev.IPReputation == nil || ev.IPReputation.AbuseScore != 80 {
+		t.Errorf("ip reputation = %+v", ev.IPReputation)
+	}
+	if ev.ScannedURLsTotal != 2 || len(ev.ScannedURLs) != 2 {
+		t.Errorf("scanned urls = %v total=%d", ev.ScannedURLs, ev.ScannedURLsTotal)
+	}
+	if ev.DMARCReportCount != 2 {
+		t.Errorf("DMARCReportCount = %d, want 2", ev.DMARCReportCount)
+	}
+}
+
+func TestGetScanEvidenceBoundsAndOptOut(t *testing.T) {
+	gdb := newTestDB(t)
+	signals := make([]policy.DetectionSignal, 0, 60)
+	for i := 0; i < 60; i++ {
+		signals = append(signals, policy.DetectionSignal{
+			Type: fmt.Sprintf("signal_%d", i), Source: "bulk", Severity: "info",
+			Score: 1, Detail: strings.Repeat("x", evidenceMaxDetail+100),
+		})
+	}
+	urlHits := make([]db.URLHit, 0, 40)
+	for i := 0; i < 40; i++ {
+		urlHits = append(urlHits, db.URLHit{URL: "https://h" + fmt.Sprint(i) + ".example/" + strings.Repeat("u", evidenceMaxString+100)})
+	}
+	attachments := make([]db.AttachmentInfo, 0, 30)
+	for i := 0; i < 30; i++ {
+		attachments = append(attachments, db.AttachmentInfo{Filename: strings.Repeat("f", evidenceMaxString+20), SHA256: fmt.Sprintf("%064d", i)})
+	}
+	scan := createScan(t, gdb, &db.Scan{
+		AccountName:      "alice@example.com",
+		DetectionSignals: mustJSON(t, signals),
+		URLHits:          mustJSON(t, urlHits),
+		Attachments:      mustJSON(t, attachments),
+	})
+
+	h := NewEmailsHandler(gdb, nil)
+	ev := getScanEvidence(t, h, scan.ID, "")
+	if ev == nil {
+		t.Fatal("Evidence is nil")
+	}
+	if len(ev.Signals) != 1 || !ev.Signals[0].Truncated || !ev.SignalsTruncated {
+		t.Fatalf("groups = %+v truncated=%v, want one truncated group", ev.Signals, ev.SignalsTruncated)
+	}
+	if got := len(ev.Signals[0].Signals); got != evidenceMaxSignals {
+		t.Errorf("got %d signals, want cap %d", got, evidenceMaxSignals)
+	}
+	if !strings.HasSuffix(ev.Signals[0].Signals[0].Detail, "…") {
+		t.Errorf("signal detail was not truncated: %q", ev.Signals[0].Signals[0].Detail)
+	}
+	if got := len(ev.URLHits); got != evidenceMaxURLHits {
+		t.Errorf("got %d url hits, want cap %d", got, evidenceMaxURLHits)
+	}
+	if !strings.HasSuffix(ev.URLHits[0].URL, "…") {
+		t.Errorf("url was not truncated: %q", ev.URLHits[0].URL)
+	}
+	if got := len(ev.Attachments); got != evidenceMaxAttachments || !ev.AttachmentsTruncated {
+		t.Errorf("got %d attachments truncated=%v, want cap %d and marker", got, ev.AttachmentsTruncated, evidenceMaxAttachments)
+	}
+	if !ev.Attachments[0].Truncated {
+		t.Error("attachment filename truncation marker missing")
+	}
+
+	// ?evidence=0 keeps the detail response small for non-drawer consumers.
+	if ev := getScanEvidence(t, h, scan.ID, "?evidence=0"); ev != nil {
+		t.Errorf("Evidence = %+v, want nil with evidence=0", ev)
+	}
+}
+
+func TestGetScanEvidenceEmpty(t *testing.T) {
+	gdb := newTestDB(t)
+	scan := createScan(t, gdb, &db.Scan{AccountName: "alice@example.com"})
+
+	h := NewEmailsHandler(gdb, nil)
+	req := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/scans/%d", scan.ID), nil)
+	rec := httptest.NewRecorder()
+	h.GetScan(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	body := rec.Body.String()
+	var resp struct {
+		Evidence *ScanEvidence `json:"Evidence"`
+	}
+	if err := json.NewDecoder(rec.Body).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.Evidence == nil {
+		t.Fatal("Evidence is nil for an empty scan")
+	}
+	ev := resp.Evidence
+	if ev.SignalTotal != 0 || len(ev.Signals) != 0 || len(ev.PolicyMatches) != 0 ||
+		len(ev.Auth) != 0 || len(ev.URLHits) != 0 || len(ev.Attachments) != 0 ||
+		len(ev.SandboxResults) != 0 || ev.IPReputation != nil {
+		t.Errorf("empty scan evidence is not empty: %+v", ev)
+	}
+	// Lists must serialise as [] (not null) so the template can iterate them.
+	for _, empty := range []string{`"Signals":[]`, `"PolicyMatches":[]`, `"URLHits":[]`, `"Attachments":[]`, `"SandboxResults":[]`} {
+		if !strings.Contains(body, empty) {
+			t.Errorf("response is missing %s", empty)
+		}
+	}
+}
+
+func TestScanDetailTemplateShowsEvidencePanels(t *testing.T) {
+	if err := web.InitTemplates(); err != nil {
+		t.Fatalf("init templates: %v", err)
+	}
+	var buf bytes.Buffer
+	if err := web.Templates.ExecuteTemplate(&buf, "scan-detail", map[string]interface{}{}); err != nil {
+		t.Fatalf("execute scan-detail: %v", err)
+	}
+	body := buf.String()
+	for _, want := range []string{
+		"Why was this flagged?",
+		"Scanner evidence",
+		"detailScan.Evidence.SignalTotal",
+		"detailScan.Evidence.SeverityCounts",
+		"detailScan.Evidence.Signals",
+		"detailScan.Evidence.PolicyMatches",
+		"detailScan.Evidence.Auth",
+		"detailScan.Evidence.URLHits",
+		"detailScan.Evidence.ResolvedURLHits",
+		"detailScan.Evidence.NRDHits",
+		"detailScan.Evidence.Attachments",
+		"detailScan.Evidence.YARAMatches",
+		"detailScan.Evidence.VTResults",
+		"detailScan.Evidence.MBResults",
+		"detailScan.Evidence.HTMLSmuggling",
+		"detailScan.Evidence.HiddenText",
+		"detailScan.Evidence.IPReputation",
+		"detailScan.Evidence.OLEFindings",
+		"detailScan.Evidence.PDFFindings",
+		"detailScan.Evidence.PDFQRHits",
+		"detailScan.Evidence.SandboxResults",
+		"detailScan.Evidence.ScannedURLs",
+		"detailScan.Evidence.DMARCReportCount",
+		"detailScan.Evidence.RspamdSymbols",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("scan-detail is missing %q", want)
+		}
+	}
+	if strings.Contains(body, "x-html") {
+		t.Error("scan-detail must not use x-html")
+	}
+	// The traceability block must survive the new panels.
+	for _, want := range []string{"detailScan.MessageID", "detailScan.AccountUID", "detailScan.MailboxAddress"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("scan-detail lost traceability field %q", want)
+		}
 	}
 }

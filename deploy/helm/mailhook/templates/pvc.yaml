@@ -1,0 +1,105 @@
+{{- if and .Values.persistence.enabled (not .Values.persistence.existingClaim) }}
+# SQLite database, WAL and EML archive. ReadWriteOnce: only the single MailHook
+# pod (and the backup CronJob on the same node) may mount it.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "mailhook.dataClaimName" . }}
+  labels:
+    {{- include "mailhook.labels" . | nindent 4 }}
+  {{- if .Values.persistence.keep }}
+  annotations:
+    # Survive "helm uninstall": the database cannot be recreated.
+    helm.sh/resource-policy: keep
+    {{- with .Values.persistence.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- else }}
+  {{- with .Values.persistence.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- end }}
+spec:
+  accessModes:
+    - {{ .Values.persistence.accessMode }}
+  {{- if .Values.persistence.storageClass }}
+  {{- if eq .Values.persistence.storageClass "-" }}
+  storageClassName: ""
+  {{- else }}
+  storageClassName: {{ .Values.persistence.storageClass | quote }}
+  {{- end }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.persistence.size }}
+{{- end }}
+---
+{{- if and .Values.feedsCache.persistence.enabled (not .Values.feedsCache.persistence.existingClaim) }}
+# Threat-feed cache. Losing it only costs a re-download.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "mailhook.feedsClaimName" . }}
+  labels:
+    {{- include "mailhook.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    - {{ .Values.feedsCache.persistence.accessMode }}
+  {{- if .Values.feedsCache.persistence.storageClass }}
+  {{- if eq .Values.feedsCache.persistence.storageClass "-" }}
+  storageClassName: ""
+  {{- else }}
+  storageClassName: {{ .Values.feedsCache.persistence.storageClass | quote }}
+  {{- end }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.feedsCache.persistence.size }}
+{{- end }}
+---
+{{- if and .Values.backup.enabled (not .Values.backup.destination.existingClaim) }}
+# Destination for the backup CronJob archives.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "mailhook.backupClaimName" . }}
+  labels:
+    {{- include "mailhook.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    - {{ .Values.backup.destination.accessMode }}
+  {{- if .Values.backup.destination.storageClass }}
+  {{- if eq .Values.backup.destination.storageClass "-" }}
+  storageClassName: ""
+  {{- else }}
+  storageClassName: {{ .Values.backup.destination.storageClass | quote }}
+  {{- end }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.backup.destination.size }}
+{{- end }}
+---
+{{- if and .Values.clamav.enabled .Values.clamav.persistence.enabled (not .Values.clamav.persistence.existingClaim) }}
+# ClamAV signature database for the optional sidecar.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ printf "%s-clamav-db" (include "mailhook.fullname" .) }}
+  labels:
+    {{- include "mailhook.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    - {{ .Values.clamav.persistence.accessMode }}
+  {{- if .Values.clamav.persistence.storageClass }}
+  {{- if eq .Values.clamav.persistence.storageClass "-" }}
+  storageClassName: ""
+  {{- else }}
+  storageClassName: {{ .Values.clamav.persistence.storageClass | quote }}
+  {{- end }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.clamav.persistence.size }}
+{{- end }}

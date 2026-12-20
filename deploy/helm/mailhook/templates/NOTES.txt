@@ -1,0 +1,63 @@
+{{- $fullName := include "mailhook.fullname" . -}}
+MailHook {{ .Chart.AppVersion }} has been installed as "{{ .Release.Name }}" in namespace "{{ .Release.Namespace }}".
+
+WARNING - single writer:
+  MailHook keeps its state in SQLite. This release runs exactly one replica on a
+  ReadWriteOnce volume with the Recreate strategy. Do not scale the Deployment,
+  do not enable an HPA, and never mount the data volume into a second writer.
+
+1. Create the credentials Secret (the pod will not start without it):
+     kubectl create secret generic {{ .Values.existingSecret }} -n {{ .Release.Namespace }} \
+       --from-literal=MAILHOOK_ADMIN_PASSWORD_BCRYPT='<bcrypt hash>' \
+       --from-literal=MAILHOOK_CSRF_SECRET="$(openssl rand -hex 32)" \
+       --from-literal=MAILHOOK_DB_ENCRYPTION_KEY="$(openssl rand -hex 32)"
+   Generate the admin hash with `make setup-password` (or htpasswd -nbBC 12 '' '<password>').
+   Keep MAILHOOK_DB_ENCRYPTION_KEY safe: without it the database contents cannot be decrypted.
+
+2. Reach the web UI:
+{{- if .Values.ingress.enabled }}
+     https://{{ (index .Values.ingress.hosts 0).host }}/
+{{- else }}
+     kubectl port-forward -n {{ .Release.Namespace }} svc/{{ $fullName }} 8080:8080
+     then open http://localhost:8080/
+{{- end }}
+
+3. Log in as the bootstrap administrator (MAILHOOK_ADMIN_USER, default "admin"),
+   change the password, enable MFA, then add mailboxes/connectors.
+
+{{- if not .Values.persistence.enabled }}
+
+WARNING: persistence is disabled - the database and EML archive are an emptyDir
+and will be LOST when the pod is replaced. Use a PVC for anything real.
+{{- else }}
+
+Data lives on PVC "{{ include "mailhook.dataClaimName" . }}"{{ if .Values.persistence.keep }}; it carries
+helm.sh/resource-policy: keep, so `helm uninstall` does not delete it{{ else }} (persistence.keep is false, so
+`helm uninstall` deletes it - back it up first){{ end }}.
+{{- end }}
+{{- if not .Values.backup.enabled }}
+
+Backups are disabled. MailHook writes daily VACUUM INTO snapshots into /data,
+but those share the volume with the live database. Enable backup.enabled or
+snapshot/replicate the PVC with your storage tooling.
+{{- end }}
+
+{{- if .Values.metrics.service.enabled }}
+
+Metrics are exposed at /metrics on port 8080 (Service "{{ $fullName }}-metrics").
+Set MAILHOOK_METRICS_ALLOWED_CIDRS to include your Prometheus pod CIDR or
+scrapes will be rejected with 403.
+{{- end }}
+
+{{- if or .Values.rspamd.enabled .Values.clamav.enabled }}
+
+Scanner sidecars are enabled (127.0.0.1). For production, external Rspamd and
+ClamAV services are recommended; see docs/KUBERNETES.md.
+{{- else }}
+
+MailHook expects Rspamd at {{ .Values.config.MAILHOOK_RSPAMD_URL | quote }} and ClamAV at
+{{ .Values.config.MAILHOOK_CLAMAV_ADDR | quote }}. Create those Services or point the
+ConfigMap at external scanners.
+{{- end }}
+
+Docs: docs/KUBERNETES.md in the MailHook repository.

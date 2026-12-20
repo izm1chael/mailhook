@@ -7,10 +7,9 @@ package scanners
 // individual checks together. SPF lives in authverify_spf.go, ARC in
 // authverify_arc.go.
 //
-// DKIM and DMARC are delegated to github.com/emersion/go-msgauth (MIT). SPF is
-// implemented here against RFC 7208 because the readily available Go SPF
-// library (mileusna/spf, MIT) resolves through a package-global DNS server and
-// therefore cannot be injected with the operator's resolver or a test stub.
+// DKIM and DMARC are delegated to github.com/emersion/go-msgauth (MIT). SPF
+// uses blitiri.com.ar/go/spf (MIT) through the injectable resolver seam below,
+// so production can use the operator's resolver and tests stay hermetic.
 
 import (
 	"context"
@@ -380,6 +379,13 @@ func (v *AuthVerifier) verifyDMARC(ctx context.Context, fromDomain, spfResult, s
 func isDNSError(err error) bool {
 	var dnsErr *net.DNSError
 	return errors.As(err, &dnsErr) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// isNotFound reports an NXDOMAIN-style answer from a resolver. It is shared by
+// the authentication checks and the DNSBL lookups.
+func isNotFound(err error) bool {
+	var dnsErr *net.DNSError
+	return errors.As(err, &dnsErr) && dnsErr.IsNotFound
 }
 
 // dmarcAligned applies the record's strict ("s") or relaxed ("r") alignment.

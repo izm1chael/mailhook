@@ -1,0 +1,282 @@
+{{define "dmarc.html"}}<!DOCTYPE html>
+<html lang="en">
+<head>{{template "head" .}}</head>
+<body class="bg-gray-100 text-gray-900 min-h-screen dark:bg-gray-900 dark:text-gray-100" x-data="dmarcPage">
+{{template "nav" .}}
+<main class="max-w-7xl mx-auto px-4 py-6">
+
+  <div class="flex items-center justify-between mb-5">
+    <h1 class="text-xl font-semibold text-gray-900 dark:text-gray-100">DMARC <span class="text-gray-400 font-normal text-base">aggregate (RUA) report analytics</span></h1>
+    <span class="text-xs text-gray-400 font-mono">{{index .Filters "from"}} → {{index .Filters "to"}}</span>
+  </div>
+
+  <!-- RUA ingestion note -->
+  <div class="mb-4 p-3 rounded-lg bg-blue-50 border border-blue-200 text-blue-800 text-sm">
+    <strong>How reports get here:</strong> mailbox providers send DMARC aggregate reports as XML
+    attachments to the address published in your domain's <code class="font-mono">_dmarc</code> TXT
+    record (<code class="font-mono">rua=mailto:…</code>). MailHook ingests them from connected
+    mailboxes and stores one row per report plus one row per source IP. Reports are de-duplicated by
+    report ID, domain and date range, and are counted by the report's begin date.
+  </div>
+
+  {{if .FilterError}}
+  <div class="mb-4 p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm">
+    Invalid filter ignored, showing the last 30 days: {{.FilterError}}
+  </div>
+  {{end}}
+
+  <!-- Filter bar -->
+  <form method="GET" class="flex flex-wrap gap-2 mb-4 items-end">
+    <input type="text" name="domain" value="{{index .Filters "domain"}}" placeholder="Domain (example.com)…"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 w-64">
+    <input type="date" name="from" value="{{index .Filters "from"}}"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500">
+    <input type="date" name="to" value="{{index .Filters "to"}}"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500">
+    <button type="submit" class="text-sm bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg transition-colors">Filter</button>
+    <a href="/dmarc" class="text-sm text-gray-500 hover:text-gray-700 px-3 py-2">Clear</a>
+    <a href="/api/dmarc/summary?domain={{index .Filters "domain"}}&from={{index .Filters "from"}}&to={{index .Filters "to"}}"
+       class="text-sm bg-gray-100 hover:bg-gray-200 text-gray-700 px-3 py-2 rounded-lg transition-colors ml-auto">JSON API</a>
+  </form>
+
+  <!-- Summary cards -->
+  <div class="grid grid-cols-2 gap-4 mb-6">
+    <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-4">
+      <p class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">Total messages</p>
+      <p class="text-2xl font-bold text-gray-900 dark:text-gray-100 mt-1">{{.Totals.Messages}}</p>
+    </div>
+    <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-4">
+      <p class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">DMARC pass</p>
+      <p class="text-2xl font-bold text-green-600 mt-1">{{.Totals.DMARCPass}}</p>
+    </div>
+    <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-4">
+      <p class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">DMARC fail</p>
+      <p class="text-2xl font-bold text-red-600 mt-1">{{.Totals.DMARCFail}}</p>
+    </div>
+    <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-4">
+      <p class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">Pass rate</p>
+      <p class="text-2xl font-bold text-blue-600 mt-1">{{printf "%.1f%%" .PassRate}}</p>
+    </div>
+    <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-4">
+      <p class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">Quarantined</p>
+      <p class="text-2xl font-bold text-orange-800 mt-1">{{.Totals.Quarantined}}</p>
+    </div>
+    <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-4">
+      <p class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">Rejected</p>
+      <p class="text-2xl font-bold text-red-600 mt-1">{{.Totals.Rejected}}</p>
+    </div>
+  </div>
+
+  {{if not .HasData}}
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-6 text-center mb-6">
+    <p class="text-gray-500 dark:text-gray-400">No DMARC reports received in this range.</p>
+    <p class="text-gray-400 text-sm mt-1">Once a mailbox provider sends an aggregate report to your RUA address and it is ingested, its records appear here.</p>
+  </div>
+  {{else}}
+
+  <!-- Daily trend -->
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm overflow-hidden mb-6">
+    <div class="px-5 py-4 border-b border-gray-100 dark:border-gray-700 flex items-center justify-between">
+      <h2 class="font-semibold text-gray-900 dark:text-gray-100">Daily trend</h2>
+      <span class="text-xs text-gray-400">Bars scaled to the busiest day · pass vs fail</span>
+    </div>
+    <div class="overflow-x-auto">
+      <table class="min-w-full text-sm">
+        <thead class="bg-gray-50 dark:bg-gray-700 text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">
+          <tr>
+            <th class="px-4 py-3 text-left">Date</th>
+            <th class="px-4 py-3 text-right">Messages</th>
+            <th class="px-4 py-3 text-right">Pass</th>
+            <th class="px-4 py-3 text-right">Fail</th>
+            <th class="px-4 py-3 text-right">Quarantined</th>
+            <th class="px-4 py-3 text-right">Rejected</th>
+            <th class="px-4 py-3 text-left w-64">Volume</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-gray-50 dark:divide-gray-700">
+          {{range $i, $point := .Trend}}
+          <tr class="hover:bg-gray-50 dark:hover:bg-gray-700">
+            <td class="px-4 py-3 font-mono text-xs text-gray-500 dark:text-gray-400 whitespace-nowrap">{{$point.Date}}</td>
+            <td class="px-4 py-3 text-right">{{$point.Messages}}</td>
+            <td class="px-4 py-3 text-right text-green-600">{{$point.DMARCPass}}</td>
+            <td class="px-4 py-3 text-right text-red-600">{{$point.DMARCFail}}</td>
+            <td class="px-4 py-3 text-right">{{$point.Quarantined}}</td>
+            <td class="px-4 py-3 text-right">{{$point.Rejected}}</td>
+            <td class="px-4 py-3">
+              <div class="flex h-2 rounded overflow-hidden bg-gray-100 dark:bg-gray-700">
+                <div class="bg-green-500 h-2 dmarc-pass-{{$i}}"></div>
+                <div class="bg-red-500 h-2 dmarc-fail-{{$i}}"></div>
+              </div>
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+  <style nonce="{{.Nonce}}">
+    {{range $i, $point := .Trend}}.dmarc-pass-{{$i}}{width:{{$point.PassPct}}%}.dmarc-fail-{{$i}}{width:{{$point.FailPct}}%}{{end}}
+  </style>
+
+  <!-- Per-domain totals -->
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm overflow-hidden mb-6">
+    <div class="px-5 py-4 border-b border-gray-100 dark:border-gray-700">
+      <h2 class="font-semibold text-gray-900 dark:text-gray-100">Domains</h2>
+    </div>
+    <div class="overflow-x-auto">
+      <table class="min-w-full text-sm">
+        <thead class="bg-gray-50 dark:bg-gray-700 text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">
+          <tr>
+            <th class="px-4 py-3 text-left">Domain</th>
+            <th class="px-4 py-3 text-right">Messages</th>
+            <th class="px-4 py-3 text-right">Pass</th>
+            <th class="px-4 py-3 text-right">Fail</th>
+            <th class="px-4 py-3 text-right">Pass rate</th>
+            <th class="px-4 py-3 text-right">Quarantined</th>
+            <th class="px-4 py-3 text-right">Rejected</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-gray-50 dark:divide-gray-700">
+          {{range .Domains}}
+          <tr class="hover:bg-gray-50 dark:hover:bg-gray-700">
+            <td class="px-4 py-3 font-mono text-xs text-gray-700 dark:text-gray-300">{{.Domain}}</td>
+            <td class="px-4 py-3 text-right">{{.Messages}}</td>
+            <td class="px-4 py-3 text-right text-green-600">{{.DMARCPass}}</td>
+            <td class="px-4 py-3 text-right text-red-600">{{.DMARCFail}}</td>
+            <td class="px-4 py-3 text-right">{{printf "%.1f%%" .PassRate}}</td>
+            <td class="px-4 py-3 text-right">{{.Quarantined}}</td>
+            <td class="px-4 py-3 text-right">{{.Rejected}}</td>
+          </tr>
+          {{else}}
+          <tr><td colspan="7" class="px-4 py-10 text-center text-gray-400 text-sm">No domain records in this range.</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- Top failing source IPs -->
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm overflow-hidden mb-6">
+    <div class="px-5 py-4 border-b border-gray-100 dark:border-gray-700 flex items-center justify-between">
+      <h2 class="font-semibold text-gray-900 dark:text-gray-100">Top failing source IPs</h2>
+      <span class="text-xs text-gray-400">Ranked by messages failing both DKIM and SPF</span>
+    </div>
+    <div class="overflow-x-auto">
+      <table class="min-w-full text-sm">
+        <thead class="bg-gray-50 dark:bg-gray-700 text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">
+          <tr>
+            <th class="px-4 py-3 text-left">Source IP</th>
+            <th class="px-4 py-3 text-right">Messages</th>
+            <th class="px-4 py-3 text-right">Failures</th>
+            <th class="px-4 py-3 text-right">DKIM pass</th>
+            <th class="px-4 py-3 text-right">SPF pass</th>
+            <th class="px-4 py-3 text-left">Dispositions</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-gray-50 dark:divide-gray-700">
+          {{range .TopIPs}}
+          <tr class="hover:bg-gray-50 dark:hover:bg-gray-700">
+            <td class="px-4 py-3 font-mono text-xs text-gray-700 dark:text-gray-300">{{.SourceIP}}</td>
+            <td class="px-4 py-3 text-right">{{.Messages}}</td>
+            <td class="px-4 py-3 text-right text-red-600 font-medium">{{.Failures}}</td>
+            <td class="px-4 py-3 text-right">{{.DKIMPass}}</td>
+            <td class="px-4 py-3 text-right">{{.SPFPass}}</td>
+            <td class="px-4 py-3">
+              <div class="flex gap-1 flex-wrap">
+                {{if .Dispositions.None}}<span class="px-2 py-0.5 rounded text-xs bg-gray-100 text-gray-700">none {{.Dispositions.None}}</span>{{end}}
+                {{if .Dispositions.Quarantine}}<span class="px-2 py-0.5 rounded text-xs bg-orange-100 text-orange-800">quarantine {{.Dispositions.Quarantine}}</span>{{end}}
+                {{if .Dispositions.Reject}}<span class="px-2 py-0.5 rounded text-xs bg-red-100 text-red-800">reject {{.Dispositions.Reject}}</span>{{end}}
+                {{if .Dispositions.Other}}<span class="px-2 py-0.5 rounded text-xs bg-gray-100 text-gray-700">other {{.Dispositions.Other}}</span>{{end}}
+              </div>
+            </td>
+          </tr>
+          {{else}}
+          <tr><td colspan="6" class="px-4 py-10 text-center text-gray-400 text-sm">No failing source IPs in this range.</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+  {{end}}
+
+  <!-- Recent aggregate reports with an expandable detail row -->
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm overflow-hidden">
+    <div class="px-5 py-4 border-b border-gray-100 dark:border-gray-700 flex items-center justify-between">
+      <h2 class="font-semibold text-gray-900 dark:text-gray-100">Recent aggregate reports</h2>
+      <span class="text-xs text-gray-400">Newest first · up to {{.ReportLimit}}</span>
+    </div>
+    <div class="overflow-x-auto">
+      <table class="min-w-full text-sm">
+        <thead class="bg-gray-50 dark:bg-gray-700 text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">
+          <tr>
+            <th class="px-4 py-3 text-left">Domain</th>
+            <th class="px-4 py-3 text-left">Reporter</th>
+            <th class="px-4 py-3 text-left">Date range</th>
+            <th class="px-4 py-3 text-left">Records</th>
+            <th class="px-4 py-3 text-left">Source</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-gray-50 dark:divide-gray-700">
+          {{range .Reports}}
+          <tr class="hover:bg-gray-50 dark:hover:bg-gray-700 cursor-pointer" @click="toggleReport({{.Report.ID}})">
+            <td class="px-4 py-3 font-mono text-xs text-gray-700 dark:text-gray-300">{{.Report.Domain}}</td>
+            <td class="px-4 py-3 text-gray-700 dark:text-gray-300">{{.Report.OrgName}}</td>
+            <td class="px-4 py-3 text-xs text-gray-500 dark:text-gray-400 whitespace-nowrap">{{.Report.DateBegin.Format "2006-01-02"}} → {{.Report.DateEnd.Format "2006-01-02"}}</td>
+            <td class="px-4 py-3 text-xs text-gray-500 dark:text-gray-400">{{len .Report.Records}} rows · {{.Messages}} msgs</td>
+            <td class="px-4 py-3 text-xs text-gray-500 dark:text-gray-400 truncate max-w-xs">{{.Report.Source}}</td>
+          </tr>
+          <tr x-show="isOpen({{.Report.ID}})" x-cloak class="bg-gray-50 dark:bg-gray-700">
+            <td colspan="5" class="px-4 py-4">
+              <div class="flex flex-wrap gap-4 mb-3 text-xs text-gray-500 dark:text-gray-400">
+                <span>Report ID: <span class="font-mono text-gray-700 dark:text-gray-300">{{.Report.ReportID}}</span></span>
+                <span>Policy: <span class="font-mono text-gray-700 dark:text-gray-300">{{if .Report.Policy}}{{.Report.Policy}}{{else}}none{{end}}</span></span>
+                <span>Reporter: <span class="font-mono text-gray-700 dark:text-gray-300">{{.Report.ReporterEmail}}</span></span>
+                <span>Pass {{.Pass}} · Fail {{.Fail}} · Quarantined {{.Quarantined}} · Rejected {{.Rejected}}</span>
+              </div>
+              <table class="min-w-full text-xs">
+                <thead class="text-gray-400 uppercase tracking-wide">
+                  <tr>
+                    <th class="px-2 py-2 text-left">Source IP</th>
+                    <th class="px-2 py-2 text-right">Count</th>
+                    <th class="px-2 py-2 text-left">DKIM</th>
+                    <th class="px-2 py-2 text-left">SPF</th>
+                    <th class="px-2 py-2 text-left">Disposition</th>
+                    <th class="px-2 py-2 text-left">Header from</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {{range .Report.Records}}
+                  <tr class="border-t border-gray-100 dark:border-gray-600">
+                    <td class="px-2 py-2 font-mono">{{.SourceIP}}</td>
+                    <td class="px-2 py-2 text-right">{{.Count}}</td>
+                    <td class="px-2 py-2"><span class="px-1 rounded {{if eq .DKIMResult "pass"}}bg-green-100 text-green-700{{else}}bg-red-100 text-red-700{{end}}">{{.DKIMResult}}</span></td>
+                    <td class="px-2 py-2"><span class="px-1 rounded {{if eq .SPFResult "pass"}}bg-green-100 text-green-700{{else}}bg-red-100 text-red-700{{end}}">{{.SPFResult}}</span></td>
+                    <td class="px-2 py-2">{{if .Disposition}}{{.Disposition}}{{else}}none{{end}}</td>
+                    <td class="px-2 py-2 font-mono">{{.HeaderFrom}}</td>
+                  </tr>
+                  {{end}}
+                </tbody>
+              </table>
+            </td>
+          </tr>
+          {{else}}
+          <tr><td colspan="5" class="px-4 py-10 text-center text-gray-400 text-sm">No aggregate reports in this range.</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+</main>
+{{template "scripts" .}}
+<script nonce="{{.Nonce}}">
+document.addEventListener('alpine:init', () => {
+  Alpine.data('dmarcPage', () => ({
+    openReport: 0,
+    toggleReport(id) { this.openReport = this.openReport === id ? 0 : id },
+    isOpen(id) { return this.openReport === id },
+  }))
+})
+</script>
+</body>
+</html>{{end}}

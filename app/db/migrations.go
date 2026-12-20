@@ -36,6 +36,10 @@ var migrations = []versionedMigration{
 	{15, "add DMARC aggregate report tables, scans.dmarc_report_count and indexes", nil},
 	{16, "add enterprise audit hash chain and backfill existing entries", migrateV16EnterpriseAuditChain},
 	{17, "scope allowlists and daily stats to organizations", migrateV17OrganizationScope},
+	{18, "add api_tokens for automation credentials", nil},
+	{19, "add campaign clustering tables and indexes", nil},
+	{20, "add user reports table for API, add-in and abuse mailbox submissions", nil},
+	{21, "add account-takeover events and per-mailbox poll state", nil},
 }
 
 // migrateV10EnterpriseSuite revokes pre-enterprise sessions. AutoMigrate runs
@@ -346,6 +350,8 @@ func (d *DB) Migrate() error {
 		&VTHashCache{},
 		&FeedMeta{},
 		&Session{},
+		&APIToken{},
+		&WebAuthnCredential{},
 		&AuditLog{},
 		&Whitelist{},
 		&Blocklist{},
@@ -373,6 +379,11 @@ func (d *DB) Migrate() error {
 		&MalwareBazaarHash{},
 		&DMARCAggregateReport{},
 		&DMARCRecord{},
+		&Campaign{},
+		&CampaignMember{},
+		&UserReport{},
+		&ATOEvent{},
+		&ATOPollState{},
 	}
 	for _, m := range models {
 		if err := d.AutoMigrate(m); err != nil {

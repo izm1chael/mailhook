@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  MailHook Outlook add-in manifest.
+
+  Before sideloading, replace every https://mailhook.example.com/... URL with
+  the HTTPS origin that serves the files in this directory (and your MailHook
+  instance), and keep the taskpane on the same origin as MAILHOOK_URL so the
+  browser does not need CORS. The GUID identifies the add-in installation.
+-->
+<OfficeApp xmlns="http://schemas.microsoft.com/office/appforoffice/1.1"
+           xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+           xmlns:bt="http://schemas.microsoft.com/office/officeappbasictypes/1.0"
+           xmlns:ov="http://schemas.microsoft.com/office/taskpaneappversionoverrides"
+           xsi:type="MailApp">
+  <Id>d9b2a7c4-1f3e-4a5b-9c8d-2e6f7a8b9c0d</Id>
+  <Version>1.0.0.0</Version>
+  <ProviderName>MailHook</ProviderName>
+  <DefaultLocale>en-US</DefaultLocale>
+  <DisplayName DefaultValue="Report to MailHook"/>
+  <Description DefaultValue="Report the selected message to MailHook for triage."/>
+  <IconUrl DefaultValue="https://mailhook.example.com/static/icon-64.png"/>
+  <HighResolutionIconUrl DefaultValue="https://mailhook.example.com/static/icon-128.png"/>
+  <SupportUrl DefaultValue="https://mailhook.example.com/"/>
+  <AppDomains>
+    <AppDomain>https://mailhook.example.com</AppDomain>
+  </AppDomains>
+  <Hosts>
+    <Host Name="Mailbox"/>
+  </Hosts>
+  <Requirements>
+    <Sets>
+      <Set Name="Mailbox" MinVersion="1.1"/>
+    </Sets>
+  </Requirements>
+  <FormSettings>
+    <Form xsi:type="ItemRead">
+      <DesktopSettings>
+        <SourceLocation DefaultValue="https://mailhook.example.com/outlook-addin/taskpane.html"/>
+        <RequestedHeight>320</RequestedHeight>
+      </DesktopSettings>
+    </Form>
+  </FormSettings>
+  <Permissions>ReadWriteItem</Permissions>
+  <Rule xsi:type="RuleCollection" Mode="Or">
+    <ItemIs ItemType="Message"/>
+  </Rule>
+  <DisableEntityHighlighting>true</DisableEntityHighlighting>
+
+  <VersionOverrides xmlns="http://schemas.microsoft.com/office/mailappversionoverrides" xsi:type="VersionOverridesV1_0">
+    <Requirements>
+      <bt:Sets DefaultMinVersion="1.3">
+        <bt:Set Name="Mailbox"/>
+      </bt:Sets>
+    </Requirements>
+    <Hosts>
+      <Host xsi:type="MailHost">
+        <DesktopFormFactor>
+          <FunctionFile resid="taskpane.Url"/>
+          <ExtensionPoint xsi:type="MessageReadCommandSurface">
+            <OfficeTab id="TabDefault">
+              <Group id="mailhookGroup">
+                <Label resid="group.Label"/>
+                <Control xsi:type="Button" id="reportButton">
+                  <Label resid="button.Label"/>
+                  <Supertip>
+                    <Title resid="button.Label"/>
+                    <Description resid="button.Tooltip"/>
+                  </Supertip>
+                  <Icon>
+                    <bt:Image size="16" resid="icon.16"/>
+                    <bt:Image size="32" resid="icon.32"/>
+                    <bt:Image size="80" resid="icon.80"/>
+                  </Icon>
+                  <Action xsi:type="ShowTaskpane">
+                    <TaskpaneId>MailHookReportPane</TaskpaneId>
+                    <SourceLocation resid="taskpane.Url"/>
+                  </Action>
+                </Control>
+              </Group>
+            </OfficeTab>
+          </ExtensionPoint>
+        </DesktopFormFactor>
+      </Host>
+    </Hosts>
+    <Resources>
+      <bt:Images>
+        <bt:Image id="icon.16" DefaultValue="https://mailhook.example.com/static/icon-16.png"/>
+        <bt:Image id="icon.32" DefaultValue="https://mailhook.example.com/static/icon-32.png"/>
+        <bt:Image id="icon.80" DefaultValue="https://mailhook.example.com/static/icon-80.png"/>
+      </bt:Images>
+      <bt:Urls>
+        <bt:Url id="taskpane.Url" DefaultValue="https://mailhook.example.com/outlook-addin/taskpane.html"/>
+      </bt:Urls>
+      <bt:ShortStrings>
+        <bt:String id="group.Label" DefaultValue="MailHook"/>
+        <bt:String id="button.Label" DefaultValue="Report message"/>
+      </bt:ShortStrings>
+      <bt:LongStrings>
+        <bt:String id="button.Tooltip" DefaultValue="Send this message's Message-ID to MailHook for triage."/>
+      </bt:LongStrings>
+    </Resources>
+  </VersionOverrides>
+</OfficeApp>

@@ -91,6 +91,18 @@ var (
 		},
 		[]string{"scanner"},
 	)
+
+	// mailhook_campaigns_created_total — new campaign clusters
+	CampaignsCreated = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "mailhook_campaigns_created_total",
+		Help: "Total campaign clusters created.",
+	})
+
+	// mailhook_campaign_members_added_total — messages clustered into campaigns
+	CampaignMembersAdded = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "mailhook_campaign_members_added_total",
+		Help: "Total messages clustered into campaigns.",
+	})
 )
 
 func init() {
@@ -107,5 +119,7 @@ func init() {
 		EMLStoreSizeBytes,
 		SSEClients,
 		ScannerErrors,
+		CampaignsCreated,
+		CampaignMembersAdded,
 	)
 }

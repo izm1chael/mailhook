@@ -125,11 +125,174 @@ func TestPadOrTruncateInt_KeepsTrailingToken(t *testing.T) {
 func TestONNXScannerNoModelsDir(t *testing.T) {
 	s, err := NewONNXScanner(&config.Config{}, slog.Default())
 	if err != nil {
-		t.Fatalf("NewONNXScanner: %v", err)
+		t.Skipf("onnxruntime unavailable: %v", err)
 	}
+	defer s.Close()
 	result := s.Scan(context.Background(), makeONNXTestEmail("hello", nil))
 	if result.Verdict != "skip" {
 		t.Errorf("expected skip, got %q", result.Verdict)
+	}
+}
+
+func TestONNXScannerThresholds(t *testing.T) {
+	s := &ONNXScanner{}
+	if bert, dga := s.Thresholds(); bert != 0 || dga != 0 {
+		t.Fatalf("zero-value thresholds = %v, %v; want 0, 0", bert, dga)
+	}
+	s.SetThresholds(0.55, 0.65)
+	wantBert, wantDGA := float64(float32(0.55)), float64(float32(0.65))
+	if bert, dga := s.Thresholds(); bert != wantBert || dga != wantDGA {
+		t.Errorf("thresholds = %v, %v; want %v, %v", bert, dga, wantBert, wantDGA)
+	}
+	// Out-of-range values are ignored rather than disabling a detector.
+	s.SetThresholds(0, 2)
+	if bert, dga := s.Thresholds(); bert != wantBert || dga != wantDGA {
+		t.Errorf("thresholds after invalid set = %v, %v; want unchanged", bert, dga)
+	}
+}
+
+func TestONNXScannerCalibration(t *testing.T) {
+	s := &ONNXScanner{}
+	if !s.Calibration().IsIdentity() {
+		t.Errorf("zero-value calibration = %+v, want identity", s.Calibration())
+	}
+	s.SetCalibration(PlattCalibration{A: 2, B: -1})
+	if got := s.Calibration(); got.A != 2 || got.B != -1 {
+		t.Errorf("calibration = %+v, want A=2 B=-1", got)
+	}
+}
+
+func TestONNXScannerScoreWithoutModels(t *testing.T) {
+	s := &ONNXScanner{}
+	if s.HasURLModel() || s.HasDGAModel() {
+		t.Fatalf("empty scanner reports loaded models")
+	}
+	if _, err := s.ScoreURL("https://example.com/login"); err == nil {
+		t.Errorf("ScoreURL without a model should fail")
+	}
+	if _, err := s.ScoreDomain("example.com"); err == nil {
+		t.Errorf("ScoreDomain without a model should fail")
+	}
+}
+
+func TestBertSequenceLength(t *testing.T) {
+	cases := []struct {
+		name   string
+		counts []int
+		want   int
+	}{
+		{"empty", nil, 1},
+		{"zero", []int{0}, 1},
+		{"single", []int{7}, 7},
+		{"batch max", []int{3, 9, 4}, 9},
+		{"capped", []int{600}, bertMaxTokens},
+		{"cap at max", []int{512, 700}, bertMaxTokens},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := bertSequenceLength(tc.counts...); got != tc.want {
+				t.Errorf("bertSequenceLength(%v) = %d, want %d", tc.counts, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBertInputs_DynamicLength(t *testing.T) {
+	ids, mask := bertInputs([]int{1, 2, 3}, []int{1, 1, 1})
+	if len(ids) != 3 || len(mask) != 3 {
+		t.Fatalf("dynamic length = %d/%d, want 3/3 (never padded to 512)", len(ids), len(mask))
+	}
+	if ids[0] != 1 || ids[2] != 3 || mask[0] != 1 || mask[2] != 1 {
+		t.Errorf("ids=%v mask=%v", ids, mask)
+	}
+
+	// A shorter mask than ids means padding: padded positions must have mask 0.
+	_, mask = bertInputs([]int{5, 6, 7}, []int{1, 1})
+	want := []int64{1, 1, 0}
+	for i := range want {
+		if mask[i] != want[i] {
+			t.Errorf("padded mask[%d] = %d, want %d", i, mask[i], want[i])
+		}
+	}
+
+	// Long inputs are truncated to the model maximum, keeping the final token.
+	longIDs := make([]int, 600)
+	longMask := make([]int, 600)
+	for i := range longIDs {
+		longIDs[i] = i
+		longMask[i] = 1
+	}
+	ids, mask = bertInputs(longIDs, longMask)
+	if len(ids) != bertMaxTokens || len(mask) != bertMaxTokens {
+		t.Fatalf("truncated length = %d/%d, want %d", len(ids), len(mask), bertMaxTokens)
+	}
+	if ids[bertMaxTokens-1] != 599 {
+		t.Errorf("last token = %d, want [SEP]-like final token 599", ids[bertMaxTokens-1])
+	}
+
+	emptyIDs, emptyMask := bertInputs(nil, nil)
+	if len(emptyIDs) != 1 || len(emptyMask) != 1 || emptyMask[0] != 0 {
+		t.Errorf("empty input = %v/%v, want one masked-out position", emptyIDs, emptyMask)
+	}
+}
+
+func TestRegistrableDomain(t *testing.T) {
+	cases := map[string]string{
+		"a.b.example.co.uk":   "example.co.uk",
+		"foo.github.io":       "foo.github.io",
+		"accounts.google.com": "google.com",
+		"GOOGLE.COM.":         "google.com",
+		"192.0.2.1":           "192.0.2.1",
+		"localhost":           "localhost",
+		"":                    "",
+	}
+	for in, want := range cases {
+		if got := RegistrableDomain(in); got != want {
+			t.Errorf("RegistrableDomain(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestIsTrancoGreylisted_RegistrableDomain(t *testing.T) {
+	o := &ONNXScanner{tranco: map[string]struct{}{
+		"google.com":    {},
+		"example.co.uk": {},
+		"github.io":     {},
+	}}
+	cases := map[string]bool{
+		"accounts.google.com": true,  // parent eTLD+1 is listed
+		"GOOGLE.COM.":         true,  // normalised
+		"sub.example.co.uk":   true,  // co.uk is a public suffix, eTLD+1 matches
+		"foo.github.io":       false, // github.io is a public suffix: each tenant is its own eTLD+1
+		"github.io":           true,  // exact entry
+		"192.0.2.1":           false, // IP address: no registrable domain
+		"unknown.example":     false,
+		"":                    false,
+	}
+	for in, want := range cases {
+		if got := o.isTrancoGreylisted(in); got != want {
+			t.Errorf("isTrancoGreylisted(%q) = %v, want %v", in, got, want)
+		}
+	}
+}
+
+func TestExtractDGADomains(t *testing.T) {
+	urls := []string{
+		"https://a.example.com/x",
+		"https://b.example.com/y", // same registrable domain: deduplicated
+		"http://sub.example.co.uk/",
+		"http://xkcd.com/",
+		"not-a-url",
+	}
+	got := extractDGADomains(urls)
+	want := []string{"example.com", "example.co.uk", "xkcd.com"}
+	if len(got) != len(want) {
+		t.Fatalf("extractDGADomains = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("extractDGADomains[%d] = %q, want %q", i, got[i], want[i])
+		}
 	}
 }
 

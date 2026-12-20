@@ -1,0 +1,63 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- /*
+Baseline policy: web/metrics ingress on 8080, DNS, in-namespace scanners,
+outbound HTTPS (feeds, Graph/Gmail, webhooks) and IMAP. Tighten the ingress
+sources and DNS egress for your cluster.
+*/}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "mailhook.fullname" . }}
+  labels:
+    {{- include "mailhook.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "mailhook.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - port: http
+          protocol: TCP
+      {{- if or .Values.networkPolicy.ingressNamespaces .Values.networkPolicy.ingressCIDRs }}
+      from:
+        {{- range .Values.networkPolicy.ingressNamespaces }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . }}
+        {{- end }}
+        {{- range .Values.networkPolicy.ingressCIDRs }}
+        - ipBlock:
+            cidr: {{ . }}
+        {{- end }}
+      {{- end }}
+  egress:
+    # DNS: keep but narrow to kube-system if you prefer.
+    - ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
+    # Rspamd and ClamAV running in this namespace.
+    - to:
+        - podSelector: {}
+      ports:
+        - port: 11333
+          protocol: TCP
+        - port: 3310
+          protocol: TCP
+    # Outbound HTTPS (threat feeds, Microsoft Graph, Google APIs, webhooks,
+    # ntfy) and IMAP (993 implicit TLS, 143 STARTTLS).
+    - ports:
+        - port: 443
+          protocol: TCP
+        - port: 993
+          protocol: TCP
+        - port: 143
+          protocol: TCP
+    {{- with .Values.networkPolicy.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

@@ -1,6 +1,12 @@
 package pipeline
 
 import (
+	"archive/zip"
+	"bytes"
+	"encoding/base64"
+	"encoding/binary"
+	"image"
+	"image/color"
 	"net"
 	"os"
 	"strconv"
@@ -9,6 +15,10 @@ import (
 	"time"
 
 	"github.com/izm1chael/mailhook/connectors"
+	"github.com/makiuchi-d/gozxing"
+	"github.com/makiuchi-d/gozxing/qrcode"
+	"golang.org/x/image/bmp"
+	"golang.org/x/image/tiff"
 )
 
 func loadFixture(t *testing.T, name string) []byte {
@@ -429,6 +439,154 @@ func TestParseMessage_TopLevelUnknownCharset(t *testing.T) {
 	}
 }
 
+// TestParseMessage_NonUTF8Charsets verifies that ISO-8859-1 and Windows-1252
+// bodies and headers are decoded to UTF-8 instead of silently degrading: the
+// go-message charset decoders are registered by importing the charset package.
+func TestParseMessage_NonUTF8Charsets(t *testing.T) {
+	cases := []struct {
+		name    string
+		charset string
+		header  string // raw encoded word payload in charset
+		body    []byte
+		wantSub string
+		wantTxt string
+	}{
+		{
+			name:    "iso-8859-1",
+			charset: "iso-8859-1",
+			header:  "caf=E9",
+			body:    []byte("caf\xe9 cr\xe8me"),
+			wantSub: "café",
+			wantTxt: "café crème",
+		},
+		{
+			name:    "windows-1252",
+			charset: "windows-1252",
+			header:  "=80",
+			body:    []byte("price \x80 5 \x93quoted\x94"),
+			wantSub: "€",
+			wantTxt: "price € 5 “quoted”",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := append([]byte("From: a@b.c\r\nMIME-Version: 1.0\r\n"+
+				"Subject: =?"+tc.charset+"?q?"+tc.header+"?=\r\n"+
+				"Content-Type: text/plain; charset="+tc.charset+"\r\n"+
+				"Content-Transfer-Encoding: 8bit\r\n\r\n"), tc.body...)
+			email, err := parseMessageWithin(t, raw, 5*time.Second)
+			if err != nil {
+				t.Fatalf("ParseMessage returned error: %v", err)
+			}
+			if email.HadMIMEErrors {
+				t.Errorf("HadMIMEErrors = true for a known charset %q", tc.charset)
+			}
+			if email.Subject != tc.wantSub {
+				t.Errorf("Subject = %q, want %q", email.Subject, tc.wantSub)
+			}
+			if !strings.Contains(email.TextBody, tc.wantTxt) {
+				t.Errorf("TextBody = %q, want it to contain %q", email.TextBody, tc.wantTxt)
+			}
+		})
+	}
+}
+
+// attachmentEmail builds a multipart message with one base64 attachment and
+// parses it, so buildAttachment's classification runs end to end.
+func attachmentEmail(t *testing.T, filename, contentType string, payload []byte) *Email {
+	t.Helper()
+	var b strings.Builder
+	b.WriteString("From: sender@example.com\r\nTo: rcpt@example.com\r\nSubject: attachment\r\nMIME-Version: 1.0\r\n")
+	b.WriteString("Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n")
+	b.WriteString("--b\r\nContent-Type: text/plain\r\n\r\nbody\r\n")
+	b.WriteString("--b\r\nContent-Type: " + contentType + "\r\nContent-Disposition: attachment; filename=\"" + filename + "\"\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+	enc := base64.StdEncoding.EncodeToString(payload)
+	for i := 0; i < len(enc); i += 76 {
+		end := min(i+76, len(enc))
+		b.WriteString(enc[i:end] + "\r\n")
+	}
+	b.WriteString("--b--\r\n")
+	email, err := parseMessageWithin(t, []byte(b.String()), 5*time.Second)
+	if err != nil {
+		t.Fatalf("ParseMessage failed: %v", err)
+	}
+	if len(email.Attachments) != 1 {
+		t.Fatalf("expected 1 attachment, got %d", len(email.Attachments))
+	}
+	return email
+}
+
+// TestParseMessage_ContentSniffing verifies the true type of an attachment
+// comes from its magic bytes, not from the claimed extension/Content-Type,
+// while the extension-based dangerous-file logic keeps working.
+func TestParseMessage_ContentSniffing(t *testing.T) {
+	pe := make([]byte, 0x100)
+	copy(pe, "MZ")
+	binary.LittleEndian.PutUint32(pe[0x3c:], 0x80)
+	copy(pe[0x80:], "PE\x00\x00")
+
+	elf := make([]byte, 64)
+	copy(elf, "\x7fELF")
+	elf[4], elf[5], elf[6] = 2, 1, 1           // 64-bit, little endian, version 1
+	binary.LittleEndian.PutUint16(elf[16:], 2) // ET_EXEC
+
+	pdf := []byte("%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n")
+
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	w, err := zw.Create("payload.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("zipped")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ole := append([]byte{0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}, make([]byte, 512)...)
+
+	cases := []struct {
+		name         string
+		filename     string
+		contentType  string
+		payload      []byte
+		wantType     string
+		wantDanger   bool
+		wantMismatch bool
+	}{
+		{"PE disguised as text", "invoice.txt", "text/plain", pe, "application/vnd.microsoft.portable-executable", true, true},
+		{"ELF disguised as jpeg", "photo.jpg", "image/jpeg", elf, "application/x-executable", true, true},
+		{"PDF disguised as text", "notes.txt", "text/plain", pdf, "application/pdf", false, true},
+		{"ZIP disguised as pdf", "report.pdf", "application/pdf", zipBuf.Bytes(), "application/zip", false, true},
+		{"OLE disguised as png", "logo.png", "image/png", ole, "application/x-ole-storage", false, true},
+		{"dangerous extension kept", "setup.exe", "application/octet-stream", []byte("plain text"), "text/plain", true, false},
+		{"generic claimed type is no mismatch", "blob.bin", "application/octet-stream", pdf, "application/pdf", false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			email := attachmentEmail(t, tc.filename, tc.contentType, tc.payload)
+			att := email.Attachments[0]
+			if att.DetectedType != tc.wantType {
+				t.Errorf("DetectedType = %q, want %q", att.DetectedType, tc.wantType)
+			}
+			if att.ContentType != tc.contentType {
+				t.Errorf("claimed ContentType = %q, want %q", att.ContentType, tc.contentType)
+			}
+			if att.IsDangerous != tc.wantDanger {
+				t.Errorf("IsDangerous = %v, want %v", att.IsDangerous, tc.wantDanger)
+			}
+			if att.TypeMismatch != tc.wantMismatch {
+				t.Errorf("TypeMismatch = %v, want %v", att.TypeMismatch, tc.wantMismatch)
+			}
+			if att.IsDangerous != tc.wantDanger && email.HasExecutable != tc.wantDanger {
+				t.Errorf("HasExecutable = %v, want %v", email.HasExecutable, tc.wantDanger)
+			}
+		})
+	}
+}
+
 func TestNormalizeURL_StripsTrailingPunct(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"https://example.com.", "https://example.com"},
@@ -562,6 +720,76 @@ func TestExtractQRURLs_ContentTypeWithParams(t *testing.T) {
 	got := extractQRURLs(atts)
 	if len(got) != 1 {
 		t.Fatalf("expected URL with MIME params stripped, got %v", got)
+	}
+}
+
+// qrTestImage renders payload as a QR code and converts it to an image.Image.
+func qrTestImage(t *testing.T, payload string, size int) image.Image {
+	t.Helper()
+	m, err := qrcode.NewQRCodeWriter().Encode(payload, gozxing.BarcodeFormat_QR_CODE, size, size, nil)
+	if err != nil {
+		t.Fatalf("encode QR: %v", err)
+	}
+	img := image.NewGray(image.Rect(0, 0, m.GetWidth(), m.GetHeight()))
+	for y := 0; y < m.GetHeight(); y++ {
+		for x := 0; x < m.GetWidth(); x++ {
+			v := uint8(255)
+			if m.Get(x, y) {
+				v = 0
+			}
+			img.SetGray(x, y, color.Gray{Y: v})
+		}
+	}
+	return img
+}
+
+// TestExtractQRURLs_TIFFAndBMP verifies the x/image decoders registered in
+// email.go: a QR code carried in TIFF and BMP attachments is still recovered.
+func TestExtractQRURLs_TIFFAndBMP(t *testing.T) {
+	const payload = "https://tiff.example/qr"
+	img := qrTestImage(t, payload, 256)
+
+	var tif, bmpBuf bytes.Buffer
+	if err := tiff.Encode(&tif, img, nil); err != nil {
+		t.Fatalf("encode TIFF: %v", err)
+	}
+	if err := bmp.Encode(&bmpBuf, img); err != nil {
+		t.Fatalf("encode BMP: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		ct   string
+		raw  []byte
+	}{
+		{"tiff", "image/tiff", tif.Bytes()},
+		{"bmp", "image/bmp", bmpBuf.Bytes()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := extractQRURLs([]Attachment{{ContentType: tc.ct, SizeBytes: int64(len(tc.raw)), Raw: tc.raw}})
+			if len(got) != 1 || got[0] != payload {
+				t.Fatalf("extractQRURLs = %v, want [%s]", got, payload)
+			}
+		})
+	}
+}
+
+// TestExtractQRURLs_UsesDetectedType verifies QR extraction also runs when the
+// claimed Content-Type lies but the sniffed type is an image.
+func TestExtractQRURLs_UsesDetectedType(t *testing.T) {
+	raw, err := os.ReadFile("../testdata/qr/phishing_qr.png")
+	if err != nil {
+		t.Fatalf("missing test fixture: %v", err)
+	}
+	atts := []Attachment{{
+		ContentType:  "text/plain",
+		DetectedType: "image/png",
+		SizeBytes:    int64(len(raw)),
+		Raw:          raw,
+	}}
+	got := extractQRURLs(atts)
+	if len(got) != 1 || got[0] != "https://malicious.example.com/payload" {
+		t.Fatalf("expected phishing URL from sniffed image/png, got %v", got)
 	}
 }
 

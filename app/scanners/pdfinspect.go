@@ -123,6 +123,9 @@ func pdfAttachment(att pipeline.Attachment) bool {
 	if strings.EqualFold(att.Extension, ".pdf") {
 		return true
 	}
+	if att.DetectedType == "application/pdf" {
+		return true
+	}
 	ct := strings.ToLower(strings.TrimSpace(att.ContentType))
 	if idx := strings.IndexByte(ct, ';'); idx >= 0 {
 		ct = strings.TrimSpace(ct[:idx])

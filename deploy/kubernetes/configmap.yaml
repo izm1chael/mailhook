@@ -1,0 +1,48 @@
+# Non-secret MailHook configuration, split into two objects:
+#   mailhook-env    - plain MAILHOOK_* variables, loaded with envFrom
+#   mailhook-config - optional config.yaml with IMAP accounts, mounted read-only
+#
+# Credentials belong in secret.yaml (or the web UI / Enterprise settings page).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mailhook-env
+  namespace: mailhook
+  labels:
+    app.kubernetes.io/name: mailhook
+data:
+  MAILHOOK_LISTEN: "0.0.0.0:8080"
+  MAILHOOK_DATA_DIR: "/data"
+  MAILHOOK_DB_PATH: "/data/mailhook.db"
+  MAILHOOK_FEEDS_CACHE_DIR: "/feeds-cache"
+  MAILHOOK_YARA_RULES_DIR: "/rules"
+  # Point at in-cluster Services or external Rspamd/ClamAV hosts.
+  MAILHOOK_RSPAMD_URL: "http://rspamd:11333"
+  MAILHOOK_CLAMAV_ADDR: "clamav:3310"
+  MAILHOOK_SPAM_SCORE: "5.0"
+  MAILHOOK_REJECT_SCORE: "15.0"
+  MAILHOOK_RETENTION_DAYS: "30"
+  MAILHOOK_EML_QUARANTINE_RETENTION_DAYS: "90"
+  MAILHOOK_LOG_LEVEL: "info"
+  MAILHOOK_LOG_FORMAT: "json"
+  # /metrics and /api/scan are unauthenticated. Loopback-only by default; add
+  # your Prometheus pod/namespace CIDRs before scraping.
+  MAILHOOK_METRICS_ALLOWED_CIDRS: "127.0.0.1/32,::1/128"
+  # Ingress controller / reverse proxy CIDRs so X-Forwarded-For is trusted.
+  MAILHOOK_TRUSTED_PROXIES: ""
+  MAILHOOK_INSECURE_COOKIES: "false"
+---
+# IMAP accounts. Leave "accounts: []" to manage mailboxes from the web UI,
+# or fill it in following config.example.yaml in the repository.
+# WARNING: this file can hold mailbox passwords - if you add accounts here,
+# move it to a Secret instead of a ConfigMap.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mailhook-config
+  namespace: mailhook
+  labels:
+    app.kubernetes.io/name: mailhook
+data:
+  config.yaml: |
+    accounts: []

@@ -194,6 +194,28 @@ func TestHTMLSmuggling_HTMLAttachmentByExtension_Suspicious(t *testing.T) {
 	}
 }
 
+func TestHTMLSmuggling_HTMLAttachmentBySniffedType_Suspicious(t *testing.T) {
+	// The claimed type and extension lie; only the sniffed type says HTML.
+	s := newHTMLSmugglingScanner(t, true, 10)
+	b64 := largeB64(11)
+	attContent := []byte(`<html><script>var d="` + b64 + `"; new Blob([d]);</script></html>`)
+	email := &pipeline.Email{
+		Attachments: []pipeline.Attachment{
+			{
+				Filename:     "invoice.txt",
+				ContentType:  "text/plain",
+				Extension:    ".txt",
+				DetectedType: "text/html",
+				Raw:          attContent,
+			},
+		},
+	}
+	res := s.Scan(context.Background(), email)
+	if res.Verdict != "suspicious" {
+		t.Fatalf("expected suspicious for sniffed text/html attachment, got %s", res.Verdict)
+	}
+}
+
 func TestHTMLSmuggling_BelowThreshold_Clean(t *testing.T) {
 	// Default threshold is 10KB; test with 5KB payload → clean
 	s := newHTMLSmugglingScanner(t, true, 10)

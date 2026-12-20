@@ -51,6 +51,7 @@ type Manager struct {
 	log            *slog.Logger
 	phishTankKey   string
 	abuseCHAuthKey string
+	mispPublisher  *MISPPublisher
 }
 
 // New creates a Manager that loads URLhaus, OpenPhish, PhishTank, and ThreatFox feeds.
@@ -115,6 +116,15 @@ func (m *Manager) SetPhishTankKey(key string) {
 func (m *Manager) SetAbuseCHAuthKey(key string) {
 	m.mu.Lock()
 	m.abuseCHAuthKey = key
+	m.mu.Unlock()
+}
+
+// SetMISPPublisher installs the asynchronous MISP publisher used to share
+// MailHook indicators. A nil publisher disables publishing. The caller keeps
+// ownership: the Manager never starts or enqueues to it.
+func (m *Manager) SetMISPPublisher(p *MISPPublisher) {
+	m.mu.Lock()
+	m.mispPublisher = p
 	m.mu.Unlock()
 }
 

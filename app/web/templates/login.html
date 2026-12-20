@@ -35,7 +35,89 @@
         Sign in
       </button>
     </form>
+    {{if .OIDCEnabled}}
+    <div class="mt-4 pt-4 border-t border-gray-200">
+      <a href="/auth/oidc/login"
+        class="block w-full text-center border border-gray-300 hover:bg-gray-50 text-gray-800 font-medium py-2 px-4 rounded-lg text-sm transition-colors">
+        Sign in with SSO
+      </a>
+    </div>
+    {{end}}
+    {{if .WebAuthnEnabled}}
+    <div class="mt-3">
+      <button id="passkey-login" type="button"
+        class="w-full border border-gray-300 hover:bg-gray-50 text-gray-800 font-medium py-2 px-4 rounded-lg text-sm transition-colors disabled:opacity-50">
+        Sign in with a passkey
+      </button>
+      <p id="passkey-error" class="mt-2 text-sm text-red-600 hidden"></p>
+    </div>
+    {{end}}
   </div>
 </div>
+{{if .WebAuthnEnabled}}
+<script nonce="{{.Nonce}}">
+(function () {
+  'use strict';
+  var button = document.getElementById('passkey-login');
+  var errorBox = document.getElementById('passkey-error');
+  function b64urlToBuf(value) {
+    var padded = value.replace(/-/g, '+').replace(/_/g, '/');
+    while (padded.length % 4) { padded += '='; }
+    var raw = window.atob(padded);
+    var bytes = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) { bytes[i] = raw.charCodeAt(i); }
+    return bytes.buffer;
+  }
+  function bufToB64url(buffer) {
+    var bytes = new Uint8Array(buffer);
+    var raw = '';
+    for (var i = 0; i < bytes.length; i++) { raw += String.fromCharCode(bytes[i]); }
+    return window.btoa(raw).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+  function decodeOptions(options) {
+    options.challenge = b64urlToBuf(options.challenge);
+    if (options.user && options.user.id) { options.user.id = b64urlToBuf(options.user.id); }
+    (options.excludeCredentials || []).forEach(function (c) { c.id = b64urlToBuf(c.id); });
+    (options.allowCredentials || []).forEach(function (c) { c.id = b64urlToBuf(c.id); });
+    return options;
+  }
+  function assertionJSON(credential) {
+    var response = credential.response;
+    var out = { id: credential.id, rawId: bufToB64url(credential.rawId), type: credential.type,
+      response: { clientDataJSON: bufToB64url(response.clientDataJSON),
+        authenticatorData: bufToB64url(response.authenticatorData),
+        signature: bufToB64url(response.signature) } };
+    if (response.userHandle) { out.response.userHandle = bufToB64url(response.userHandle); }
+    return out;
+  }
+  function showError(message) {
+    errorBox.textContent = message;
+    errorBox.classList.remove('hidden');
+  }
+  button.addEventListener('click', async function () {
+    errorBox.classList.add('hidden');
+    button.disabled = true;
+    try {
+      var begin = await fetch('/auth/webauthn/login/begin', { method: 'POST' });
+      if (!begin.ok) { throw new Error('Passkey sign-in is unavailable.'); }
+      var options = await begin.json();
+      var publicKey = decodeOptions(options.publicKey);
+      var credential = await navigator.credentials.get({ publicKey: publicKey });
+      var payload = assertionJSON(credential);
+      payload.ceremony_id = options.ceremony_id;
+      var finish = await fetch('/auth/webauthn/login/finish', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+      });
+      if (!finish.ok) { throw new Error('Passkey sign-in failed.'); }
+      window.location.href = '/';
+    } catch (err) {
+      showError(err && err.message ? err.message : 'Passkey sign-in failed.');
+    } finally {
+      button.disabled = false;
+    }
+  });
+})();
+</script>
+{{end}}
 </body>
 </html>{{end}}

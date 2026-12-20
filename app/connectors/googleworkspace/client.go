@@ -31,8 +31,12 @@ const (
 	defaultGmailBaseURL   = "https://gmail.googleapis.com/gmail/v1"
 	defaultGoogleTokenURL = "https://oauth2.googleapis.com/token"
 	gmailModifyScope      = "https://www.googleapis.com/auth/gmail.modify"
-	maxGoogleJSONResponse = int64(8 << 20)
-	maxGoogleMIMEResponse = int64(160 << 20)
+	// gmailSettingsBasicScope reads forwarding, filters, send-as and POP/IMAP
+	// settings. Domain-wide delegation must authorize it for the service
+	// account client id in addition to gmail.modify.
+	gmailSettingsBasicScope = "https://www.googleapis.com/auth/gmail.settings.basic"
+	maxGoogleJSONResponse   = int64(8 << 20)
+	maxGoogleMIMEResponse   = int64(160 << 20)
 	// Raw MIME is returned base64-encoded inside a JSON envelope, which expands
 	// it by 4/3. Size the JSON cap from the decoded limit plus envelope headroom
 	// so the decoded check below, not the generic JSON cap, enforces the limit.
@@ -167,14 +171,23 @@ func (c *Client) Test(ctx context.Context) error {
 	return nil
 }
 
-func (c *Client) accessToken(ctx context.Context, subject string, force bool) (string, error) {
+// accessTokenForScopes mints (or reuses) a delegated token for one scope set.
+// Tokens are cached per subject *and* scopes: mail sync keeps its gmail.modify
+// token while ATO settings polling uses gmail.settings.basic, so a deployment
+// that only granted gmail.modify still syncs mail.
+func (c *Client) accessTokenForScopes(ctx context.Context, subject, scopes string, force bool) (string, error) {
 	subject = strings.TrimSpace(subject)
 	if subject == "" {
 		return "", errors.New("google delegated subject is required")
 	}
+	scopes = strings.TrimSpace(scopes)
+	if scopes == "" {
+		return "", errors.New("google scopes are required")
+	}
+	cacheKey := subject + "\x00" + scopes
 	c.tokenMu.Lock()
 	defer c.tokenMu.Unlock()
-	if state := c.tokens[subject]; !force && state.AccessToken != "" && time.Until(state.ExpiresAt) > 2*time.Minute {
+	if state := c.tokens[cacheKey]; !force && state.AccessToken != "" && time.Until(state.ExpiresAt) > 2*time.Minute {
 		return state.AccessToken, nil
 	}
 	now := time.Now().UTC()
@@ -186,7 +199,7 @@ func (c *Client) accessToken(ctx context.Context, subject string, force bool) (s
 		"iss":   c.cfg.ServiceAccountEmail,
 		"sub":   subject,
 		"aud":   c.cfg.TokenURL,
-		"scope": gmailModifyScope,
+		"scope": scopes,
 		"iat":   now.Unix(),
 		"exp":   now.Add(time.Hour).Unix(),
 	}
@@ -228,7 +241,7 @@ func (c *Client) accessToken(ctx context.Context, subject string, force bool) (s
 	if out.ExpiresIn <= 0 {
 		out.ExpiresIn = 3600
 	}
-	c.tokens[subject] = tokenState{AccessToken: out.AccessToken, ExpiresAt: now.Add(time.Duration(out.ExpiresIn) * time.Second)}
+	c.tokens[cacheKey] = tokenState{AccessToken: out.AccessToken, ExpiresAt: now.Add(time.Duration(out.ExpiresIn) * time.Second)}
 	c.setSuccess()
 	return out.AccessToken, nil
 }
@@ -259,9 +272,19 @@ func (c *Client) doJSON(ctx context.Context, subject, method, endpoint string, b
 	return c.doJSONLimit(ctx, subject, method, endpoint, body, out, maxGoogleJSONResponse)
 }
 
+// doSettingsJSON performs a Gmail settings call with gmail.settings.basic
+// instead of the mail-scoped gmail.modify token.
+func (c *Client) doSettingsJSON(ctx context.Context, subject, method, endpoint string, out any) error {
+	return c.doJSONScoped(ctx, subject, method, endpoint, nil, out, maxGoogleJSONResponse, gmailSettingsBasicScope)
+}
+
 // doJSONLimit is doJSON with an explicit response cap for endpoints whose
 // payload legitimately exceeds the generic JSON limit, such as raw MIME.
 func (c *Client) doJSONLimit(ctx context.Context, subject, method, endpoint string, body any, out any, limit int64) error {
+	return c.doJSONScoped(ctx, subject, method, endpoint, body, out, limit, gmailModifyScope)
+}
+
+func (c *Client) doJSONScoped(ctx context.Context, subject, method, endpoint string, body any, out any, limit int64, scopes string) error {
 	var encoded []byte
 	var err error
 	if body != nil {
@@ -271,7 +294,7 @@ func (c *Client) doJSONLimit(ctx context.Context, subject, method, endpoint stri
 		}
 	}
 	for attempt := 0; attempt < 4; attempt++ {
-		token, err := c.accessToken(ctx, subject, attempt > 0)
+		token, err := c.accessTokenForScopes(ctx, subject, scopes, attempt > 0)
 		if err != nil {
 			return err
 		}
@@ -342,6 +365,17 @@ func readLimited(r io.Reader, limit int64) ([]byte, error) {
 	return b, nil
 }
 
+// APIError is a non-2xx Google API response. Error text matches the historical
+// formatted errors; ATO settings polling inspects Status to degrade on 403.
+type APIError struct {
+	Status  int
+	Message string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("google api status %d: %s", e.Status, e.Message)
+}
+
 func googleError(status int, body []byte) error {
 	var envelope struct {
 		Error struct {
@@ -358,7 +392,7 @@ func googleError(status int, body []byte) error {
 	if len(message) > 1024 {
 		message = message[:1024]
 	}
-	return fmt.Errorf("google api status %d: %s", status, message)
+	return &APIError{Status: status, Message: message}
 }
 
 type cursorState struct {
@@ -636,3 +670,132 @@ func (c *Client) StopWatch(ctx context.Context, mailbox string) error {
 }
 
 func (c *Client) TopicName() string { return c.cfg.TopicName }
+
+// Account-takeover (ATO) settings primitives.
+//
+// Required Gmail scopes (authorized for the service account client id through
+// domain-wide delegation):
+//   - gmail.settings.basic: read forwarding addresses, auto-forwarding,
+//     filters, send-as, POP and IMAP settings.
+//   - gmail.settings.sharing only if an operator later adds/edits forwarding
+//     addresses; this package only reads them.
+//
+// A 403 (scope not delegated, or an admin policy that blocks the settings API)
+// is returned as *APIError so the ATO poller can record a "forbidden" health
+// state instead of crashing the connector.
+
+// ForwardingAddress is one Gmail forwarding address registered on a mailbox.
+type ForwardingAddress struct {
+	ForwardingEmail    string `json:"forwardingEmail"`
+	VerificationStatus string `json:"verificationStatus"`
+}
+
+// AutoForwarding is the mailbox-wide Gmail auto-forward setting.
+type AutoForwarding struct {
+	Enabled      bool   `json:"enabled"`
+	EmailAddress string `json:"emailAddress"`
+	Disposition  string `json:"disposition"` // leaveInInbox | archive | trash | markRead
+}
+
+// FilterCriteria is the matching half of a Gmail filter.
+type FilterCriteria struct {
+	From          string `json:"from"`
+	To            string `json:"to"`
+	Subject       string `json:"subject"`
+	Query         string `json:"query"`
+	NegatedQuery  string `json:"negatedQuery"`
+	HasAttachment bool   `json:"hasAttachment"`
+}
+
+// FilterAction is the acting half of a Gmail filter.
+type FilterAction struct {
+	AddLabelIDs    []string `json:"addLabelIds"`
+	RemoveLabelIDs []string `json:"removeLabelIds"`
+	Forward        string   `json:"forward"`
+	Trash          bool     `json:"trash"`
+}
+
+// Filter is one Gmail filter.
+type Filter struct {
+	ID       string         `json:"id"`
+	Criteria FilterCriteria `json:"criteria"`
+	Action   FilterAction   `json:"action"`
+}
+
+// SendAs is one Gmail send-as identity.
+type SendAs struct {
+	SendAsEmail        string `json:"sendAsEmail"`
+	DisplayName        string `json:"displayName"`
+	IsPrimary          bool   `json:"isPrimary"`
+	IsDefault          bool   `json:"isDefault"`
+	TreatAsAlias       bool   `json:"treatAsAlias"`
+	VerificationStatus string `json:"verificationStatus"`
+}
+
+// POPIMAPSettings is the Gmail POP or IMAP access setting.
+type POPIMAPSettings struct {
+	Enabled      bool   `json:"enabled"`
+	AccessWindow string `json:"accessWindow"`
+	Disposition  string `json:"disposition"`
+}
+
+// ListForwardingAddresses returns the forwarding addresses registered on a
+// mailbox (verified or pending).
+func (c *Client) ListForwardingAddresses(ctx context.Context, mailbox string) ([]ForwardingAddress, error) {
+	var out struct {
+		ForwardingAddresses []ForwardingAddress `json:"forwardingAddresses"`
+	}
+	if err := c.doSettingsJSON(ctx, mailbox, http.MethodGet, c.userPath(mailbox, "settings/forwardingAddresses"), &out); err != nil {
+		return nil, err
+	}
+	return out.ForwardingAddresses, nil
+}
+
+// GetAutoForwarding returns the mailbox-wide auto-forwarding configuration.
+func (c *Client) GetAutoForwarding(ctx context.Context, mailbox string) (AutoForwarding, error) {
+	var out AutoForwarding
+	if err := c.doSettingsJSON(ctx, mailbox, http.MethodGet, c.userPath(mailbox, "settings/autoForwarding"), &out); err != nil {
+		return AutoForwarding{}, err
+	}
+	return out, nil
+}
+
+// ListFilters returns every Gmail filter of a mailbox.
+func (c *Client) ListFilters(ctx context.Context, mailbox string) ([]Filter, error) {
+	var out struct {
+		Filter []Filter `json:"filter"`
+	}
+	if err := c.doSettingsJSON(ctx, mailbox, http.MethodGet, c.userPath(mailbox, "settings/filters"), &out); err != nil {
+		return nil, err
+	}
+	return out.Filter, nil
+}
+
+// ListSendAs returns every send-as identity of a mailbox.
+func (c *Client) ListSendAs(ctx context.Context, mailbox string) ([]SendAs, error) {
+	var out struct {
+		SendAs []SendAs `json:"sendAs"`
+	}
+	if err := c.doSettingsJSON(ctx, mailbox, http.MethodGet, c.userPath(mailbox, "settings/sendAs"), &out); err != nil {
+		return nil, err
+	}
+	return out.SendAs, nil
+}
+
+// GetPOPSettings returns the POP access configuration of a mailbox.
+func (c *Client) GetPOPSettings(ctx context.Context, mailbox string) (POPIMAPSettings, error) {
+	var out POPIMAPSettings
+	if err := c.doSettingsJSON(ctx, mailbox, http.MethodGet, c.userPath(mailbox, "settings/pop"), &out); err != nil {
+		return POPIMAPSettings{}, err
+	}
+	return out, nil
+}
+
+// GetIMAPSettings returns the IMAP access configuration of a mailbox.
+func (c *Client) GetIMAPSettings(ctx context.Context, mailbox string) (POPIMAPSettings, error) {
+	var out POPIMAPSettings
+	if err := c.doSettingsJSON(ctx, mailbox, http.MethodGet, c.userPath(mailbox, "settings/imap"), &out); err != nil {
+		return POPIMAPSettings{}, err
+	}
+	return out, nil
+}

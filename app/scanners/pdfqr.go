@@ -13,6 +13,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	_ "golang.org/x/image/bmp"  // register BMP decoding for image XObjects
+	_ "golang.org/x/image/tiff" // register TIFF decoding for image XObjects
+	_ "golang.org/x/image/webp" // register WebP decoding for image XObjects
+
 	"github.com/makiuchi-d/gozxing"
 	"github.com/makiuchi-d/gozxing/qrcode"
 

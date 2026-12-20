@@ -129,15 +129,16 @@ models-bert:
 	  print('inputs: ', [i.name for i in m.graph.input]); \
 	  print('outputs:', [o.name for o in m.graph.output])"
 
-# Run the verdict comparison simulation (no model files required).
+# Generate a reproducible batch of simulated mail (dry run, nothing sent).
 simulate:
-	cd $(APP_DIR) && CGO_ENABLED=1 go run ./cmd/simulate/
+	cd $(APP_DIR) && go run ./cmd/mailsim/ -dry-run -n 20
 
+# Validate the generator with its tests.
 simulate-assert:
-	cd $(APP_DIR) && CGO_ENABLED=1 go run ./cmd/simulate/ -assert
+	cd $(APP_DIR) && go test ./cmd/mailsim/ -count=1
 
 simulate-json:
-	cd $(APP_DIR) && CGO_ENABLED=1 go run ./cmd/simulate/ -format json
+	cd $(APP_DIR) && go run ./cmd/mailsim/ -dry-run -json -n 20
 
 clean:
 	rm -rf bin/ dist/ coverage.out coverage.html

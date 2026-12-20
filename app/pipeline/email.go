@@ -19,17 +19,31 @@ import (
 
 	"github.com/PuerkitoBio/goquery"
 	"github.com/emersion/go-message"
+	_ "github.com/emersion/go-message/charset" // registers decoders for non-UTF-8 bodies and headers
 	"github.com/emersion/go-message/mail"
+	"github.com/gabriel-vasile/mimetype"
 	"github.com/izm1chael/mailhook/connectors"
 	"github.com/izm1chael/mailhook/util"
 	"github.com/makiuchi-d/gozxing"
 	"github.com/makiuchi-d/gozxing/qrcode"
+	_ "golang.org/x/image/bmp"  // register BMP decoding for QR image attachments
+	_ "golang.org/x/image/tiff" // register TIFF decoding for QR image attachments
+	_ "golang.org/x/image/webp" // register WebP decoding for QR image attachments
 )
 
 // Attachment holds a decoded MIME attachment and its computed metadata.
 type Attachment struct {
 	Filename    string
 	ContentType string
+	// DetectedType is the MIME type sniffed from the attachment's magic
+	// bytes, and DetectedExtension the extension mimetype associates with it.
+	// Both are independent of the claimed Content-Type and filename
+	// extension, which are attacker-controlled. Empty when nothing was read.
+	DetectedType      string
+	DetectedExtension string
+	// TypeMismatch is true when the claimed Content-Type contradicts the
+	// sniffed type (see attachmentTypeMismatch).
+	TypeMismatch bool
 	// SHA256 is the hash of the complete attachment. It is empty when
 	// Truncated is true: hashing only the prefix would present a truncated
 	// digest as the real file hash and silently break hash-based detection.
@@ -469,15 +483,19 @@ func buildAttachment(h *mail.AttachmentHeader, body io.Reader, maxBytes int64) *
 
 	ct, _, _ := h.ContentType()
 	ext := strings.ToLower(fileExt(filename))
+	detected, detectedExt := sniffAttachment(raw)
 
 	att := &Attachment{
-		Filename:    filename,
-		ContentType: util.SafeContentType(ct),
-		Extension:   ext,
-		SizeBytes:   int64(len(raw)),
-		IsDangerous: util.DangerousExtension(filename) || util.IsExecutable(ct),
-		Truncated:   truncated,
-		Raw:         raw,
+		Filename:          filename,
+		ContentType:       util.SafeContentType(ct),
+		DetectedType:      detected,
+		DetectedExtension: detectedExt,
+		Extension:         ext,
+		SizeBytes:         int64(len(raw)),
+		IsDangerous:       util.DangerousExtension(filename) || util.IsExecutable(ct) || sniffedExecutable(detected),
+		TypeMismatch:      attachmentTypeMismatch(util.SafeContentType(ct), detected, truncated),
+		Truncated:         truncated,
+		Raw:               raw,
 	}
 	if !truncated {
 		att.SHA256 = util.SHA256Hex(raw)
@@ -712,6 +730,9 @@ var qrImageMIMEs = map[string]bool{
 	"image/jpeg": true,
 	"image/jpg":  true,
 	"image/gif":  true,
+	"image/webp": true,
+	"image/tiff": true,
+	"image/bmp":  true,
 }
 
 func extractQRURLs(atts []Attachment) []string {
@@ -719,11 +740,10 @@ func extractQRURLs(atts []Attachment) []string {
 	var results []string
 
 	for _, att := range atts {
-		ct := strings.ToLower(strings.TrimSpace(att.ContentType))
-		if idx := strings.IndexByte(ct, ';'); idx >= 0 {
-			ct = strings.TrimSpace(ct[:idx])
-		}
-		if !qrImageMIMEs[ct] {
+		// The claimed type and the sniffed type are both considered: a QR is
+		// worth decoding whatever the attachment says it is, and the sniffed
+		// type catches images with a lying extension or Content-Type.
+		if !qrImageMIMEs[normalizeMIME(att.ContentType)] && !qrImageMIMEs[normalizeMIME(att.DetectedType)] {
 			continue
 		}
 		if att.SizeBytes > qrMaxImageBytes {
@@ -873,4 +893,107 @@ func fileExt(filename string) string {
 		return ""
 	}
 	return filename[idx:]
+}
+
+// maxSniffBytes bounds how much of an attachment is handed to content
+// sniffing. Every format mimetype identifies has its signature in the first
+// few hundred bytes; the cap only avoids copying a huge attachment.
+const maxSniffBytes = 8192
+
+// sniffAttachment returns the MIME type and filename extension detected from
+// the attachment's magic bytes. It returns ("", "") for empty data.
+func sniffAttachment(raw []byte) (mimeType, ext string) {
+	if len(raw) == 0 {
+		return "", ""
+	}
+	if len(raw) > maxSniffBytes {
+		raw = raw[:maxSniffBytes]
+	}
+	mt := mimetype.Detect(raw)
+	return normalizeMIME(mt.String()), strings.ToLower(mt.Extension())
+}
+
+// normalizeMIME lowercases a media type and strips its parameters.
+func normalizeMIME(v string) string {
+	v = strings.ToLower(strings.TrimSpace(v))
+	if idx := strings.IndexByte(v, ';'); idx >= 0 {
+		v = strings.TrimSpace(v[:idx])
+	}
+	return v
+}
+
+func mimeTopLevel(v string) string {
+	if idx := strings.IndexByte(v, '/'); idx >= 0 {
+		return v[:idx]
+	}
+	return v
+}
+
+// genericContentTypes are claimed types that carry no information, so a
+// differing sniffed type is not evidence of mislabelling.
+var genericContentTypes = map[string]bool{
+	"application/octet-stream": true,
+	"binary/octet-stream":      true,
+	"application/binary":       true,
+	"application/x-download":   true,
+	"application/unknown":      true,
+	"application/x-unknown":    true,
+}
+
+// attachmentTypeMismatch reports whether the claimed Content-Type contradicts
+// the type sniffed from the bytes. A generic claimed type never conflicts, and
+// text/* may sniff as any other text/* subtype because mail clients routinely
+// label HTML as plain text. Otherwise the types conflict when the top-level
+// media type differs (text/plain that is really a PE executable, image/png
+// that is really a ZIP) or when the bytes are a strong structural type the
+// claimed type does not describe. Truncated attachments are exempt from the
+// second rule: sniffing only saw a prefix, so a container may be misread.
+func attachmentTypeMismatch(claimed, detected string, truncated bool) bool {
+	claimed, detected = normalizeMIME(claimed), normalizeMIME(detected)
+	if claimed == "" || detected == "" || claimed == detected {
+		return false
+	}
+	if genericContentTypes[claimed] {
+		return false
+	}
+	if strings.HasPrefix(claimed, "text/") && strings.HasPrefix(detected, "text/") {
+		return false
+	}
+	if mimeTopLevel(claimed) != mimeTopLevel(detected) {
+		return true
+	}
+	return !truncated && strongContentTypes[detected]
+}
+
+// strongContentTypes are sniffed types with a structural signature that
+// decides how the file must be handled. When one is detected, a different
+// claimed type is a mislabel even if both types are application/*.
+var strongContentTypes = map[string]bool{
+	"application/zip":                               true,
+	"application/x-ole-storage":                     true,
+	"application/pdf":                               true,
+	"application/gzip":                              true,
+	"application/x-rar-compressed":                  true,
+	"application/x-7z-compressed":                   true,
+	"application/x-tar":                             true,
+	"application/vnd.microsoft.portable-executable": true,
+	"application/x-elf":                             true,
+	"application/x-executable":                      true,
+	"application/x-sharedlib":                       true,
+	"application/x-mach-binary":                     true,
+}
+
+// sniffedExecutable reports whether the sniffed type is native executable
+// code. It extends util.IsExecutable with the ELF and Mach-O types mimetype
+// reports, which a claimed extension or Content-Type never reveals.
+func sniffedExecutable(mimeType string) bool {
+	if util.IsExecutable(mimeType) {
+		return true
+	}
+	switch mimeType {
+	case "application/x-elf", "application/x-sharedlib", "application/x-object",
+		"application/x-coredump", "application/x-mach-binary":
+		return true
+	}
+	return false
 }

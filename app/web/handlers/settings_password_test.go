@@ -58,7 +58,7 @@ func TestChangePasswordPersistsBootstrapSetting(t *testing.T) {
 	if err := gdb.First(&got, user.ID).Error; err != nil {
 		t.Fatalf("reload user: %v", err)
 	}
-	if bcrypt.CompareHashAndPassword([]byte(got.PasswordHash), []byte("new password 456")) != nil {
+	if !auth.VerifyPassword("new password 456", got.PasswordHash) {
 		t.Fatal("User row does not contain the new password hash")
 	}
 
@@ -123,7 +123,7 @@ func TestChangePasswordAllowsNonAdminRole(t *testing.T) {
 	if err := gdb.First(&got, user.ID).Error; err != nil {
 		t.Fatalf("reload user: %v", err)
 	}
-	if bcrypt.CompareHashAndPassword([]byte(got.PasswordHash), []byte("new password 456")) != nil {
+	if !auth.VerifyPassword("new password 456", got.PasswordHash) {
 		t.Fatal("viewer password was not updated")
 	}
 	var setting db.AppSetting

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -29,6 +30,8 @@ type Middleware struct {
 	trustedProxies []*net.IPNet
 	csrfSecret     []byte
 	secureCookies  bool // set Secure flag on cookies; false only for local HTTP dev
+	tokens         *APITokenAuth
+	tokenLimiter   *LoginRateLimiter // optional: throttles failed API token attempts
 }
 
 // NewMiddleware creates a Middleware backed by the given session store.
@@ -49,10 +52,29 @@ func NewMiddleware(store *Store, trustedCIDRs []string, csrfSecret []byte, secur
 	return m
 }
 
-// Require wraps a handler to require a valid session.
+// SetAPITokenAuth enables bearer API token authentication in Require. Without
+// it only session cookies are accepted.
+func (m *Middleware) SetAPITokenAuth(t *APITokenAuth) { m.tokens = t }
+
+// SetTokenRateLimiter reuses the login limiter for failed API token attempts.
+// Buckets are keyed separately from password logins so an automation client
+// with a stale token cannot lock a user out of the login form.
+func (m *Middleware) SetTokenRateLimiter(l *LoginRateLimiter) { m.tokenLimiter = l }
+
+// Require wraps a handler to require a valid session cookie or API token.
 // API paths (/api/*) return 401 JSON on failure; page paths redirect to /login.
 func (m *Middleware) Require(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if raw, presented := apiTokenFromRequest(r); presented {
+			sess, ok := m.authenticateAPIToken(w, r, raw)
+			if !ok {
+				return
+			}
+			ctx := context.WithValue(r.Context(), sessionContextKey, sess)
+			ctx = context.WithValue(ctx, tokenAuthContextKey, true)
+			next(w, r.WithContext(ctx))
+			return
+		}
 		cookie, err := r.Cookie(sessionCookieName)
 		if err != nil || cookie.Value == "" {
 			m.unauthorized(w, r)
@@ -82,8 +104,15 @@ func (m *Middleware) Require(next http.HandlerFunc) http.HandlerFunc {
 // CSRF verifies the double-submit CSRF token. The cookie value is a signed
 // "nonce.HMAC" pair — the HMAC prevents cookie-tossing attacks where an attacker
 // with subdomain XSS injects a forged cookie they also control the header value for.
+// Token-authenticated requests are exempt: they carry an explicit credential
+// instead of an ambient cookie, so there is nothing for a cross-site request
+// to forge. Cookie-authenticated requests still require the token.
 func (m *Middleware) CSRF(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if TokenAuthenticated(r) {
+			next(w, r)
+			return
+		}
 		token := r.Header.Get(csrfHeaderName)
 		if token == "" {
 			token = r.FormValue(csrfFormField)
@@ -239,6 +268,54 @@ func extractRemoteIP(remoteAddr string) string {
 		return remoteAddr
 	}
 	return host
+}
+
+// apiTokenFromRequest extracts a presented API token. Authorization must use
+// the Bearer scheme; X-API-Key is accepted as a convenience. A non-Bearer
+// Authorization header is ignored so unrelated auth schemes fall back to the
+// session cookie path. presented is true whenever a token header was sent, so
+// an empty Bearer value still fails closed instead of silently using a cookie.
+func apiTokenFromRequest(r *http.Request) (raw string, presented bool) {
+	const bearer = "Bearer "
+	if h := strings.TrimSpace(r.Header.Get("Authorization")); h != "" {
+		if len(h) >= len(bearer) && strings.EqualFold(h[:len(bearer)], bearer) {
+			return strings.TrimSpace(h[len(bearer):]), true
+		}
+	}
+	if key := strings.TrimSpace(r.Header.Get("X-API-Key")); key != "" {
+		return key, true
+	}
+	return "", false
+}
+
+// authenticateAPIToken validates a bearer token and applies the optional
+// failure limiter. Successful requests reset the bucket so normal automation
+// is never throttled; failed guesses accumulate the limiter's normal policy.
+func (m *Middleware) authenticateAPIToken(w http.ResponseWriter, r *http.Request, raw string) (*Session, bool) {
+	if m.tokens == nil {
+		m.unauthorized(w, r)
+		return nil, false
+	}
+	limitKey := ""
+	if m.tokenLimiter != nil {
+		limitKey = "api-token:" + m.ClientIP(r)
+		if allowed, retryAfter := m.tokenLimiter.Allow(limitKey); !allowed {
+			w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds()+0.5)))
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			w.Write([]byte(`{"error":"too many failed token attempts"}`)) // nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
+			return nil, false
+		}
+	}
+	sess, ok := m.tokens.Authenticate(raw)
+	if !ok {
+		m.unauthorized(w, r)
+		return nil, false
+	}
+	if m.tokenLimiter != nil {
+		m.tokenLimiter.Reset(limitKey)
+	}
+	return sess, true
 }
 
 func (m *Middleware) unauthorized(w http.ResponseWriter, r *http.Request) {

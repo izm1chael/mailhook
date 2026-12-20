@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/richardlehane/mscfb"
+
 	"github.com/izm1chael/mailhook/pipeline"
 )
 
@@ -25,6 +27,8 @@ const (
 	oleMaxZIPTotalBytes  = 64 << 20 // max uncompressed bytes read across members
 	oleMaxFindings       = 64       // max findings reported per email
 	oleMaxPECandidates   = 128      // max MZ candidates examined per buffer
+	oleMaxStreams        = 512      // max CFB directory entries walked
+	oleStreamByteLimit   = 8 << 20  // max bytes read from one CFB stream
 )
 
 // oleCompoundMagic is the OLE2 / Compound File Binary signature.
@@ -146,11 +150,78 @@ func oleAddFinding(findings *[]OLEFinding, seen map[string]struct{}, filename, t
 	*findings = append(*findings, OLEFinding{Filename: filename, Token: token, Detail: detail})
 }
 
-// oleInspectCompound walks an OLE2 compound file with plain bounded byte
+// oleInspectCompound walks an OLE2 compound file with the mscfb parser and
+// applies the macro/auto-exec/embedded-executable heuristics to each stream.
+// When the buffer is not a parsable CFB (truncated or deliberately malformed),
+// it falls back to bounded byte matching over the raw data, so breaking the
+// directory cannot hide indicators.
+func oleInspectCompound(ctx context.Context, filename string, data []byte, findings *[]OLEFinding, seen map[string]struct{}) {
+	if ctx.Err() != nil {
+		return
+	}
+	if oleInspectCFBStreams(ctx, filename, data, findings, seen) {
+		return
+	}
+	oleInspectCompoundRaw(ctx, filename, data, findings, seen)
+}
+
+// oleInspectCFBStreams parses data as a Compound File Binary and inspects each
+// stream's content. It reports whether the file parsed: a false result means
+// the caller should fall back to raw matching.
+func oleInspectCFBStreams(ctx context.Context, filename string, data []byte, findings *[]OLEFinding, seen map[string]struct{}) bool {
+	r, err := mscfb.New(bytes.NewReader(data))
+	if err != nil {
+		return false
+	}
+	for streams := 0; ; streams++ {
+		if ctx.Err() != nil || len(*findings) >= oleMaxFindings || streams >= oleMaxStreams {
+			return true
+		}
+		entry, err := r.Next()
+		if err != nil || entry == nil {
+			// io.EOF ends the walk; a read error mid-chain leaves the
+			// streams inspected so far as evidence.
+			return true
+		}
+		if oleMacroPath(entry.Name, entry.Path) {
+			oleAddFinding(findings, seen, filename, "ole_macro", "VBA macro container present: "+entry.Name)
+		}
+		if entry.FileInfo().IsDir() {
+			continue // storage object, not a stream
+		}
+		// Read at most oleStreamByteLimit of the stream; a hostile stream
+		// size must not turn into an unbounded allocation.
+		body, _ := io.ReadAll(io.LimitReader(entry, oleStreamByteLimit))
+		for _, trigger := range []string{"AutoOpen", "AutoExec", "Document_Open", "Workbook_Open"} {
+			if attachIndexUTF16LE(body, trigger) >= 0 || attachIndexFold(body, trigger) >= 0 {
+				oleAddFinding(findings, seen, filename, "ole_autoexec", "auto-exec macro trigger: "+trigger)
+			}
+		}
+		if off, ok := oleFindPE(body, oleMaxPECandidates); ok {
+			oleAddFinding(findings, seen, filename, "ole_embedded_executable",
+				fmt.Sprintf("embedded PE executable at offset %d in stream %s", off, entry.Name))
+		}
+	}
+}
+
+// oleMacroPath reports whether a directory entry name or one of its parent
+// storages marks a VBA macro container.
+func oleMacroPath(name string, path []string) bool {
+	parts := append(append([]string{}, path...), name)
+	for _, p := range parts {
+		switch strings.ToLower(p) {
+		case "vba", "_vba_project", "macros", "vbaproject.bin", "project":
+			return true
+		}
+	}
+	return false
+}
+
+// oleInspectCompoundRaw walks an OLE2 compound file with plain bounded byte
 // matching. Directory entry names are stored UTF-16LE while macro source and
 // trigger strings may appear as ASCII or UTF-16LE, so both encodings are
 // checked. No sector chain is followed, which keeps malformed files harmless.
-func oleInspectCompound(ctx context.Context, filename string, data []byte, findings *[]OLEFinding, seen map[string]struct{}) {
+func oleInspectCompoundRaw(ctx context.Context, filename string, data []byte, findings *[]OLEFinding, seen map[string]struct{}) {
 	if ctx.Err() != nil {
 		return
 	}

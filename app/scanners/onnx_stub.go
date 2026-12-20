@@ -30,3 +30,7 @@ func (o *ONNXScanner) Close() {}
 func (o *ONNXScanner) SetEnabled(_ bool) {}
 
 func (o *ONNXScanner) IsEnabled() bool { return false }
+
+// SetCalibration mirrors the ai build's API; without models there is nothing
+// to calibrate.
+func (o *ONNXScanner) SetCalibration(_ PlattCalibration) {}
