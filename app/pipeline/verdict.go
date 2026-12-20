@@ -3,11 +3,30 @@ package pipeline
 import (
 	"encoding/json"
 	"fmt"
+	netmail "net/mail"
 	"strings"
+
+	"golang.org/x/net/publicsuffix"
 )
 
 // ScanResult is returned by each scanner. Verdict values signal the pipeline
 // what kind of threat (if any) was found.
+//
+// Score is scanner-specific and NOT a uniform unit:
+//   - rspamd:           spam points (thresholds: config SpamScore/RejectScore)
+//   - virustotal:       number of engines that flagged the sample
+//   - ipreputation:     AbuseIPDB confidence, 0-100
+//   - identityrisk:     risk points, 0-100
+//   - authanalysis:     risk points, 0-100
+//   - archiveinspect:   risk points, 0-100
+//   - onnx:             model probability, 0.0-1.0
+//   - htmlsmuggling:    heuristic weight, 0.0-1.0
+//   - hiddentextdetect: heuristic weight, 0.0-1.0
+//   - nrdcheck:         heuristic weight, 0.0-1.0
+//   - malwarebazaar:    1.0 on a match
+//
+// The enterprise policy engine consumes Finding.Score as 0-100 risk, so
+// pipeline normalises probabilities via findingRiskScore before converting.
 type ScanResult struct {
 	Scanner string
 	Verdict string // clean | suspicious | malicious | error | skip
@@ -18,11 +37,17 @@ type ScanResult struct {
 
 // VerdictDecision is the final action the pipeline should take.
 type VerdictDecision struct {
-	Decision   string // pass | quarantine | delete | flag
-	Reason     string
-	Verdict    string  // CLEAN | SPAM | PHISH | MALWARE | SUSPICIOUS
-	Confidence float64 // 0.0–1.0
-	Results    []ScanResult
+	Decision      string // pass | quarantine | delete | flag
+	Reason        string
+	Verdict       string  // CLEAN | SPAM | PHISH | MALWARE | SUSPICIOUS
+	Confidence    float64 // 0.0–1.0
+	Results       []ScanResult
+	RiskScore     float64
+	PolicySetID   uint
+	PolicyVersion int
+	PolicyMode    string
+	PolicySignals json.RawMessage
+	PolicyMatches json.RawMessage
 }
 
 // Thresholds holds the configurable scoring thresholds used by Decide.
@@ -60,6 +85,23 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 		onnxMalicious       bool
 		onnxSuspicious      bool
 		onnxDetail          string
+		identityRiskHit     bool
+		identityRiskScore   float64
+		identityRiskDetail  string
+		archiveRiskHit      bool
+		archiveRiskDetail   string
+		oleHit              bool
+		oleVerdict          string
+		oleDetail           string
+		pdfHit              bool
+		pdfVerdict          string
+		pdfDetail           string
+		pdfQRHit            bool
+		pdfQRDetail         string
+		domainRepHit        bool
+		domainRepDetail     string
+		safeBrowsingHit     bool
+		safeBrowsingDetail  string
 	)
 
 	for _, r := range results {
@@ -102,7 +144,7 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 				hiddenTextDetail = r.Detail
 			}
 		case "virustotal":
-			if r.Verdict == "malicious" {
+			if r.Verdict == "malicious" || r.Verdict == "suspicious" {
 				vtPositives = int(r.Score)
 				vtDetail = r.Detail
 			}
@@ -118,6 +160,44 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 			} else if r.Verdict == "suspicious" {
 				ipSuspicious = true
 				ipDetail = r.Detail
+			}
+		case "identityrisk":
+			if r.Verdict == "suspicious" || r.Verdict == "malicious" {
+				identityRiskHit = true
+				identityRiskScore = r.Score
+				identityRiskDetail = r.Detail
+			}
+		case "archiveinspect":
+			if r.Verdict == "suspicious" || r.Verdict == "malicious" {
+				archiveRiskHit = true
+				archiveRiskDetail = r.Detail
+			}
+		case "oleinspect":
+			if r.Verdict == "suspicious" || r.Verdict == "malicious" {
+				oleHit = true
+				oleVerdict = r.Verdict
+				oleDetail = r.Detail
+			}
+		case "pdfinspect":
+			if r.Verdict == "suspicious" || r.Verdict == "malicious" {
+				pdfHit = true
+				pdfVerdict = r.Verdict
+				pdfDetail = r.Detail
+			}
+		case "pdfqr":
+			if r.Verdict == "suspicious" || r.Verdict == "malicious" {
+				pdfQRHit = true
+				pdfQRDetail = r.Detail
+			}
+		case "domainrep":
+			if r.Verdict == "suspicious" || r.Verdict == "malicious" {
+				domainRepHit = true
+				domainRepDetail = r.Detail
+			}
+		case "safebrowsing":
+			if r.Verdict == "malicious" {
+				safeBrowsingHit = true
+				safeBrowsingDetail = r.Detail
 			}
 		case "onnx":
 			if r.Verdict == "malicious" {
@@ -158,8 +238,34 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 	if urlHit {
 		return decided("quarantine", "PHISH", fmt.Sprintf("URL threat feed match: %s", urlDetail), 0.97, results)
 	}
+	if safeBrowsingHit {
+		return decided("quarantine", "PHISH", "Safe Browsing: "+safeBrowsingDetail, 0.95, results)
+	}
 	if onnxMalicious {
 		return decided("quarantine", "PHISH", "AI phishing URL: "+onnxDetail, 0.87, results)
+	}
+	if identityRiskHit && identityRiskScore >= 55 {
+		return decided("quarantine", "PHISH", "Identity impersonation: "+identityRiskDetail, 0.86, results)
+	}
+
+	// ── Priority 3.4: Malicious document attachments ────────────────────────
+	if oleHit && oleVerdict == "malicious" {
+		return decided("quarantine", "MALWARE", "OLE/OOXML inspection: "+oleDetail, 0.85, results)
+	}
+	if pdfHit && pdfVerdict == "malicious" {
+		return decided("quarantine", "MALWARE", "PDF inspection: "+pdfDetail, 0.82, results)
+	}
+
+	// ── Priority 3.5: Risky archives and documents ─────────────────────────
+	if archiveRiskHit {
+		return decided("quarantine", "SUSPICIOUS", "Archive inspection: "+archiveRiskDetail, 0.78, results)
+	}
+	if oleHit || pdfHit {
+		detail := oleDetail
+		if detail == "" {
+			detail = pdfDetail
+		}
+		return decided("quarantine", "SUSPICIOUS", "Attachment inspection: "+detail, 0.78, results)
 	}
 
 	// ── Priority 4: Rspamd spam threshold ────────────────────────────────────
@@ -167,6 +273,14 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 		return decided("quarantine", "SPAM",
 			fmt.Sprintf("Rspamd score %.1f ≥ spam threshold %.1f", rspamdScore, t.SpamScore),
 			scaleConfidence(rspamdScore, t.SpamScore, t.RejectScore), results)
+	}
+
+	// ── Priority 4.5: DMARC failure for the visible From domain ─────────────
+	// A published reject/quarantine policy combined with an explicit DMARC
+	// failure means the domain owner asked receivers to distrust this mail:
+	// that is a strong spoofing signal even without other scanners.
+	if reason, ok := dmarcFailureStrongSignal(email); ok {
+		return decided("quarantine", "PHISH", reason, 0.85, results)
 	}
 
 	// ── Priority 5: Executable attachment ────────────────────────────────────
@@ -186,7 +300,7 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 	if onnxSuspicious {
 		// Suspicious DGA alone is not enough to quarantine, but combined with
 		// auth failure or a newly registered domain it tips the balance.
-		authOK := email.SPFResult == "pass" || email.DKIMResult == "pass" || email.DMARCResult == "pass"
+		authOK := alignedAuthPass(email)
 		if !authOK || nrdHit {
 			return decided("quarantine", "SUSPICIOUS", "AI DGA + auth/nrd: "+onnxDetail, 0.75, results)
 		}
@@ -194,9 +308,31 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 
 	// ── Priority 6: Suspicious signals (require 2+) ──────────────────────────
 	var suspiciousReasons []string
-	allAuthFail := email.SPFResult != "pass" && email.DKIMResult != "pass" && email.DMARCResult != "pass"
-	if allAuthFail {
-		suspiciousReasons = append(suspiciousReasons, "SPF/DKIM/DMARC all failed")
+	authFailures := 0
+	// A verified (or trusted) aligned SPF/DKIM/DMARC pass is mitigating: an
+	// attacker cannot make an aligned pass for a domain they do not control.
+	if !alignedAuthPass(email) {
+		for _, result := range []string{
+			effectiveAuthValue(email.VerifiedSPF, email.SPFResult),
+			effectiveAuthValue(email.VerifiedDKIM, email.DKIMResult),
+			effectiveAuthValue(email.VerifiedDMARC, email.DMARCResult),
+		} {
+			if explicitAuthFailure(result) {
+				authFailures++
+			}
+		}
+	}
+	if authFailures > 0 {
+		suspiciousReasons = append(suspiciousReasons, fmt.Sprintf("sender authentication failed (%d/3)", authFailures))
+	}
+	if domainRepHit {
+		suspiciousReasons = append(suspiciousReasons, fmt.Sprintf("domain blocklist: %s", domainRepDetail))
+	}
+	if email.HadMIMEErrors {
+		suspiciousReasons = append(suspiciousReasons, "MIME parse incomplete (some parts skipped)")
+	}
+	if n := truncatedAttachmentCount(email.Attachments); n > 0 {
+		suspiciousReasons = append(suspiciousReasons, fmt.Sprintf("%d attachment(s) truncated at scan size cap", n))
 	}
 	if ipSuspicious {
 		suspiciousReasons = append(suspiciousReasons, fmt.Sprintf("IP reputation: %s", ipDetail))
@@ -210,18 +346,18 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 	if hiddenTextHit {
 		suspiciousReasons = append(suspiciousReasons, fmt.Sprintf("hidden text/zero-font: %s", hiddenTextDetail))
 	}
+	if pdfQRHit {
+		suspiciousReasons = append(suspiciousReasons, "QR code in PDF: "+pdfQRDetail)
+	}
 	if len(suspiciousReasons) >= 2 {
 		return decided("quarantine", "SUSPICIOUS", strings.Join(suspiciousReasons, "; "), 0.60, results)
-	}
-	if len(suspiciousReasons) == 1 {
-		return decided("flag", "SUSPICIOUS", suspiciousReasons[0], 0.40, results)
 	}
 
 	// ── Fail-closed: critical scanner unavailable, errored, or timed out ────────
 	// "skip" = scanner is deliberately disabled (no rules loaded). Not a failure.
 	// "error" = scanner failed to run (unavailable daemon, timeout, decode error).
-	// When a critical scanner returns "error", quarantine rather than pass — a
-	// missing clamd/rspamd is not the same as a clean scan.
+	// When a critical scanner returns "error", quarantine rather than pass or
+	// flag — a missing clamd/rspamd is not the same as a clean scan.
 	criticalScanners := map[string]bool{"clamav": true, "yara": true, "rspamd": true}
 	for _, r := range results {
 		if criticalScanners[r.Scanner] && r.Verdict == "error" {
@@ -229,6 +365,10 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 				fmt.Sprintf("%s scan failed or timed out — manual review required", r.Scanner),
 				0.5, results)
 		}
+	}
+
+	if len(suspiciousReasons) == 1 {
+		return decided("flag", "SUSPICIOUS", suspiciousReasons[0], 0.40, results)
 	}
 
 	// ── Clean ─────────────────────────────────────────────────────────────────
@@ -245,6 +385,136 @@ func decided(decision, verdict, reason string, confidence float64, results []Sca
 	}
 }
 
+// explicitAuthFailure reports whether an SPF/DKIM/DMARC result is an explicit
+// failure. Absent results ("none" or "") are not failures: most legitimate
+// mail carries no Authentication-Results header at all.
+func explicitAuthFailure(result string) bool {
+	switch result {
+	case "fail", "softfail", "temperror", "permerror":
+		return true
+	default:
+		return false
+	}
+}
+
+// effectiveAuthValue prefers a native verification result over a header value.
+// A "none" verification result means nothing could be established (no record,
+// no sending IP, no policy), so a trusted Authentication-Results value is
+// still used as fallback. Untrusted header values never reach SPFResult etc.
+func effectiveAuthValue(verified, header string) string {
+	if verified != "" && verified != "none" {
+		return verified
+	}
+	if header != "" {
+		return header
+	}
+	return "none"
+}
+
+// emailFromDomain returns the validated domain of the visible From address,
+// or "" when From is missing or malformed.
+func emailFromDomain(email *Email) string {
+	addr := strings.TrimSpace(email.FromAddress)
+	if addr == "" {
+		addr = strings.TrimSpace(email.From)
+	}
+	if parsed, err := netmail.ParseAddress(addr); err == nil {
+		addr = parsed.Address
+	}
+	at := strings.LastIndexByte(addr, '@')
+	if at < 0 || at == len(addr)-1 {
+		return ""
+	}
+	domain := strings.ToLower(strings.Trim(strings.TrimSpace(addr[at+1:]), "."))
+	if !validDomainName(domain) {
+		return ""
+	}
+	return domain
+}
+
+// validDomainName reports whether domain is a syntactically valid LDH name.
+func validDomainName(domain string) bool {
+	if len(domain) == 0 || len(domain) > 253 {
+		return false
+	}
+	labels := strings.Split(domain, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if r != '-' && r != '_' && !(r >= '0' && r <= '9') && !(r >= 'a' && r <= 'z') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// alignedDomain reports whether candidate is aligned with from: identical,
+// a subdomain of it, or sharing the same organizational domain (relaxed
+// alignment, the DMARC default).
+func alignedDomain(candidate, from string) bool {
+	candidate = strings.ToLower(strings.TrimSpace(candidate))
+	if candidate == "" || from == "" {
+		return false
+	}
+	if candidate == from || strings.HasSuffix(candidate, "."+from) {
+		return true
+	}
+	org := func(d string) string {
+		if o, err := publicsuffix.EffectiveTLDPlusOne(d); err == nil {
+			return o
+		}
+		return d
+	}
+	return org(candidate) == org(from)
+}
+
+// alignedAuthPass reports whether the message has an aligned authentication
+// pass: DMARC pass, or SPF/DKIM pass whose authenticated domain aligns with
+// the visible From domain. With no usable From domain it falls back to the
+// historical "any mechanism passed" behaviour.
+func alignedAuthPass(email *Email) bool {
+	from := emailFromDomain(email)
+	spf := effectiveAuthValue(email.VerifiedSPF, email.SPFResult)
+	dkim := effectiveAuthValue(email.VerifiedDKIM, email.DKIMResult)
+	dmarc := effectiveAuthValue(email.VerifiedDMARC, email.DMARCResult)
+	if from == "" {
+		return spf == "pass" || dkim == "pass" || dmarc == "pass"
+	}
+	if dmarc == "pass" {
+		return true
+	}
+	if spf == "pass" && alignedDomain(email.SPFDomain, from) {
+		return true
+	}
+	return dkim == "pass" && alignedDomain(email.DKIMDomain, from)
+}
+
+// dmarcFailureStrongSignal reports an explicit DMARC failure for a valid From
+// domain when the domain publishes a reject/quarantine policy. A p=none
+// policy explicitly asks receivers not to act on failure, so it is left to
+// the ordinary suspicious-signal aggregation.
+func dmarcFailureStrongSignal(email *Email) (string, bool) {
+	dmarc := effectiveAuthValue(email.VerifiedDMARC, email.DMARCResult)
+	if !explicitAuthFailure(dmarc) {
+		return "", false
+	}
+	from := emailFromDomain(email)
+	if from == "" {
+		return "", false
+	}
+	policy := strings.ToLower(strings.TrimSpace(email.DMARCPolicy))
+	if policy != "reject" && policy != "quarantine" {
+		return "", false
+	}
+	return fmt.Sprintf("DMARC %s for From domain %s (policy %s)", dmarc, from, policy), true
+}
+
 func scaleConfidence(score, low, high float64) float64 {
 	if high <= low {
 		return 0.70
@@ -254,6 +524,50 @@ func scaleConfidence(score, low, high float64) float64 {
 		return 0.99
 	}
 	return 0.70 + 0.29*ratio
+}
+
+// findingRiskScoreForResult returns the 0-100 risk contribution of one scanner
+// result for the policy engine. Clean and skipped results carry no risk even
+// when the scanner reports a raw score (e.g. ONNX emits its best probability
+// for clean mail too).
+func findingRiskScoreForResult(r ScanResult) float64 {
+	if r.Verdict == "clean" || r.Verdict == "skip" {
+		return 0
+	}
+	return findingRiskScore(r.Scanner, r.Score)
+}
+
+// findingRiskScore converts a scanner-specific Score onto the 0-100 risk scale
+// consumed by the enterprise policy engine. Probability-like scores (0-1) are
+// rescaled; values already on a risk scale pass through clamped. Counts and
+// spam points cannot be converted without the scanner's own denominator and are
+// clamped as-is (see the units documented on ScanResult.Score).
+func findingRiskScore(scanner string, score float64) float64 {
+	switch scanner {
+	case "onnx", "htmlsmuggling", "hiddentextdetect", "nrdcheck", "malwarebazaar":
+		if score > 0 && score <= 1 {
+			return score * 100
+		}
+	}
+	if score < 0 {
+		return 0
+	}
+	if score > 100 {
+		return 100
+	}
+	return score
+}
+
+// truncatedAttachmentCount reports how many attachments were cut off at the
+// size cap and therefore were only partially scanned.
+func truncatedAttachmentCount(atts []Attachment) int {
+	n := 0
+	for _, a := range atts {
+		if a.Truncated {
+			n++
+		}
+	}
+	return n
 }
 
 func executableExtensions(atts []Attachment) []string {

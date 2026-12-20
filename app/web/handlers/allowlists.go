@@ -266,14 +266,15 @@ func (h *AllowlistsHandler) BulkImport(w http.ResponseWriter, r *http.Request) {
 
 func (h *AllowlistsHandler) auditList(r *http.Request, action, value string) {
 	actor := actorFromRequest(r)
-	h.gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
-		return tx.Create(&db.AuditLog{
-			Action:    action,
-			Actor:     actor,
-			Note:      value,
-			CreatedAt: time.Now(),
-		}).Error
-	})
+	if err := h.gdb.AppendAudit(&db.AuditLog{
+		OrganizationID: requestOrgID(r),
+		Action:         action,
+		Actor:          actor,
+		Note:           value,
+		CreatedAt:      time.Now(),
+	}); err != nil {
+		h.log.Error("allowlist audit write failed", "action", action, "err", err)
+	}
 }
 
 // detectEntryType returns the entry type ("address" or "domain") and validates the format.

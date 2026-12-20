@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -60,13 +61,14 @@ func (r *Rspamd) Name() string { return "rspamd" }
 func (r *Rspamd) Scan(ctx context.Context, email *pipeline.Email) pipeline.ScanResult {
 	r.mu.RLock()
 	enabled := r.enabled
+	url := r.url
 	r.mu.RUnlock()
 	if !enabled {
 		return pipeline.ScanResult{Scanner: r.Name(), Verdict: "skip", Detail: "disabled"}
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		r.url+"/checkv2", bytes.NewReader(email.Raw))
+		url+"/checkv2", bytes.NewReader(email.Raw))
 	if err != nil {
 		return pipeline.ScanResult{Scanner: r.Name(), Verdict: "error", Detail: err.Error()}
 	}
@@ -80,6 +82,11 @@ func (r *Rspamd) Scan(ctx context.Context, email *pipeline.Email) pipeline.ScanR
 		return pipeline.ScanResult{Scanner: r.Name(), Verdict: "error", Detail: "rspamd unavailable: " + err.Error()}
 	}
 	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return pipeline.ScanResult{Scanner: r.Name(), Verdict: "error",
+			Detail: fmt.Sprintf("rspamd returned HTTP %d", resp.StatusCode)}
+	}
 
 	var rr rspamdResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1*1024*1024)).Decode(&rr); err != nil {
@@ -113,8 +120,12 @@ func (r *Rspamd) LearnHam(ctx context.Context, raw []byte) error {
 }
 
 func (r *Rspamd) learn(ctx context.Context, endpoint string, raw []byte) error {
+	r.mu.RLock()
+	url := r.url
+	r.mu.RUnlock()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		r.url+endpoint, bytes.NewReader(raw))
+		url+endpoint, bytes.NewReader(raw))
 	if err != nil {
 		return err
 	}
@@ -136,7 +147,11 @@ func (r *Rspamd) learn(ctx context.Context, endpoint string, raw []byte) error {
 
 // Ping checks whether the Rspamd server is reachable.
 func (r *Rspamd) Ping(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.url+"/ping", nil)
+	r.mu.RLock()
+	url := r.url
+	r.mu.RUnlock()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url+"/ping", nil)
 	if err != nil {
 		return err
 	}
@@ -153,13 +168,18 @@ func (r *Rspamd) Ping(ctx context.Context) error {
 	return nil
 }
 
+// actionToVerdict maps every documented Rspamd action to a MailHook verdict.
+// Unknown actions are treated as suspicious rather than clean so a new Rspamd
+// action name can never silently downgrade a threat.
 func actionToVerdict(action string) string {
-	switch action {
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "", "no action", "accept":
+		return "clean"
 	case "reject":
 		return "malicious"
-	case "add header", "rewrite subject", "greylist":
+	case "soft reject", "add header", "rewrite subject", "greylist":
 		return "suspicious"
 	default:
-		return "clean"
+		return "suspicious"
 	}
 }

@@ -1,6 +1,7 @@
 package db
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -27,6 +28,29 @@ var migrations = []versionedMigration{
 	{7, "add source column to scans and backfill_days to accounts", nil},
 	{8, "invalidate legacy plaintext bearer sessions before storing token digests", migrateV8InvalidateLegacySessions},
 	{9, "add enterprise organizations, connectors, mailboxes, oauth, cursors, subscriptions, queue and dedup ledger", migrateV9EnterpriseFoundation},
+	{10, "add enterprise users, RBAC sessions, audit, policy versions, assignments, feedback and notification channels", migrateV10EnterpriseSuite},
+	{11, "add totp_last_step to users for TOTP replay protection", nil},
+	{12, "add immutable scan origin identity and search indexes", migrateV12OriginIdentity},
+	{13, "add audit hash chain, backfill existing entries and install append-only guards", migrateV13AuditChain},
+	{14, "add durable sandbox detonation queue and scans.sandbox_results", nil},
+}
+
+// migrateV10EnterpriseSuite revokes pre-enterprise sessions. AutoMigrate runs
+// before versioned migrations and adds sessions.user_id/role with
+// DEFAULT 'viewer', so a backfill matching an empty role finds nothing and would
+// silently leave legacy sessions looking like viewers while user_id stays 0.
+// Those sessions predate named users and can never be re-validated by
+// LoadFromDB, so delete them (one forced re-login) rather than trust a
+// fabricated role. Sessions that somehow carry a user id have their role
+// re-derived from the live user row.
+// The bootstrap user itself is created after configuration is loaded because
+// its bcrypt hash is supplied through the environment rather than embedded in SQL.
+func migrateV10EnterpriseSuite(tx *gorm.DB) error {
+	if err := tx.Exec("DELETE FROM sessions WHERE user_id IS NULL OR user_id = 0").Error; err != nil {
+		return err
+	}
+	return tx.Exec(`UPDATE sessions SET role = COALESCE(
+		(SELECT role FROM users WHERE users.id = sessions.user_id), role)`).Error
 }
 
 // migrateV9EnterpriseFoundation creates a default organization and maps every
@@ -104,6 +128,97 @@ func migrateV6AccountUIDMailboxScoped(tx *gorm.DB) error {
 	).Error
 }
 
+// migrateV12OriginIdentity snapshots the current provider identity into the
+// immutable origin_* columns for scans created before those columns existed.
+// For messages already moved to quarantine the original INBOX identity was
+// overwritten by older releases and cannot be recovered; this backfill at
+// least keeps origin and current location consistent for existing rows, while
+// BeforeCreate records the true first-seen identity from now on.
+// Idempotent: only rows without an origin identity are touched.
+func migrateV12OriginIdentity(tx *gorm.DB) error {
+	return tx.Exec(`UPDATE scans SET
+		origin_account_uid = COALESCE(account_uid, ''),
+		origin_imap_uid = COALESCE(imap_uid, 0),
+		origin_imap_mailbox = COALESCE(imap_mailbox, ''),
+		origin_provider_folder_id = COALESCE(provider_folder_id, ''),
+		origin_provider_message_id = COALESCE(provider_message_id, '')
+		WHERE COALESCE(origin_account_uid, '') = ''`).Error
+}
+
+// migrateV13AuditChain assigns every existing audit row to its scan's
+// organization and seals it into the per-organization hash chain. It is
+// idempotent: hashes are recomputed purely from the stored row fields, so a
+// retry after a crash yields the same chain. The append-only triggers (which
+// would reject these backfill updates) are dropped here and reinstalled by
+// installAuditGuards after all migrations have run.
+func migrateV13AuditChain(tx *gorm.DB) error {
+	if err := dropAuditGuards(tx); err != nil {
+		return err
+	}
+	// Ownership first: a scan's organization is authoritative for its events.
+	if err := tx.Exec(`UPDATE audit_logs SET organization_id = COALESCE(
+		(SELECT organization_id FROM scans WHERE scans.id = audit_logs.scan_id), 0)
+		WHERE organization_id = 0 AND scan_id <> 0`).Error; err != nil {
+		return fmt.Errorf("backfill audit organization: %w", err)
+	}
+
+	var rows []AuditLog
+	if err := tx.Order("id ASC").Find(&rows).Error; err != nil {
+		return fmt.Errorf("load audit rows: %w", err)
+	}
+	heads := make(map[uint]string)
+	for i := range rows {
+		row := &rows[i]
+		prev := heads[row.OrganizationID]
+		hash, err := ComputeAuditEntryHash(row, prev)
+		if err != nil {
+			return err
+		}
+		if err := tx.Model(&AuditLog{}).Where("id = ?", row.ID).
+			Updates(map[string]any{"prev_hash": prev, "entry_hash": hash}).Error; err != nil {
+			return fmt.Errorf("seal audit row %d: %w", row.ID, err)
+		}
+		heads[row.OrganizationID] = hash
+	}
+	return nil
+}
+
+// auditGuards makes the audit tables append-only at the storage layer, so even
+// a compromised application process (or a direct sqlite3 edit) cannot rewrite
+// history without dropping a trigger first. Tests that intentionally tamper
+// drop the trigger explicitly.
+var auditGuards = []string{
+	`CREATE TRIGGER IF NOT EXISTS audit_logs_append_only_update BEFORE UPDATE ON audit_logs
+		BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END`,
+	`CREATE TRIGGER IF NOT EXISTS audit_logs_append_only_delete BEFORE DELETE ON audit_logs
+		BEGIN SELECT RAISE(ABORT, 'audit_logs is append-only'); END`,
+	`CREATE TRIGGER IF NOT EXISTS enterprise_audit_logs_append_only_update BEFORE UPDATE ON enterprise_audit_logs
+		BEGIN SELECT RAISE(ABORT, 'enterprise_audit_logs is append-only'); END`,
+	`CREATE TRIGGER IF NOT EXISTS enterprise_audit_logs_append_only_delete BEFORE DELETE ON enterprise_audit_logs
+		BEGIN SELECT RAISE(ABORT, 'enterprise_audit_logs is append-only'); END`,
+}
+
+func installAuditGuards(gdb *gorm.DB) error {
+	for _, stmt := range auditGuards {
+		if err := gdb.Exec(stmt).Error; err != nil {
+			return fmt.Errorf("install audit guard: %w", err)
+		}
+	}
+	return nil
+}
+
+func dropAuditGuards(tx *gorm.DB) error {
+	for _, name := range []string{
+		"audit_logs_append_only_update", "audit_logs_append_only_delete",
+		"enterprise_audit_logs_append_only_update", "enterprise_audit_logs_append_only_delete",
+	} {
+		if err := tx.Exec("DROP TRIGGER IF EXISTS " + name).Error; err != nil {
+			return fmt.Errorf("drop audit guard %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
 // Migrate runs GORM AutoMigrate for all models (additive-only, safe on every startup),
 // then applies any versioned migrations that have not yet been recorded in SchemaVersion.
 // This replaces the standalone seedSchemaVersion call in main.go.
@@ -129,7 +244,14 @@ func (d *DB) Migrate() error {
 		&ProviderSubscription{},
 		&IngestionEvent{},
 		&MessageReceipt{},
+		&SandboxJob{},
 		&ConnectorHealth{},
+		&User{},
+		&EnterpriseAuditLog{},
+		&PolicySet{},
+		&PolicyAssignment{},
+		&DetectionFeedback{},
+		&NotificationChannel{},
 		&CustomFeedEntry{},
 		&NRDCache{},
 		&MalwareBazaarHash{},
@@ -140,12 +262,16 @@ func (d *DB) Migrate() error {
 		}
 	}
 
-	// Determine the highest version already applied.
-	var current SchemaVersion
-	d.DB.Order("version desc").First(&current) // version stays 0 if table is empty
+	// Determine the highest version already applied. A real read error must
+	// abort the upgrade: treating it as version 0 would re-run destructive
+	// migrations (v6/v8/v9) against an already-migrated database.
+	currentVersion, err := currentSchemaVersion(d.DB)
+	if err != nil {
+		return err
+	}
 
 	for _, m := range migrations {
-		if m.version <= current.Version {
+		if m.version <= currentVersion {
 			continue
 		}
 		// Apply the data transform and its schema-version marker in the same
@@ -165,7 +291,28 @@ func (d *DB) Migrate() error {
 		}); err != nil {
 			return fmt.Errorf("migration v%d (%s): %w", m.version, m.note, err)
 		}
-		current.Version = m.version
+		currentVersion = m.version
+	}
+
+	// Reinstall idempotently on every start: a SQLite table rebuild during
+	// AutoMigrate drops triggers attached to the old table.
+	if err := installAuditGuards(d.DB); err != nil {
+		return err
 	}
 	return nil
+}
+
+// currentSchemaVersion returns the highest applied migration version. An empty
+// schema_versions table means 0 (fresh database); any other read error is
+// returned so Migrate can abort instead of assuming a fresh database.
+func currentSchemaVersion(gdb *gorm.DB) (int, error) {
+	var current SchemaVersion
+	err := gdb.Order("version desc").First(&current).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read schema version: %w", err)
+	}
+	return current.Version, nil
 }

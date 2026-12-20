@@ -5,13 +5,14 @@ import (
 	"time"
 
 	"gorm.io/datatypes"
+	"gorm.io/gorm"
 )
 
 // Scan is the primary record created for every email processed by the pipeline.
 // Scanner results are stored as JSON columns to avoid a complex join schema.
 type Scan struct {
 	ID        uint      `gorm:"primaryKey"`
-	CreatedAt time.Time `gorm:"index"`
+	CreatedAt time.Time `gorm:"index;index:idx_scan_verdict_created,priority:2"`
 	UpdatedAt time.Time
 
 	// Provider-neutral ownership and identity. The legacy IMAP fields remain
@@ -30,11 +31,21 @@ type Scan struct {
 	IMAPUID     uint32 `gorm:"uniqueIndex:idx_account_uid,priority:2"`
 	AccountUID  string `gorm:"uniqueIndex:idx_account_uid,priority:1"`
 
+	// Immutable origin identity: where the message was first observed. The
+	// current-location columns above are rewritten after a provider move
+	// (quarantine/release), so traceability and INBOX dedup must use these.
+	// They are populated by BeforeCreate and never updated afterwards.
+	OriginAccountUID        string `gorm:"index"`
+	OriginIMAPUID           uint32
+	OriginIMAPMailbox       string
+	OriginProviderFolderID  string
+	OriginProviderMessageID string
+
 	// Message identity
-	MessageID string
-	Subject   string
-	From      string
-	To        string // comma-separated if multiple
+	MessageID string `gorm:"index"`
+	Subject   string `gorm:"index"`
+	From      string `gorm:"index"`
+	To        string `gorm:"index"` // comma-separated if multiple
 	Date      time.Time
 	SizeBytes int64
 	EMLPath   string // relative path under DataDir/emls/
@@ -82,13 +93,34 @@ type Scan struct {
 	// Hidden text / zero-font detection (optional)
 	HiddenTextHits datatypes.JSON // []HiddenTextHit
 
+	// Attachment static analysis: OLE/OOXML macros and embedded objects.
+	AttachmentFindings datatypes.JSON // []AttachmentFinding
+	// PDF static analysis (JavaScript, OpenAction, Launch, embedded files).
+	PDFFindings datatypes.JSON // []PDFFinding
+	// QR URLs decoded from PDF attachments.
+	PDFQRHits datatypes.JSON // []PDFQRHit
+	// Sandbox detonation results. Written asynchronously by the sandbox
+	// worker after the scan row exists, so it is deliberately not part of the
+	// rescan upsert columns (a rescan must not erase an in-flight verdict).
+	SandboxResults datatypes.JSON // []SandboxResult
+
 	// Full URL list for retrospective re-checking against updated threat feeds.
 	ScannedURLs datatypes.JSON // []string
 
 	// Verdict
-	Verdict       string // CLEAN | SPAM | PHISH | MALWARE | SUSPICIOUS
+	Verdict       string `gorm:"index:idx_scan_verdict_created,priority:1"` // CLEAN | SPAM | PHISH | MALWARE | SUSPICIOUS
 	VerdictReason string
 	Confidence    float64 // 0.0–1.0
+
+	// Enterprise detection and policy context. These fields make every verdict
+	// reproducible after rules change and support monitor-only policy rollout.
+	RiskScore        float64
+	DetectionSignals datatypes.JSON // []DetectionSignal
+	PolicySetID      uint           `gorm:"index"`
+	PolicyVersion    int
+	PolicyMode       string
+	PolicyDecision   string
+	PolicyMatches    datatypes.JSON // []PolicyMatch
 
 	// Lifecycle
 	Status     string `gorm:"index"` // INBOX | QUARANTINED | RELEASED | DELETED | LEARNED_HAM | LEARNED_SPAM
@@ -97,6 +129,21 @@ type Scan struct {
 
 	// Origin
 	Source string `gorm:"index"` // "" (live) | "backfill"
+}
+
+// BeforeCreate snapshots the first-seen provider identity into the immutable
+// origin_* columns. Updates (including the pipeline upsert's DoUpdates clause)
+// never touch them, so a quarantine/release move cannot erase where the
+// message originally came from.
+func (s *Scan) BeforeCreate(*gorm.DB) error {
+	if s.OriginAccountUID == "" {
+		s.OriginAccountUID = s.AccountUID
+		s.OriginIMAPUID = s.IMAPUID
+		s.OriginIMAPMailbox = s.IMAPMailbox
+		s.OriginProviderFolderID = s.ProviderFolderID
+		s.OriginProviderMessageID = s.ProviderMessageID
+	}
+	return nil
 }
 
 // MakeAccountUID builds the globally-unique dedup key for a message.
@@ -200,6 +247,22 @@ type MBResult struct {
 	Source    string `json:"source"`              // "feed"
 }
 
+// SandboxResult is stored inside Scan.SandboxResults as JSON. It mirrors the
+// provider-neutral scanners.SandboxVerdict without making the db package
+// depend on the scanner package.
+type SandboxResult struct {
+	SHA256      string    `json:"sha256"`
+	Filename    string    `json:"filename,omitempty"`
+	TaskID      string    `json:"task_id,omitempty"`
+	Status      string    `json:"status,omitempty"`
+	Verdict     string    `json:"verdict"`
+	Score       float64   `json:"score"`
+	ReportURL   string    `json:"report_url,omitempty"`
+	Signatures  []string  `json:"signatures,omitempty"`
+	Detail      string    `json:"detail,omitempty"`
+	CompletedAt time.Time `json:"completed_at"`
+}
+
 // IPReputationCache stores AbuseIPDB results to avoid redundant API calls.
 type IPReputationCache struct {
 	IP           string `gorm:"primaryKey"`
@@ -248,23 +311,31 @@ type FeedMeta struct {
 
 // Session persists authenticated web sessions across restarts.
 type Session struct {
-	ID         uint   `gorm:"primaryKey"`
-	TokenHash  string `gorm:"column:token;uniqueIndex;not null"` // SHA-256 of bearer token; legacy column name retained for migration safety
-	Username   string `gorm:"not null"`
-	IPAddr     string
-	CreatedAt  time.Time
-	LastSeenAt time.Time `gorm:"index"`
-	ExpiresAt  time.Time `gorm:"index"`
+	ID             uint   `gorm:"primaryKey"`
+	TokenHash      string `gorm:"column:token;uniqueIndex;not null"` // SHA-256 of bearer token; legacy column name retained for migration safety
+	UserID         uint   `gorm:"index"`
+	OrganizationID uint   `gorm:"index"`
+	Username       string `gorm:"not null"`
+	Role           string `gorm:"not null;default:viewer"`
+	IPAddr         string
+	CreatedAt      time.Time
+	LastSeenAt     time.Time `gorm:"index"`
+	ExpiresAt      time.Time `gorm:"index"`
 }
 
 // AuditLog records every action taken on a scan (quarantine, release, delete, learn).
+// Rows are append-only (enforced by SQLite triggers) and hash-chained per
+// organization: EntryHash = HMAC-SHA256(canonical row fields || PrevHash).
 type AuditLog struct {
-	ID        uint   `gorm:"primaryKey"`
-	ScanID    uint   `gorm:"index;not null"`
-	Action    string `gorm:"not null"` // QUARANTINE | RELEASE | DELETE | LEARN_HAM | LEARN_SPAM | RESCAN
-	Actor     string `gorm:"not null"` // "auto" or "user:<name>"
-	Note      string
-	CreatedAt time.Time `gorm:"index"`
+	ID             uint   `gorm:"primaryKey"`
+	OrganizationID uint   `gorm:"index"`
+	ScanID         uint   `gorm:"index;not null"`
+	Action         string `gorm:"not null"` // QUARANTINE | RELEASE | DELETE | LEARN_HAM | LEARN_SPAM | RESCAN
+	Actor          string `gorm:"not null"` // "auto" or "user:<name>"
+	Note           string
+	PrevHash       string    `gorm:"not null;default:''"`
+	EntryHash      string    `gorm:"index;not null;default:''"`
+	CreatedAt      time.Time `gorm:"index"`
 }
 
 // Whitelist entries cause matching emails to bypass or scan-and-release.
@@ -317,19 +388,29 @@ type Account struct {
 	Mailbox       string          `gorm:"not null;default:INBOX"`
 	Quarantine    string          `gorm:"not null;default:Quarantine"`
 	TLSSkipVerify bool            `gorm:"default:false"`
-	BackfillDays  int             `gorm:"default:0"` // 0 = disabled, N = last N days, -1 = all time
-	CreatedAt     time.Time
-	UpdatedAt     time.Time
+	// TLSMode, TLSCAFile, AuthMode, OAuth2AccessToken and OAuth2TokenCommand
+	// mirror config.AccountConfig. Empty values keep the historical implicit-TLS
+	// LOGIN behaviour. The OAuth fields are encrypted at rest like Pass.
+	TLSMode            string          `gorm:"not null;default:''"` // implicit | starttls
+	TLSCAFile          string          `gorm:"not null;default:''"`
+	AuthMode           string          `gorm:"not null;default:''"` // password | xoauth2
+	OAuth2AccessToken  EncryptedString `gorm:"not null;default:''"`
+	OAuth2TokenCommand EncryptedString `gorm:"not null;default:''"`
+	BackfillDays       int             `gorm:"default:0"` // 0 = disabled, N = last N days, -1 = all time
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
 }
 
 // Organization is the top-level isolation boundary. The first enterprise
 // release creates one default organization so existing single-user installs
 // upgrade without changing behaviour.
 type Organization struct {
-	ID        uint   `gorm:"primaryKey"`
-	Slug      string `gorm:"uniqueIndex;not null"`
-	Name      string `gorm:"not null"`
-	Enabled   bool   `gorm:"not null;default:true"`
+	ID   uint   `gorm:"primaryKey"`
+	Slug string `gorm:"uniqueIndex;not null"`
+	Name string `gorm:"not null"`
+	// No default:true: GORM omits zero-valued fields that carry a default tag,
+	// which makes Enabled=false impossible to persist on Create.
+	Enabled   bool `gorm:"not null"`
 	CreatedAt time.Time
 	UpdatedAt time.Time
 }
@@ -341,7 +422,7 @@ type Connector struct {
 	Provider       string `gorm:"uniqueIndex:idx_org_provider_name,priority:2;index;not null"`
 	Name           string `gorm:"uniqueIndex:idx_org_provider_name,priority:3;not null"`
 	Mode           string `gorm:"not null;default:delegated"` // legacy | delegated | application
-	Enabled        bool   `gorm:"not null;default:true"`
+	Enabled        bool   `gorm:"not null"`                   // no default:true, see Organization.Enabled
 	Status         string `gorm:"index;not null;default:pending"`
 	LastError      string
 	LastSyncAt     *time.Time
@@ -359,11 +440,15 @@ type ManagedMailbox struct {
 	DisplayName        string
 	InboxFolderID      string
 	QuarantineFolderID string
-	Enabled            bool `gorm:"not null;default:true"`
-	SyncFrom           time.Time
-	LastSyncAt         *time.Time
-	CreatedAt          time.Time
-	UpdatedAt          time.Time
+	Enabled            bool `gorm:"not null"` // no default:true, see Organization.Enabled
+	// UIDValidity is the last IMAP UIDVALIDITY observed for InboxFolderID.
+	// IMAP UIDs are only meaningful while it is unchanged; a different value
+	// means the mailbox was rebuilt and stored UIDs identify other messages.
+	UIDValidity uint32
+	SyncFrom    time.Time
+	LastSyncAt  *time.Time
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
 }
 
 // OAuthCredential stores provider authorization material encrypted at rest.
@@ -378,6 +463,7 @@ type OAuthCredential struct {
 	RefreshToken   EncryptedString
 	TokenExpiresAt *time.Time
 	Scopes         string
+	Metadata       EncryptedString // provider-specific bootstrap metadata (JSON)
 	CreatedAt      time.Time
 	UpdatedAt      time.Time
 }
@@ -442,6 +528,36 @@ type MessageReceipt struct {
 	CompletedAt       *time.Time
 }
 
+// SandboxJob is the durable detonation queue. A row is written when a risky
+// attachment is seen and claimed by the sandbox worker with a lease; artifact
+// bytes live on disk (ArtifactPath, relative to DataDir) so SQLite never holds
+// multi-megabyte samples. Jobs survive restarts and a crashed worker's lease is
+// reclaimed after LeaseUntil.
+type SandboxJob struct {
+	ID             uint   `gorm:"primaryKey"`
+	ScanID         uint   `gorm:"not null;uniqueIndex:idx_sandbox_job_scan_sha,priority:1;index"`
+	OrganizationID uint   `gorm:"not null;index"`
+	SHA256         string `gorm:"not null;uniqueIndex:idx_sandbox_job_scan_sha,priority:2;index"`
+	Filename       string
+	ContentType    string
+	Size           int64
+	// ArtifactPath is the content-addressed file under DataDir/sandbox/,
+	// stored 0600. It is never the artifact bytes themselves.
+	ArtifactPath  string `gorm:"not null"`
+	Status        string `gorm:"not null;default:pending;index:idx_sandbox_job_claim,priority:1"`
+	Attempts      int
+	LeaseUntil    *time.Time `gorm:"index:idx_sandbox_job_claim,priority:2"`
+	SandboxTaskID string
+	Verdict       string `gorm:"index"`
+	Score         float64
+	ReportURL     string
+	Details       datatypes.JSON // full provider verdict (signatures, detail)
+	LastError     string
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+	CompletedAt   *time.Time
+}
+
 // ConnectorHealth stores the latest operational snapshot for dashboards and alerts.
 type ConnectorHealth struct {
 	ConnectorID    uint   `gorm:"primaryKey"`
@@ -450,6 +566,99 @@ type ConnectorHealth struct {
 	LastSuccessAt  *time.Time
 	LastFailureAt  *time.Time
 	ThrottledUntil *time.Time
+	UpdatedAt      time.Time
+}
+
+// User is a named operator inside one customer deployment. Password hashes
+// remain bcrypt; TOTP seeds and recovery material are encrypted with the database
+// keyring. Roles are admin, analyst, viewer, or auditor.
+type User struct {
+	ID                uint   `gorm:"primaryKey"`
+	OrganizationID    uint   `gorm:"uniqueIndex:idx_org_username,priority:1;index;not null"`
+	Username          string `gorm:"uniqueIndex:idx_org_username,priority:2;not null"`
+	DisplayName       string
+	PasswordHash      string `gorm:"not null"`
+	Role              string `gorm:"index;not null;default:viewer"`
+	TOTPSecret        EncryptedString
+	TOTPSecretPending EncryptedString
+	MFAEnabled        bool  `gorm:"not null;default:false"`
+	TOTPLastStep      int64 `gorm:"not null;default:0"` // last accepted TOTP time step; codes at or below it are replays
+	Disabled          bool  `gorm:"index;not null;default:false"`
+	LastLoginAt       *time.Time
+	PasswordChangedAt *time.Time
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
+}
+
+// EnterpriseAuditLog records administrative and connector operations that are
+// not tied to one scan. Details must contain redacted JSON only.
+type EnterpriseAuditLog struct {
+	ID             uint   `gorm:"primaryKey"`
+	OrganizationID uint   `gorm:"index"`
+	UserID         uint   `gorm:"index"`
+	Actor          string `gorm:"index;not null"`
+	Action         string `gorm:"index;not null"`
+	ResourceType   string `gorm:"index"`
+	ResourceID     string
+	IPAddress      string
+	UserAgent      string
+	Details        datatypes.JSON
+	CreatedAt      time.Time `gorm:"index"`
+}
+
+// PolicySet is an immutable versioned rule document. Updating policy creates a
+// new row/version so historical scan decisions remain explainable.
+type PolicySet struct {
+	ID             uint   `gorm:"primaryKey"`
+	OrganizationID uint   `gorm:"uniqueIndex:idx_org_policy_version,priority:1;index;not null"`
+	Name           string `gorm:"uniqueIndex:idx_org_policy_version,priority:2;not null"`
+	Version        int    `gorm:"uniqueIndex:idx_org_policy_version,priority:3;not null"`
+	Description    string
+	Priority       int    `gorm:"index;not null;default:100"`
+	Mode           string `gorm:"index;not null;default:monitor"` // monitor | enforce
+	Enabled        bool   `gorm:"index;not null"`                 // no default:true, see Organization.Enabled
+	Rules          datatypes.JSON
+	DocumentSHA256 string `gorm:"not null"`
+	CreatedBy      string
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
+// PolicyAssignment scopes a policy to an organization, connector, or mailbox.
+// The most specific enabled assignment wins; priority resolves ties.
+type PolicyAssignment struct {
+	ID             uint `gorm:"primaryKey"`
+	PolicySetID    uint `gorm:"uniqueIndex:idx_policy_assignment_scope,priority:1;index;not null"`
+	OrganizationID uint `gorm:"uniqueIndex:idx_policy_assignment_scope,priority:2;index;not null"`
+	ConnectorID    uint `gorm:"uniqueIndex:idx_policy_assignment_scope,priority:3;index"`
+	MailboxID      uint `gorm:"uniqueIndex:idx_policy_assignment_scope,priority:4;index"`
+	Enabled        bool `gorm:"index;not null"` // no default:true, see Organization.Enabled
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
+// DetectionFeedback captures analyst dispositions for tuning and reporting.
+type DetectionFeedback struct {
+	ID             uint   `gorm:"primaryKey"`
+	OrganizationID uint   `gorm:"index"`
+	ScanID         uint   `gorm:"index;not null"`
+	UserID         uint   `gorm:"index"`
+	Disposition    string `gorm:"index;not null"` // true_positive | false_positive | false_negative | benign
+	Note           string
+	CreatedAt      time.Time `gorm:"index"`
+}
+
+// NotificationChannel stores per-organization outbound alert integrations.
+type NotificationChannel struct {
+	ID             uint   `gorm:"primaryKey"`
+	OrganizationID uint   `gorm:"uniqueIndex:idx_org_channel_name,priority:1;index;not null"`
+	Name           string `gorm:"uniqueIndex:idx_org_channel_name,priority:2;not null"`
+	Kind           string `gorm:"index;not null"` // webhook | slack | teams | ntfy
+	Endpoint       EncryptedString
+	Secret         EncryptedString
+	Verdicts       string
+	Enabled        bool `gorm:"index;not null"` // no default:true, see Organization.Enabled
+	CreatedAt      time.Time
 	UpdatedAt      time.Time
 }
 
@@ -485,16 +694,26 @@ const (
 
 // Action constants for AuditLog.Action.
 const (
-	ActionQuarantine      = "QUARANTINE"
-	ActionBackfill        = "BACKFILL"
-	ActionRelease         = "RELEASE"
-	ActionDelete          = "DELETE"
-	ActionLearnHam        = "LEARN_HAM"
-	ActionLearnSpam       = "LEARN_SPAM"
-	ActionRescan          = "RESCAN"
-	ActionWhitelist       = "WHITELIST"
-	ActionBlocklist       = "BLOCKLIST"
-	ActionRetroQuarantine = "RETRO_QUARANTINE"
+	ActionQuarantine       = "QUARANTINE"
+	ActionBackfill         = "BACKFILL"
+	ActionRelease          = "RELEASE"
+	ActionDelete           = "DELETE"
+	ActionLearnHam         = "LEARN_HAM"
+	ActionLearnSpam        = "LEARN_SPAM"
+	ActionRescan           = "RESCAN"
+	ActionWhitelist        = "WHITELIST"
+	ActionBlocklist        = "BLOCKLIST"
+	ActionRetroQuarantine  = "RETRO_QUARANTINE"
+	ActionSandboxMalicious = "SANDBOX_MALICIOUS"
+)
+
+// Sandbox job lifecycle states (see SandboxJob.Status).
+const (
+	SandboxJobPending    = "pending"
+	SandboxJobRunning    = "running"
+	SandboxJobCompleted  = "completed"
+	SandboxJobFailed     = "failed"
+	SandboxJobDeadLetter = "dead_letter"
 )
 
 // Verdict constants.

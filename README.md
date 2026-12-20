@@ -9,11 +9,12 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](app/go.mod)
 
-A self-hosted email security gateway. MailHook monitors IMAP mailboxes and can connect
-to explicitly authorised Microsoft 365 mailboxes through Microsoft Graph. Every incoming
-message runs through a multi-engine scanning pipeline before MailHook applies the selected
-provider action. The web dashboard supports review, release, audit, connector health, and
-allow/block-list management.
+A self-hosted email security gateway for isolated customer deployments. MailHook monitors
+IMAP mailboxes and connects to explicitly authorised Microsoft 365 and Google Workspace
+mailboxes through their provider APIs. Every incoming message runs through a multi-engine
+scanning and versioned policy pipeline before MailHook applies the selected provider action.
+The web dashboard supports review, release, named operators, MFA/RBAC, audit, connector
+health, policy simulation, dead-letter replay, notifications, and allow/block-list management.
 
 MailHook ships as a single Go binary (CGO is used for YARA) and runs alongside Rspamd and
 ClamAV. This README is the full documentation: it covers features, architecture, every
@@ -47,8 +48,9 @@ supported installation and deployment method, configuration, operations, and dev
 ## Overview
 
 MailHook connects to one or more mailbox providers. IMAP accounts use IDLE plus a
-recovery sweep. Microsoft 365 mailboxes use Microsoft Graph delta reconciliation, with
-optional change and lifecycle notifications to reduce latency. Each message is normalized
+recovery sweep. Microsoft 365 mailboxes use Microsoft Graph delta reconciliation and
+Google Workspace mailboxes use Gmail history reconciliation; optional provider notifications
+reduce latency. Each message is normalized
 behind a provider-neutral identity, scanned concurrently, and then left, flagged, moved to
 quarantine, released, or deleted through the originating provider adapter.
 
@@ -65,6 +67,16 @@ VirusTotal and AbuseIPDB remain optional.
 - Microsoft 365 Graph ingestion for explicitly authorised mailboxes: Entra application
   OAuth, durable message delta cursors, optional webhooks and lifecycle notifications,
   raw MIME retrieval, quarantine-folder actions, throttling state, and connector health.
+- Google Workspace ingestion using service-account domain-wide delegation: durable Gmail
+  history cursors, optional Pub/Sub push acceleration, raw MIME retrieval, label-based
+  quarantine/release, watch renewal, throttling state, and connector health.
+- Named users with admin, analyst, auditor, and viewer roles; TOTP MFA; active-session
+  visibility and revocation; and a fail-safe that preserves at least one active administrator.
+- Immutable versioned policy documents with monitor/enforce modes, connector/mailbox
+  assignment, policy simulation, recorded matches, analyst feedback, and explainable risk.
+- Enterprise detections for protected-domain lookalikes, VIP display-name impersonation,
+  Reply-To mismatch, explicit SPF/DKIM/DMARC failures, QR-linked threats, dangerous or
+  encrypted ZIP members, malformed archives, and archive expansion bombs.
 - A concurrent, multi-engine scanning pipeline run per message:
   - Rspamd for spam scoring, ClamAV for malware, YARA for custom rules.
   - URL threat feeds: URLhaus, OpenPhish, PhishTank, ThreatFox (kept in an in-memory index).
@@ -91,9 +103,9 @@ VirusTotal and AbuseIPDB remain optional.
 ```
  IMAP IDLE / recovery -----------+
                                   |
- Microsoft Graph delta/webhook ---+--> provider-neutral message --> scanners
+ Microsoft Graph delta/webhook ---+--> provider-neutral message --> scanners + policy
                                   |                                  |
- Future provider adapter ---------+                                  v
+ Gmail history / Pub/Sub ---------+                                  v
                                                             provider action
                                                                   |
                                 +-------------------------+---------+----------+
@@ -116,9 +128,14 @@ customer organisation.
   - a mailbox that supports IMAP with IDLE; or
   - a Microsoft 365 tenant with an Entra application, administrator consent for the
     required Graph permission, explicit mailbox scope, and optional public HTTPS webhook
-    ingress.
+    ingress; or
+  - a Google Workspace tenant with a service account, administrator-approved domain-wide
+    delegation for Gmail modify access, explicit mailbox scope, and optional Pub/Sub push.
 
 Default ports: web dashboard `8080`, Rspamd `11333`, ClamAV `3310`.
+
+Third-party threat feeds, reputation APIs, bundled components and AI model/data licences are
+documented in [`docs/LICENSING.md`](docs/LICENSING.md) - review it before a commercial deployment.
 
 ## Generating the required secrets
 
@@ -272,10 +289,11 @@ runtime libyara dependency is required.
 
 ## Configuration reference
 
-Global settings and Microsoft 365 bootstrap values come from environment variables.
-Per-account IMAP settings come from a YAML file (`config.yaml`). IMAP is optional for a
-Microsoft 365-only deployment. See `.env.example` and `config.example.yaml` for the
-configuration reference.
+Global settings and Microsoft 365/Google Workspace bootstrap values come from environment
+variables or the protected Enterprise operations page. Per-account IMAP settings come from
+`config.yaml`. IMAP is optional for an API-only deployment. See `.env.example`,
+`config.example.yaml`, [`docs/MICROSOFT365-SETUP.md`](docs/MICROSOFT365-SETUP.md), and
+[`docs/GOOGLE-WORKSPACE-SETUP.md`](docs/GOOGLE-WORKSPACE-SETUP.md).
 The most important variables:
 
 | Variable | Default | Purpose |
@@ -301,7 +319,7 @@ The most important variables:
 | `MAILHOOK_TRUSTED_PROXIES` | empty | CIDRs whose `X-Forwarded-For` is trusted |
 | `MAILHOOK_METRICS_ALLOWED_CIDRS` | `127.0.0.1/32,::1/128` | CIDRs allowed to reach `/metrics` and `/api/scan` |
 | `MAILHOOK_TRUSTED_AUTHSERV_ID` | empty | authserv-id whose `Authentication-Results` are trusted |
-| `MAILHOOK_REDACT_WEBHOOK_PII` | `false` | Mask From and Subject in ntfy/webhook payloads |
+| `MAILHOOK_REDACT_WEBHOOK_PII` | `true` | Mask From and Subject in ntfy/webhook payloads |
 | `MAILHOOK_INSECURE_COOKIES` | `false` | Disable the Secure cookie flag (local HTTP dev only) |
 | `MAILHOOK_LOG_LEVEL` / `MAILHOOK_LOG_FORMAT` | `info` / `json` | Logging |
 | `MAILHOOK_M365_ENABLED` | `false` | Reconcile Microsoft 365 bootstrap settings into encrypted database records |
@@ -312,6 +330,13 @@ The most important variables:
 | `MAILHOOK_M365_INITIAL_LOOKBACK` | `15m` | First delta reconciliation window, maximum 30 days |
 | `MAILHOOK_ENTERPRISE_SYNC_INTERVAL` | `1m` | Durable API connector reconciliation interval |
 | `MAILHOOK_PUBLIC_BASE_URL` | empty | Public HTTPS origin for Graph notification subscriptions; blank uses polling only |
+| `MAILHOOK_GOOGLE_ENABLED` | `false` | Reconcile Google Workspace bootstrap settings into encrypted database records |
+| `MAILHOOK_GOOGLE_SERVICE_ACCOUNT_FILE` | empty | Mounted service-account JSON used for bootstrap provisioning |
+| `MAILHOOK_GOOGLE_MAILBOXES` | empty | Explicit comma-separated Gmail mailbox allowlist |
+| `MAILHOOK_GOOGLE_PUBSUB_TOPIC` | empty | Full Pub/Sub topic name; blank uses history polling only |
+| `MAILHOOK_GOOGLE_PUBSUB_VERIFICATION_TOKEN` | empty | 32+ character secret bound to the push endpoint |
+| `MAILHOOK_PROTECTED_DOMAINS` | empty | Domains included in lookalike detection |
+| `MAILHOOK_VIP_IDENTITIES` | empty | Semicolon-separated VIP display-name/address authorisations |
 
 Per-account IMAP configuration (`config.yaml`):
 
@@ -431,9 +456,13 @@ docker compose up -d --build
 
 ## Repository protection
 
-The repository includes a recommended GitHub ruleset in `.github/rulesets/main.json`.
-Repository settings cannot be enforced by source files alone; apply the ruleset through
-the GitHub repository settings or an authenticated GitHub API client after publishing it.
+The ZIP includes a recommended GitHub ruleset in `.github/rulesets/main.json`. Repository
+settings cannot be enforced by source files alone. After pushing the replacement tree, an
+owner with the GitHub CLI authenticated can apply or update it with:
+
+```bash
+./scripts/apply-github-ruleset.sh OWNER/REPOSITORY
+```
 
 The ruleset requires a pull request, one approval, resolved conversations, linear history,
 and the named CI and CodeQL checks. Automatic merging on review submission has been
@@ -441,16 +470,23 @@ removed.
 
 ## Corporate mailbox connectors
 
-This release includes the provider-neutral enterprise foundation and a Microsoft 365 Graph
-pilot connector. It supports explicit mailbox provisioning, durable delta reconciliation,
-raw MIME retrieval, optional change/lifecycle notifications, Graph quarantine and release
-actions, encrypted OAuth storage, and connector health reporting.
+This release combines the enterprise pilot-readiness, Google Workspace, and detection/policy
+stages. It supports IMAP, Microsoft 365, and Google Workspace inside one isolated customer
+deployment, plus named users, TOTP MFA, four RBAC roles, attributable audit records,
+connector setup, dead-letter replay, encrypted notification channels, immutable policy
+versions, monitor/enforce rollout, simulation, and analyst feedback.
 
 It is intentionally **not** a shared multi-tenant SaaS control plane. Deploy one isolated
-instance per customer organisation until named users, MFA/RBAC, PostgreSQL, external
-queues, object storage, and KMS-backed tenant isolation are implemented.
+instance per customer organisation. This is the supported product boundary and avoids
+cross-customer data, keys, queues, and failure domains.
 
-Google Workspace remains the next provider and is not included in this bundle.
+Setup and operations:
+
+- [`docs/ENTERPRISE-SUITE.md`](docs/ENTERPRISE-SUITE.md)
+- [`docs/MICROSOFT365-SETUP.md`](docs/MICROSOFT365-SETUP.md)
+- [`docs/GOOGLE-WORKSPACE-SETUP.md`](docs/GOOGLE-WORKSPACE-SETUP.md)
+- [`docs/POLICY-AND-DETECTIONS.md`](docs/POLICY-AND-DETECTIONS.md)
+- [`docs/PILOT-RUNBOOK.md`](docs/PILOT-RUNBOOK.md)
 
 ## Using the dashboard
 
@@ -460,8 +496,12 @@ Google Workspace remains the next provider and is not included in this bundle.
 - Lists: manage allow and block lists by address or domain, including bulk import.
 - Stats: per-verdict and per-sender breakdowns over time.
 - Audit: a record of every automated and manual action.
-- Settings: connector health, thresholds, API keys, notifications, scanner toggles,
-  endpoints, IMAP accounts, and password change.
+- Settings: connector health, thresholds, API keys, scanner toggles, endpoints, IMAP
+  accounts, and password change.
+- Enterprise operations: Microsoft 365 and Google Workspace setup, encrypted notification
+  channels, connector health, pending/failed ingestion, dead-letter replay, and audit.
+- Users & MFA: named operators, RBAC, TOTP setup, active sessions, and revocation.
+- Policies: immutable versions, monitor/enforce mode, assignments, and policy simulation.
 
 ## Development
 
@@ -487,8 +527,9 @@ Docker image builds: `make docker-build`, `make docker-build-ai`,
 app/                       Go source
   pipeline/                message parsing, scanner fan-out, verdict engine
   scanners/                rspamd, clamav, yara, urlcheck, urlunshorten, nrd, vt, ...
-  connectors/              provider-neutral contracts, mocks, Microsoft 365 Graph client
-  enterprise/              connector provisioning, durable event/delta runtime, webhooks
+  connectors/              provider-neutral contracts, Microsoft 365 and Google clients
+  enterprise/              provisioning, durable event/cursor runtime, provider webhooks
+  policy/                  versioned policy validation, risk signals, simulation, enforcement
   imap/                    IMAP listener, provider adapter, recovery, manager
   web/                     HTTP server, handlers, templates, embedded static assets
   db/                      models, migrations, SQLite access, at-rest encryption
@@ -508,7 +549,8 @@ docker-compose.bench.yml   benchmarking stack
 
 ## Security model
 
-- Admin authentication uses bcrypt with per-IP login rate-limiting and lockout.
+- Named operator authentication uses bcrypt with per-IP login rate-limiting and lockout;
+  TOTP MFA and role-based authorization are available for enterprise administration.
 - Sessions are HttpOnly, SameSite=Strict cookies; CSRF uses a signed double-submit token.
 - The dashboard sets a nonce-based CSP with no `unsafe-inline` and no `unsafe-eval`,
   plus `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, and HSTS.

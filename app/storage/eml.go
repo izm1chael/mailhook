@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -15,6 +16,7 @@ import (
 // Store manages raw EML files on disk under a date-partitioned directory tree.
 type Store struct {
 	dataDir string
+	root    string // resolved dataDir/emls, used to contain symlinked subdirectories
 	log     *slog.Logger
 }
 
@@ -24,7 +26,11 @@ func New(dataDir string, log *slog.Logger) (*Store, error) {
 	if err := os.MkdirAll(root, 0o750); err != nil {
 		return nil, fmt.Errorf("create eml store dir: %w", err)
 	}
-	return &Store{dataDir: dataDir, log: log}, nil
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, fmt.Errorf("resolve eml store dir: %w", err)
+	}
+	return &Store{dataDir: dataDir, root: resolvedRoot, log: log}, nil
 }
 
 // Write persists raw EML bytes using legacy IMAP identity.
@@ -44,11 +50,34 @@ func (s *Store) WriteKey(sourceName, messageID, dedupKey string, raw []byte) (st
 	}
 
 	filename := util.SHA256Hex([]byte(fmt.Sprintf("%s:%s:%s", sourceName, messageID, dedupKey))) + ".eml"
-	absPath := filepath.Join(dir, filename)
 	relPath := filepath.Join("emls", now.Format("2006"), now.Format("01"), now.Format("02"), filename)
 
-	if err := os.WriteFile(absPath, raw, 0o600); err != nil {
+	// Re-validate after MkdirAll: a symlinked date directory must not redirect
+	// writes outside the store.
+	absPath, err := s.safeAbs(relPath)
+	if err != nil {
+		return "", err
+	}
+
+	// O_EXCL keeps an existing EML immutable (same identity ⇒ same path); the
+	// explicit Sync makes the write durable before the DB references it.
+	f, err := os.OpenFile(absPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return relPath, nil
+		}
 		return "", fmt.Errorf("write eml: %w", err)
+	}
+	if _, err := f.Write(raw); err != nil {
+		f.Close()
+		return "", fmt.Errorf("write eml: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return "", fmt.Errorf("sync eml: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return "", fmt.Errorf("close eml: %w", err)
 	}
 	return relPath, nil
 }
@@ -166,12 +195,22 @@ func (s *Store) DirSize() (int64, error) {
 }
 
 // safeAbs resolves relPath under dataDir and guards against path traversal.
+// The lexical check is followed by a symlink resolution of the parent
+// directory so a symlinked subdirectory cannot escape the EML store.
 func (s *Store) safeAbs(relPath string) (string, error) {
 	abs := filepath.Join(s.dataDir, relPath)
 	clean := filepath.Clean(abs)
 	root := filepath.Clean(s.dataDir)
-	if !strings.HasPrefix(clean, root+string(filepath.Separator)) {
+	if clean != root && !strings.HasPrefix(clean, root+string(filepath.Separator)) {
 		return "", fmt.Errorf("path traversal attempt: %q", relPath)
+	}
+	if parent, err := filepath.EvalSymlinks(filepath.Dir(clean)); err == nil {
+		if parent != s.root && !strings.HasPrefix(parent, s.root+string(filepath.Separator)) {
+			return "", fmt.Errorf("path escapes eml store: %q", relPath)
+		}
+	}
+	if info, err := os.Lstat(clean); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("path is a symlink: %q", relPath)
 	}
 	return clean, nil
 }

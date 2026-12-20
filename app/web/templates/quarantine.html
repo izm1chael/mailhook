@@ -18,8 +18,14 @@
       <option value="{{.}}" {{if eq (index $.Filters "verdict") .}}selected{{end}}>{{.}}</option>
       {{end}}
     </select>
-    <input type="text" name="q" value="{{index .Filters "q"}}" placeholder="Search sender or subject…"
+    <input type="text" name="q" value="{{index .Filters "q"}}" placeholder="Search sender, recipient, subject or Message-ID…"
       class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 w-64">
+    <input type="text" name="to" value="{{index .Filters "to"}}" placeholder="Recipient…"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 w-44">
+    <input type="text" name="message_id" value="{{index .Filters "message_id"}}" placeholder="Message-ID…"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 w-48">
+    <input type="text" name="account" value="{{index .Filters "account"}}" placeholder="Account…"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 w-44">
     <input type="date" name="from_date" value="{{index .Filters "from_date"}}"
       class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500">
     <input type="date" name="to_date" value="{{index .Filters "to_date"}}"
@@ -58,6 +64,7 @@
               <input type="checkbox" @change="toggleAllFromEvent" class="rounded">
             </th>
             <th class="px-4 py-3 text-left">From</th>
+            <th class="px-4 py-3 text-left">Account</th>
             <th class="px-4 py-3 text-left">Subject</th>
             <th class="px-4 py-3 text-left">Verdict</th>
             <th class="px-4 py-3 text-left">Score</th>
@@ -74,6 +81,12 @@
                 @change="toggleOneFromEvent" class="rounded">
             </td>
             <td class="px-4 py-3 font-mono text-xs text-gray-700 dark:text-gray-300 truncate max-w-xs">{{.From}}</td>
+            <td class="px-4 py-3 text-xs text-gray-600 dark:text-gray-300">
+              <div class="truncate max-w-[12rem]">{{.AccountName}}</div>
+              <div class="text-[10px] text-gray-400 font-mono truncate max-w-[12rem]">
+                {{if .IMAPMailbox}}{{.IMAPMailbox}} · {{end}}{{if .IMAPUID}}UID {{.IMAPUID}}{{else}}{{.ProviderMessageID}}{{end}}
+              </div>
+            </td>
             <td class="px-4 py-3 text-gray-700 dark:text-gray-300 truncate max-w-sm">{{.Subject}}</td>
             <td class="px-4 py-3">
               <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium
@@ -130,7 +143,7 @@
           </tr>
           {{else}}
           <tr>
-            <td colspan="8" class="px-4 py-10 text-center text-gray-400 text-sm">Quarantine is empty.</td>
+            <td colspan="9" class="px-4 py-10 text-center text-gray-400 text-sm">Quarantine is empty.</td>
           </tr>
           {{end}}
         </tbody>
@@ -379,6 +392,23 @@ Alpine.data('quarantine', () => ({
         display: r.positives + '/' + r.total + ' engines — ' + String(r.sha256 || '').slice(0, 12) + '...',
       }));
     } catch { return []; }
+  },
+  sandboxArray() {
+    if (!this.detailScan || !this.detailScan.SandboxResults) return [];
+    try {
+      const raw = this.detailScan.SandboxResults;
+      // datatypes.JSON is encoded as a JSON array; tolerate a string too.
+      return Array.isArray(raw) ? raw : JSON.parse(raw || '[]');
+    } catch { return []; }
+  },
+  get sandboxEmpty() { return this.sandboxArray().length === 0; },
+  get sandboxPresent() { return !this.sandboxEmpty; },
+  get sandboxItems() {
+    return this.sandboxArray().map((r, i) => ({
+      key: String(r.task_id || r.sha256 || '') + '-' + i,
+      cls: r.verdict === 'malicious' ? 'text-red-700 font-bold' : r.verdict === 'suspicious' ? 'text-yellow-700' : 'text-gray-600',
+      display: (r.filename || 'artifact') + ' — ' + (r.verdict || 'unknown') + ' (' + Number(r.score || 0).toFixed(1) + '/10)',
+    }));
   },
   get noAttachments() { return this.hasNoAttachments(); },
   get hasAttachmentsVal() { return !this.noAttachments; },

@@ -1,5 +1,6 @@
-# IMAP is optional. Leave accounts empty for a Microsoft 365 API-only deployment.
-# Microsoft 365 provisioning uses MAILHOOK_M365_* environment variables.
+# IMAP is optional. Leave accounts empty for a Microsoft 365 or Google Workspace API-only deployment.
+# API connector provisioning uses MAILHOOK_M365_* or MAILHOOK_GOOGLE_* environment variables,
+# or the protected Enterprise operations page after the first administrator login.
 accounts:
   - name: primary
     host: mail.example.com
@@ -9,6 +10,12 @@ accounts:
     mailbox: INBOX
     quarantine: Quarantine
     tls_skip_verify: false
+    # tls_mode: implicit            # implicit (993) | starttls (143/1143, e.g. Proton Bridge)
+    # tls_ca_file: /etc/mailhook/private-ca.pem
+    # auth: password                # password | xoauth2 (Exchange Online / M365 / Gmail OAuth)
+    # oauth2_access_token: ""       # short-lived XOAUTH2 token
+    # oauth2_token_command: ""      # command whose stdout is the token (runs per connection)
+    # backfill_days: 0              # 0 disabled, N last N days, -1 everything
 
   # Add additional accounts as needed:
   # - name: secondary

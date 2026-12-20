@@ -263,15 +263,13 @@ func (n *NRDCheck) rdapLookup(ctx context.Context, domain string) (regDate time.
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound {
-		// Domain not found in RDAP registry — treat as unknown, not an error.
+		// Only a real 404 is a stable "domain unknown" answer worth caching.
 		return time.Time{}, false, nil
-	}
-	if resp.StatusCode >= 500 {
-		return time.Time{}, false, fmt.Errorf("RDAP server error: HTTP %d for %s", resp.StatusCode, domain)
 	}
 	if resp.StatusCode != http.StatusOK {
-		// Other unexpected status — not an error we can act on.
-		return time.Time{}, false, nil
+		// 429, 403, 5xx etc. are transient or policy failures: surface them as
+		// errors so the caller skips the domain and nothing is cached.
+		return time.Time{}, false, fmt.Errorf("RDAP returned HTTP %d for %s", resp.StatusCode, domain)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
@@ -282,7 +280,7 @@ func (n *NRDCheck) rdapLookup(ctx context.Context, domain string) (regDate time.
 	var rdap rdapResponse
 	if err := json.Unmarshal(body, &rdap); err != nil {
 		n.log.Warn("nrdcheck: malformed RDAP JSON", "domain", domain, "err", err)
-		return time.Time{}, false, nil
+		return time.Time{}, false, fmt.Errorf("malformed RDAP JSON for %s: %w", domain, err)
 	}
 
 	for _, event := range rdap.Events {

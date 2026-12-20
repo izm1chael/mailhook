@@ -65,7 +65,46 @@ func (d *DB) SaveOAuthCredential(cred *OAuthCredential) error {
 	if cred.ConnectorID == 0 {
 		return errors.New("oauth connector id is required")
 	}
-	return d.Write(func(tx *gorm.DB) error { return tx.Save(cred).Error })
+	return d.Write(func(tx *gorm.DB) error {
+		var existing OAuthCredential
+		err := tx.Where("connector_id = ?", cred.ConnectorID).First(&existing).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return tx.Create(cred).Error
+		}
+		if err != nil {
+			return err
+		}
+		// Provisioning re-runs on every start with only static configuration
+		// populated. Merge with the persisted row so token material, metadata and
+		// the original creation time are not zeroed by a partial save.
+		if cred.TenantID == "" {
+			cred.TenantID = existing.TenantID
+		}
+		if cred.ClientID == "" {
+			cred.ClientID = existing.ClientID
+		}
+		if cred.ClientSecret == "" {
+			cred.ClientSecret = existing.ClientSecret
+		}
+		if cred.AccessToken == "" {
+			cred.AccessToken = existing.AccessToken
+		}
+		if cred.RefreshToken == "" {
+			cred.RefreshToken = existing.RefreshToken
+		}
+		if cred.TokenExpiresAt == nil {
+			cred.TokenExpiresAt = existing.TokenExpiresAt
+		}
+		if cred.Scopes == "" {
+			cred.Scopes = existing.Scopes
+		}
+		if cred.Metadata == "" {
+			cred.Metadata = existing.Metadata
+		}
+		cred.CreatedAt = existing.CreatedAt
+		cred.UpdatedAt = time.Now()
+		return tx.Save(cred).Error
+	})
 }
 
 func (d *DB) SaveSyncCursor(connectorID, mailboxID uint, scope, cursor string) error {
@@ -124,15 +163,27 @@ func (d *DB) EnqueueIngestionEvent(event *IngestionEvent) (bool, error) {
 	return created, err
 }
 
+// ingestionProcessingLease bounds how long a claimed ingestion event may stay
+// in "processing" before another worker may reclaim it. It mirrors the lease
+// used for MessageReceipt reservations so a crashed worker cannot strand work.
+const ingestionProcessingLease = 15 * time.Minute
+
 // ClaimIngestionEvents atomically reserves due work for one worker. SQLite does
 // not support SKIP LOCKED, so MailHook's serialized write transaction is used.
+// Rows left in "processing" by a crashed worker are reclaimed after the lease
+// expires.
 func (d *DB) ClaimIngestionEvents(limit int) ([]IngestionEvent, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
+	now := time.Now()
+	leaseCutoff := now.Add(-ingestionProcessingLease)
 	var events []IngestionEvent
 	err := d.Write(func(tx *gorm.DB) error {
-		if err := tx.Where("status IN ? AND next_attempt_at <= ?", []string{EventStatusPending, EventStatusFailed}, time.Now()).Order("id").Limit(limit).Find(&events).Error; err != nil {
+		if err := tx.Where(
+			"(status IN ? AND next_attempt_at <= ?) OR (status = ? AND updated_at <= ?)",
+			[]string{EventStatusPending, EventStatusFailed}, now, EventStatusProcessing, leaseCutoff,
+		).Order("id").Limit(limit).Find(&events).Error; err != nil {
 			return err
 		}
 		if len(events) == 0 {
@@ -142,7 +193,7 @@ func (d *DB) ClaimIngestionEvents(limit int) ([]IngestionEvent, error) {
 		for i := range events {
 			ids = append(ids, events[i].ID)
 		}
-		if err := tx.Model(&IngestionEvent{}).Where("id IN ?", ids).Updates(map[string]any{"status": EventStatusProcessing, "updated_at": time.Now(), "attempts": gorm.Expr("attempts + 1")}).Error; err != nil {
+		if err := tx.Model(&IngestionEvent{}).Where("id IN ?", ids).Updates(map[string]any{"status": EventStatusProcessing, "updated_at": now, "attempts": gorm.Expr("attempts + 1")}).Error; err != nil {
 			return err
 		}
 		for i := range events {

@@ -1,6 +1,7 @@
 package enterprise
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -14,18 +15,19 @@ import (
 )
 
 // ProvisionFromConfig reconciles operator-provided connector settings into the
-// encrypted provider-neutral database model. Environment variables are treated
-// as bootstrap input: they are safe to remove after the first successful start.
+// encrypted provider-neutral database model. Environment variables and secret
+// files are bootstrap input and can be removed after a successful start.
 func ProvisionFromConfig(gdb *db.DB, cfg *config.Config, log *slog.Logger) error {
 	var (
 		org *db.Organization
 		err error
 	)
-	if cfg.M365Enabled {
+	switch {
+	case cfg.M365Enabled:
 		org, err = ensureConfiguredOrganization(gdb, cfg.M365OrganizationSlug, cfg.M365OrganizationName)
-	} else {
-		// Once bootstrap provisioning is disabled, preserve the existing tenant
-		// identity instead of renaming it back to the default environment values.
+	case cfg.GoogleEnabled:
+		org, err = ensureConfiguredOrganization(gdb, cfg.GoogleOrganizationSlug, cfg.GoogleOrganizationName)
+	default:
 		org, err = existingOrDefaultOrganization(gdb)
 	}
 	if err != nil {
@@ -34,86 +36,119 @@ func ProvisionFromConfig(gdb *db.DB, cfg *config.Config, log *slog.Logger) error
 	if err := reconcileIMAPAccounts(gdb, org, cfg.Accounts); err != nil {
 		return err
 	}
-	if !cfg.M365Enabled {
-		return nil
+	if cfg.M365Enabled {
+		if err := provisionMicrosoft365(gdb, org, cfg, log); err != nil {
+			return err
+		}
 	}
+	if cfg.GoogleEnabled {
+		if err := provisionGoogleWorkspace(gdb, org, cfg, log); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-	connector := db.Connector{
-		OrganizationID: org.ID,
-		Provider:       connectors.ProviderMicrosoft365,
-		Name:           cfg.M365ConnectorName,
-		Mode:           "application",
-		Enabled:        true,
-		Status:         db.ConnectorStatusPending,
-	}
-	if err := gdb.UpsertConnector(&connector); err != nil {
+func provisionMicrosoft365(gdb *db.DB, org *db.Organization, cfg *config.Config, log *slog.Logger) error {
+	connector, err := ensureProviderConnector(gdb, org.ID, connectors.ProviderMicrosoft365, cfg.M365ConnectorName, "application")
+	if err != nil {
 		return fmt.Errorf("upsert microsoft 365 connector: %w", err)
 	}
-	// SQLite/GORM does not guarantee that an upsert conflict populates the input
-	// primary key, so always resolve the canonical row before creating children.
-	if err := gdb.Where("organization_id = ? AND provider = ? AND name = ?", org.ID, connectors.ProviderMicrosoft365, cfg.M365ConnectorName).First(&connector).Error; err != nil {
-		return fmt.Errorf("reload microsoft 365 connector: %w", err)
-	}
-
 	credential := db.OAuthCredential{
-		ConnectorID:  connector.ID,
-		TenantID:     cfg.M365TenantID,
-		ClientID:     cfg.M365ClientID,
-		ClientSecret: db.EncryptedString(cfg.M365ClientSecret),
-		Scopes:       "https://graph.microsoft.com/.default",
+		ConnectorID: connector.ID, TenantID: cfg.M365TenantID, ClientID: cfg.M365ClientID,
+		ClientSecret: db.EncryptedString(cfg.M365ClientSecret), Scopes: "https://graph.microsoft.com/.default",
 	}
 	if err := gdb.SaveOAuthCredential(&credential); err != nil {
 		return fmt.Errorf("save microsoft 365 credential: %w", err)
 	}
+	if err := reconcileProviderMailboxes(gdb, org.ID, connector.ID, cfg.M365Mailboxes, cfg.M365InitialLookback, "inbox"); err != nil {
+		return fmt.Errorf("reconcile microsoft 365 mailboxes: %w", err)
+	}
+	log.Info("enterprise connector configuration reconciled", "provider", connectors.ProviderMicrosoft365, "organization", org.Slug, "mailboxes", len(cfg.M365Mailboxes))
+	return nil
+}
 
-	lookback := cfg.M365InitialLookback
+func provisionGoogleWorkspace(gdb *db.DB, org *db.Organization, cfg *config.Config, log *slog.Logger) error {
+	connector, err := ensureProviderConnector(gdb, org.ID, connectors.ProviderGoogle, cfg.GoogleConnectorName, "domain_wide_delegation")
+	if err != nil {
+		return fmt.Errorf("upsert google workspace connector: %w", err)
+	}
+	metadata, err := json.Marshal(map[string]string{
+		"private_key_id":       cfg.GooglePrivateKeyID,
+		"pubsub_topic":         cfg.GooglePubSubTopic,
+		"verification_token":   cfg.GooglePubSubVerificationToken,
+		"push_audience":        cfg.GooglePushAudience,
+		"push_service_account": cfg.GooglePushServiceAccount,
+	})
+	if err != nil {
+		return err
+	}
+	credential := db.OAuthCredential{
+		ConnectorID:  connector.ID,
+		TenantID:     cfg.GoogleOrganizationSlug,
+		ClientID:     cfg.GoogleServiceAccountEmail,
+		ClientSecret: db.EncryptedString(cfg.GooglePrivateKey),
+		Scopes:       "https://www.googleapis.com/auth/gmail.modify",
+		Metadata:     db.EncryptedString(metadata),
+	}
+	if err := gdb.SaveOAuthCredential(&credential); err != nil {
+		return fmt.Errorf("save google workspace credential: %w", err)
+	}
+	if err := reconcileProviderMailboxes(gdb, org.ID, connector.ID, cfg.GoogleMailboxes, cfg.GoogleInitialLookback, "INBOX"); err != nil {
+		return fmt.Errorf("reconcile google workspace mailboxes: %w", err)
+	}
+	log.Info("enterprise connector configuration reconciled", "provider", connectors.ProviderGoogle, "organization", org.Slug, "mailboxes", len(cfg.GoogleMailboxes))
+	return nil
+}
+
+func ensureProviderConnector(gdb *db.DB, orgID uint, provider, name, mode string) (*db.Connector, error) {
+	connector := db.Connector{OrganizationID: orgID, Provider: provider, Name: name, Mode: mode, Enabled: true, Status: db.ConnectorStatusPending}
+	if err := gdb.UpsertConnector(&connector); err != nil {
+		return nil, err
+	}
+	if err := gdb.Where("organization_id = ? AND provider = ? AND name = ?", orgID, provider, name).First(&connector).Error; err != nil {
+		return nil, err
+	}
+	return &connector, nil
+}
+
+func reconcileProviderMailboxes(gdb *db.DB, orgID, connectorID uint, configured []string, lookback time.Duration, inboxID string) error {
 	if lookback <= 0 {
 		lookback = 15 * time.Minute
 	}
-	mailboxAddresses := make([]string, 0, len(cfg.M365Mailboxes))
-	seenMailboxes := make(map[string]struct{}, len(cfg.M365Mailboxes))
-	for _, address := range cfg.M365Mailboxes {
+	addresses := make([]string, 0, len(configured))
+	seen := make(map[string]struct{}, len(configured))
+	for _, address := range configured {
 		address = strings.TrimSpace(strings.ToLower(address))
 		if address == "" {
 			continue
 		}
-		if _, exists := seenMailboxes[address]; exists {
+		if _, exists := seen[address]; exists {
 			continue
 		}
-		seenMailboxes[address] = struct{}{}
-		mailboxAddresses = append(mailboxAddresses, address)
+		seen[address] = struct{}{}
+		addresses = append(addresses, address)
 	}
-	// While bootstrap reconciliation is enabled, the explicit mailbox list is
-	// authoritative. Removing a mailbox from the environment disables ingestion
-	// and invalidates its local active subscription rather than leaving stale
-	// tenant-wide access running silently.
 	if err := gdb.Write(func(tx *gorm.DB) error {
-		if err := tx.Model(&db.ManagedMailbox{}).
-			Where("connector_id = ? AND external_id NOT IN ?", connector.ID, mailboxAddresses).
-			Updates(map[string]any{"enabled": false, "updated_at": time.Now()}).Error; err != nil {
+		q := tx.Model(&db.ManagedMailbox{}).Where("connector_id = ?", connectorID)
+		if len(addresses) > 0 {
+			q = q.Where("external_id NOT IN ?", addresses)
+		}
+		if err := q.Updates(map[string]any{"enabled": false, "updated_at": time.Now()}).Error; err != nil {
 			return err
 		}
 		return tx.Model(&db.ProviderSubscription{}).
-			Where("connector_id = ? AND mailbox_id IN (SELECT id FROM managed_mailboxes WHERE connector_id = ? AND enabled = ?)", connector.ID, connector.ID, false).
+			Where("connector_id = ? AND mailbox_id IN (SELECT id FROM managed_mailboxes WHERE connector_id = ? AND enabled = ?)", connectorID, connectorID, false).
 			Updates(map[string]any{"status": "disabled", "updated_at": time.Now()}).Error
 	}); err != nil {
-		return fmt.Errorf("disable removed microsoft 365 mailboxes: %w", err)
+		return err
 	}
-	for _, address := range mailboxAddresses {
-		mailbox := db.ManagedMailbox{
-			OrganizationID: org.ID,
-			ConnectorID:    connector.ID,
-			ExternalID:     address,
-			Address:        address,
-			InboxFolderID:  "inbox",
-			Enabled:        true,
-			SyncFrom:       time.Now().UTC().Add(-lookback),
-		}
+	for _, address := range addresses {
+		mailbox := db.ManagedMailbox{OrganizationID: orgID, ConnectorID: connectorID, ExternalID: address, Address: address, InboxFolderID: inboxID, Enabled: true, SyncFrom: time.Now().UTC().Add(-lookback)}
 		if err := gdb.UpsertManagedMailbox(&mailbox); err != nil {
-			return fmt.Errorf("upsert microsoft 365 mailbox %q: %w", address, err)
+			return err
 		}
 	}
-	log.Info("enterprise connector configuration reconciled", "provider", connectors.ProviderMicrosoft365, "organization", org.Slug, "mailboxes", len(mailboxAddresses))
 	return nil
 }
 

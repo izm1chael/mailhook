@@ -17,6 +17,17 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// TLS and authentication modes for an IMAP account. Empty values keep the
+// historical behaviour (implicit TLS on 993 with LOGIN password auth), so
+// existing configs and accounts created before these fields existed keep
+// working.
+const (
+	TLSModeImplicit = "implicit"
+	TLSModeStartTLS = "starttls"
+	AuthPassword    = "password"
+	AuthXOAuth2     = "xoauth2"
+)
+
 // AccountConfig holds the IMAP credentials and folder settings for one mailbox.
 type AccountConfig struct {
 	Name          string `yaml:"name"`
@@ -27,9 +38,43 @@ type AccountConfig struct {
 	Mailbox       string `yaml:"mailbox"`
 	Quarantine    string `yaml:"quarantine"`
 	TLSSkipVerify bool   `yaml:"tls_skip_verify"`
+	// TLSMode is "implicit" (TLS from the first byte, usually port 993; the
+	// default) or "starttls" (plain connection upgraded with STARTTLS, e.g.
+	// Proton Bridge on port 1143 or Exchange on 143).
+	TLSMode string `yaml:"tls_mode"`
+	// TLSCAFile optionally points at a PEM CA bundle used in addition to the
+	// system roots to verify the server certificate (private CA / bridge).
+	TLSCAFile string `yaml:"tls_ca_file"`
+	// Auth is "password" (LOGIN, the default) or "xoauth2" (SASL XOAUTH2,
+	// required by Exchange Online / Microsoft 365 and Gmail when OAuth is
+	// enforced).
+	Auth string `yaml:"auth"`
+	// OAuth2AccessToken is the bearer token for auth: xoauth2. Prefer
+	// OAuth2TokenCommand for short-lived tokens that must be refreshed.
+	OAuth2AccessToken string `yaml:"oauth2_access_token"`
+	// OAuth2TokenCommand is a shell command whose trimmed stdout is used as
+	// the XOAUTH2 access token; it runs for every new connection.
+	OAuth2TokenCommand string `yaml:"oauth2_token_command"`
 	// BackfillDays controls the one-shot historical scan run at startup.
 	// 0 = disabled, N = scan last N days, -1 = scan all messages.
 	BackfillDays int `yaml:"backfill_days"`
+}
+
+// EffectiveTLSMode returns the configured TLS mode, defaulting to implicit TLS.
+func (a AccountConfig) EffectiveTLSMode() string {
+	if a.TLSMode == "" {
+		return TLSModeImplicit
+	}
+	return a.TLSMode
+}
+
+// EffectiveAuth returns the configured authentication mechanism, defaulting to
+// LOGIN password auth.
+func (a AccountConfig) EffectiveAuth() string {
+	if a.Auth == "" {
+		return AuthPassword
+	}
+	return a.Auth
 }
 
 // Config is the complete runtime configuration for MailHook.
@@ -48,6 +93,9 @@ type Config struct {
 	VTAPIKey     string
 	AbuseIPDBKey string
 	PhishTankKey string
+	// AbuseCHAuthKey authenticates URLhaus, ThreatFox and MalwareBazaar exports.
+	// abuse.ch has required an Auth-Key for all exports since 21 Oct 2026.
+	AbuseCHAuthKey string
 
 	// Verdict thresholds
 	SpamScore   float64
@@ -71,10 +119,17 @@ type Config struct {
 	NtfyURL   string
 	NtfyTopic string
 	NtfyToken string
+	// NtfyAllowedPrivateHosts explicitly trusts these notification endpoints
+	// (hostnames or IPs) even when they resolve to private addresses.
+	NtfyAllowedPrivateHosts []string
+	// MaxConcurrentNotifications bounds in-flight outbound notification requests;
+	// excess notifications are dropped rather than queued without limit.
+	MaxConcurrentNotifications int
 
 	// Timing
 	ScanTimeout         time.Duration
 	FeedRefreshInterval time.Duration
+	FeedMaxStaleness    time.Duration
 	IMAPReconnectMax    time.Duration
 
 	// Concurrency
@@ -139,25 +194,83 @@ type Config struct {
 	M365Mailboxes          []string
 	M365InitialLookback    time.Duration
 
+	GoogleEnabled                 bool
+	GoogleOrganizationSlug        string
+	GoogleOrganizationName        string
+	GoogleConnectorName           string
+	GoogleServiceAccountEmail     string
+	GooglePrivateKey              string
+	GooglePrivateKeyID            string
+	GooglePubSubTopic             string
+	GooglePubSubVerificationToken string
+	GooglePushAudience            string
+	GooglePushServiceAccount      string
+	GoogleMailboxes               []string
+	GoogleInitialLookback         time.Duration
+
+	// Enterprise identity and detection tuning.
+	ProtectedDomains []string // domains attackers may impersonate
+	VIPIdentities    []string // "Display Name <address>" or "Display Name=@domain"
+
 	// Email authentication
 	// TrustedAuthservID is the authserv-id whose Authentication-Results headers
-	// are trusted. If empty, all Authentication-Results headers are accepted
-	// (backwards-compatible default; recommended to set in production).
+	// are trusted. If empty, Authentication-Results headers are parsed for
+	// diagnostics but never trusted as authentication: MailHook relies on its
+	// own SPF/DKIM/DMARC verification instead.
 	TrustedAuthservID string
+
+	// Domain reputation / blocklists (DNSBL).
+	// DNSBLZones lists the blocklist zones to query. IP zones (e.g.
+	// zen.spamhaus.org) are queried with the sending IP; well-known domain
+	// zones (e.g. dbl.spamhaus.org, multi.surbl.org) are queried with the
+	// From/URL domains. Entries may be forced with an "ip:" or "domain:"
+	// prefix. Empty disables the scanner.
+	//
+	// NOTE: the free Spamhaus and SURBL tiers are for NON-COMMERCIAL use only;
+	// commercial deployments need their paid data feed subscriptions.
+	DNSBLZones   []string
+	DNSBLTimeout time.Duration
+	DNSBLTTL     time.Duration
+
+	// Google threat-intelligence lookups (optional; API keys required).
+	// Safe Browsing is NON-COMMERCIAL use only; Web Risk is the commercial
+	// equivalent. Both are disabled when their key is empty.
+	SafeBrowsingKey     string
+	WebRiskKey          string
+	SafeBrowsingTimeout time.Duration
+
+	// Sandbox detonation (optional dynamic attachment analysis). SandboxURL
+	// empty disables the integration; MailHook only talks to an independently
+	// operated CAPE-like sandbox and never executes samples itself.
+	SandboxURL               string
+	SandboxAPIKey            string
+	SandboxAPIKeyHeader      string
+	SandboxAPIKeyPrefix      string
+	SandboxPollInterval      time.Duration
+	SandboxTimeout           time.Duration
+	SandboxRateLimit         float64
+	SandboxRateBurst         int
+	SandboxMaxFileBytes      int64
+	SandboxAllowPrivateHosts []string
 }
 
 // yamlFile is the on-disk structure of config.yaml.
 type yamlFile struct {
 	Accounts []struct {
-		Name          string `yaml:"name"`
-		Host          string `yaml:"host"`
-		Port          int    `yaml:"port"`
-		User          string `yaml:"user"`
-		Pass          string `yaml:"pass"`
-		Mailbox       string `yaml:"mailbox"`
-		Quarantine    string `yaml:"quarantine"`
-		TLSSkipVerify bool   `yaml:"tls_skip_verify"`
-		BackfillDays  int    `yaml:"backfill_days"`
+		Name               string `yaml:"name"`
+		Host               string `yaml:"host"`
+		Port               int    `yaml:"port"`
+		User               string `yaml:"user"`
+		Pass               string `yaml:"pass"`
+		Mailbox            string `yaml:"mailbox"`
+		Quarantine         string `yaml:"quarantine"`
+		TLSSkipVerify      bool   `yaml:"tls_skip_verify"`
+		TLSMode            string `yaml:"tls_mode"`
+		TLSCAFile          string `yaml:"tls_ca_file"`
+		Auth               string `yaml:"auth"`
+		OAuth2AccessToken  string `yaml:"oauth2_access_token"`
+		OAuth2TokenCommand string `yaml:"oauth2_token_command"`
+		BackfillDays       int    `yaml:"backfill_days"`
 	} `yaml:"accounts"`
 }
 
@@ -173,6 +286,7 @@ func Load() (*Config, error) {
 		VTAPIKey:            getEnv("MAILHOOK_VT_API_KEY", ""),
 		AbuseIPDBKey:        getEnv("MAILHOOK_ABUSEIPDB_KEY", ""),
 		PhishTankKey:        getEnv("MAILHOOK_PHISHTANK_KEY", ""),
+		AbuseCHAuthKey:      getEnv("MAILHOOK_ABUSECH_AUTH_KEY", ""),
 		ListenAddr:          getEnv("MAILHOOK_LISTEN", "0.0.0.0:8080"),
 		AdminUser:           getEnv("MAILHOOK_ADMIN_USER", "admin"),
 		AdminPasswordBcrypt: getEnv("MAILHOOK_ADMIN_PASSWORD_BCRYPT", ""),
@@ -187,6 +301,11 @@ func Load() (*Config, error) {
 	}
 
 	cfg.PublicBaseURL = strings.TrimRight(getEnv("MAILHOOK_PUBLIC_BASE_URL", ""), "/")
+	for _, host := range strings.Split(getEnv("MAILHOOK_NTFY_ALLOWED_PRIVATE_HOSTS", ""), ",") {
+		if host = strings.TrimSpace(host); host != "" {
+			cfg.NtfyAllowedPrivateHosts = append(cfg.NtfyAllowedPrivateHosts, host)
+		}
+	}
 	cfg.M365OrganizationSlug = getEnv("MAILHOOK_M365_ORGANIZATION_SLUG", "default")
 	cfg.M365OrganizationName = getEnv("MAILHOOK_M365_ORGANIZATION_NAME", "Default Organization")
 	cfg.M365ConnectorName = getEnv("MAILHOOK_M365_CONNECTOR_NAME", "Microsoft 365")
@@ -196,6 +315,37 @@ func Load() (*Config, error) {
 	for _, mailbox := range strings.Split(getEnv("MAILHOOK_M365_MAILBOXES", ""), ",") {
 		if mailbox = strings.TrimSpace(mailbox); mailbox != "" {
 			cfg.M365Mailboxes = append(cfg.M365Mailboxes, mailbox)
+		}
+	}
+
+	cfg.GoogleOrganizationSlug = getEnv("MAILHOOK_GOOGLE_ORGANIZATION_SLUG", cfg.M365OrganizationSlug)
+	cfg.GoogleOrganizationName = getEnv("MAILHOOK_GOOGLE_ORGANIZATION_NAME", cfg.M365OrganizationName)
+	cfg.GoogleConnectorName = getEnv("MAILHOOK_GOOGLE_CONNECTOR_NAME", "Google Workspace")
+	cfg.GoogleServiceAccountEmail = getEnv("MAILHOOK_GOOGLE_SERVICE_ACCOUNT_EMAIL", "")
+	cfg.GooglePrivateKey = strings.ReplaceAll(getEnv("MAILHOOK_GOOGLE_PRIVATE_KEY", ""), `\n`, "\n")
+	cfg.GooglePrivateKeyID = getEnv("MAILHOOK_GOOGLE_PRIVATE_KEY_ID", "")
+	cfg.GooglePubSubTopic = getEnv("MAILHOOK_GOOGLE_PUBSUB_TOPIC", "")
+	cfg.GooglePubSubVerificationToken = getEnv("MAILHOOK_GOOGLE_PUBSUB_VERIFICATION_TOKEN", "")
+	cfg.GooglePushAudience = getEnv("MAILHOOK_GOOGLE_PUSH_AUDIENCE", "")
+	cfg.GooglePushServiceAccount = getEnv("MAILHOOK_GOOGLE_PUSH_SERVICE_ACCOUNT", "")
+	for _, mailbox := range strings.Split(getEnv("MAILHOOK_GOOGLE_MAILBOXES", ""), ",") {
+		if mailbox = strings.TrimSpace(mailbox); mailbox != "" {
+			cfg.GoogleMailboxes = append(cfg.GoogleMailboxes, mailbox)
+		}
+	}
+	for _, domain := range strings.Split(getEnv("MAILHOOK_PROTECTED_DOMAINS", ""), ",") {
+		if domain = strings.TrimSpace(domain); domain != "" {
+			cfg.ProtectedDomains = append(cfg.ProtectedDomains, domain)
+		}
+	}
+	for _, identity := range strings.Split(getEnv("MAILHOOK_VIP_IDENTITIES", ""), ";") {
+		if identity = strings.TrimSpace(identity); identity != "" {
+			cfg.VIPIdentities = append(cfg.VIPIdentities, identity)
+		}
+	}
+	if serviceAccountFile := strings.TrimSpace(getEnv("MAILHOOK_GOOGLE_SERVICE_ACCOUNT_FILE", "")); serviceAccountFile != "" {
+		if err := cfg.loadGoogleServiceAccount(serviceAccountFile); err != nil {
+			return nil, err
 		}
 	}
 
@@ -209,7 +359,11 @@ func Load() (*Config, error) {
 	if cfg.RetentionDays, parseErr = getEnvInt("MAILHOOK_RETENTION_DAYS", 30); parseErr != nil {
 		return nil, parseErr
 	}
-	if cfg.EMLCleanRetain, parseErr = getEnvBool("MAILHOOK_EML_CLEAN_RETAIN", false); parseErr != nil {
+	// Keep clean EMLs by default: a later AV/feed update must be able to rescan
+	// mail that was clean when it was first seen. They are purged after
+	// MAILHOOK_RETENTION_DAYS by daily maintenance. Set to false to delete
+	// clean EMLs immediately after scanning.
+	if cfg.EMLCleanRetain, parseErr = getEnvBool("MAILHOOK_EML_CLEAN_RETAIN", true); parseErr != nil {
 		return nil, parseErr
 	}
 	if cfg.EMLQuarantineRetentionDays, parseErr = getEnvInt("MAILHOOK_EML_QUARANTINE_RETENTION_DAYS", 90); parseErr != nil {
@@ -221,10 +375,19 @@ func Load() (*Config, error) {
 	if cfg.FeedRefreshInterval, parseErr = getEnvDuration("MAILHOOK_FEED_REFRESH_INTERVAL", 6*time.Hour); parseErr != nil {
 		return nil, parseErr
 	}
+	if cfg.FeedMaxStaleness, parseErr = getEnvDuration("MAILHOOK_FEED_MAX_STALENESS", 24*time.Hour); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.FeedMaxStaleness <= 0 {
+		return nil, fmt.Errorf("MAILHOOK_FEED_MAX_STALENESS must be greater than zero")
+	}
 	if cfg.IMAPReconnectMax, parseErr = getEnvDuration("MAILHOOK_IMAP_RECONNECT_MAX", 5*time.Minute); parseErr != nil {
 		return nil, parseErr
 	}
 	if cfg.MaxConcurrentScans, parseErr = getEnvInt("MAILHOOK_MAX_CONCURRENT_SCANS", 20); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.MaxConcurrentNotifications, parseErr = getEnvInt("MAILHOOK_MAX_CONCURRENT_NOTIFICATIONS", 8); parseErr != nil {
 		return nil, parseErr
 	}
 	if cfg.MaxEmailSizeMB, parseErr = getEnvInt("MAILHOOK_MAX_EMAIL_SIZE_MB", 100); parseErr != nil {
@@ -239,10 +402,16 @@ func Load() (*Config, error) {
 	if cfg.M365Enabled, parseErr = getEnvBool("MAILHOOK_M365_ENABLED", false); parseErr != nil {
 		return nil, parseErr
 	}
+	if cfg.GoogleEnabled, parseErr = getEnvBool("MAILHOOK_GOOGLE_ENABLED", false); parseErr != nil {
+		return nil, parseErr
+	}
 	if cfg.EnterpriseSyncInterval, parseErr = getEnvDuration("MAILHOOK_ENTERPRISE_SYNC_INTERVAL", time.Minute); parseErr != nil {
 		return nil, parseErr
 	}
 	if cfg.M365InitialLookback, parseErr = getEnvDuration("MAILHOOK_M365_INITIAL_LOOKBACK", 15*time.Minute); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.GoogleInitialLookback, parseErr = getEnvDuration("MAILHOOK_GOOGLE_INITIAL_LOOKBACK", 15*time.Minute); parseErr != nil {
 		return nil, parseErr
 	}
 	cfg.DBEncryptionKey = getEnv("MAILHOOK_DB_ENCRYPTION_KEY", "")
@@ -289,6 +458,56 @@ func Load() (*Config, error) {
 		return nil, parseErr
 	}
 	if cfg.HiddenTextEnabled, parseErr = getEnvBool("MAILHOOK_HIDDEN_TEXT_ENABLED", true); parseErr != nil {
+		return nil, parseErr
+	}
+
+	// DNSBL zones are opt-in: the free Spamhaus/SURBL tiers are non-commercial,
+	// so enabling them by default would silently put commercial deployments in
+	// breach of their terms. Operators list the zones they are licensed to use.
+	for _, zone := range strings.Split(getEnv("MAILHOOK_DNSBL_ZONES", ""), ",") {
+		if zone = strings.TrimSpace(zone); zone != "" {
+			cfg.DNSBLZones = append(cfg.DNSBLZones, zone)
+		}
+	}
+	if cfg.DNSBLTimeout, parseErr = getEnvDuration("MAILHOOK_DNSBL_TIMEOUT", 5*time.Second); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.DNSBLTTL, parseErr = getEnvDuration("MAILHOOK_DNSBL_TTL", time.Hour); parseErr != nil {
+		return nil, parseErr
+	}
+	cfg.SafeBrowsingKey = getEnv("MAILHOOK_SAFEBROWSING_KEY", "")
+	cfg.WebRiskKey = getEnv("MAILHOOK_WEBRISK_KEY", "")
+	if cfg.SafeBrowsingTimeout, parseErr = getEnvDuration("MAILHOOK_SAFEBROWSING_TIMEOUT", 5*time.Second); parseErr != nil {
+		return nil, parseErr
+	}
+
+	cfg.SandboxURL = strings.TrimRight(strings.TrimSpace(getEnv("MAILHOOK_SANDBOX_URL", "")), "/")
+	cfg.SandboxAPIKey = getEnv("MAILHOOK_SANDBOX_API_KEY", "")
+	cfg.SandboxAPIKeyHeader = getEnv("MAILHOOK_SANDBOX_API_KEY_HEADER", "Authorization")
+	// LookupEnv rather than getEnv: an operator using a custom header may
+	// deliberately want an empty prefix (X-API-Key: <key>).
+	cfg.SandboxAPIKeyPrefix = "Bearer "
+	if v, ok := os.LookupEnv("MAILHOOK_SANDBOX_API_KEY_PREFIX"); ok {
+		cfg.SandboxAPIKeyPrefix = v
+	}
+	for _, host := range strings.Split(getEnv("MAILHOOK_SANDBOX_ALLOW_PRIVATE_HOSTS", ""), ",") {
+		if host = strings.TrimSpace(host); host != "" {
+			cfg.SandboxAllowPrivateHosts = append(cfg.SandboxAllowPrivateHosts, host)
+		}
+	}
+	if cfg.SandboxPollInterval, parseErr = getEnvDuration("MAILHOOK_SANDBOX_POLL_INTERVAL", 10*time.Second); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.SandboxTimeout, parseErr = getEnvDuration("MAILHOOK_SANDBOX_TIMEOUT", 5*time.Minute); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.SandboxRateLimit, parseErr = getEnvFloat("MAILHOOK_SANDBOX_RATE_LIMIT", 1); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.SandboxRateBurst, parseErr = getEnvInt("MAILHOOK_SANDBOX_RATE_BURST", 1); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.SandboxMaxFileBytes, parseErr = getEnvInt64("MAILHOOK_SANDBOX_MAX_FILE_BYTES", 25<<20); parseErr != nil {
 		return nil, parseErr
 	}
 
@@ -358,18 +577,29 @@ func (c *Config) loadYAML(path string) error {
 
 	for i, a := range yf.Accounts {
 		ac := AccountConfig{
-			Name:          a.Name,
-			Host:          a.Host,
-			Port:          a.Port,
-			User:          a.User,
-			Pass:          a.Pass,
-			Mailbox:       a.Mailbox,
-			Quarantine:    a.Quarantine,
-			TLSSkipVerify: a.TLSSkipVerify,
-			BackfillDays:  a.BackfillDays,
+			Name:               a.Name,
+			Host:               a.Host,
+			Port:               a.Port,
+			User:               a.User,
+			Pass:               a.Pass,
+			Mailbox:            a.Mailbox,
+			Quarantine:         a.Quarantine,
+			TLSSkipVerify:      a.TLSSkipVerify,
+			TLSMode:            a.TLSMode,
+			TLSCAFile:          a.TLSCAFile,
+			Auth:               a.Auth,
+			OAuth2AccessToken:  a.OAuth2AccessToken,
+			OAuth2TokenCommand: a.OAuth2TokenCommand,
+			BackfillDays:       a.BackfillDays,
 		}
 		if ac.Port == 0 {
-			ac.Port = 993
+			// STARTTLS deployments conventionally use the plaintext port 143;
+			// implicit TLS uses 993.
+			if ac.EffectiveTLSMode() == TLSModeStartTLS {
+				ac.Port = 143
+			} else {
+				ac.Port = 993
+			}
 		}
 		if ac.Mailbox == "" {
 			ac.Mailbox = "INBOX"
@@ -386,6 +616,35 @@ func (c *Config) loadYAML(path string) error {
 	return nil
 }
 
+func (c *Config) loadGoogleServiceAccount(path string) error {
+	data, err := os.ReadFile(path) // #nosec G304 -- operator-controlled secret path, never request input.
+	if err != nil {
+		return fmt.Errorf("read Google service account file: %w", err)
+	}
+	if len(data) > 1<<20 {
+		return fmt.Errorf("Google service account file exceeds 1 MiB")
+	}
+	var key struct {
+		ClientEmail  string `json:"client_email"`
+		PrivateKey   string `json:"private_key"`
+		PrivateKeyID string `json:"private_key_id"`
+		ProjectID    string `json:"project_id"`
+	}
+	if err := yaml.Unmarshal(data, &key); err != nil { // JSON is valid YAML; avoids another decoder dependency.
+		return fmt.Errorf("parse Google service account file: %w", err)
+	}
+	if c.GoogleServiceAccountEmail == "" {
+		c.GoogleServiceAccountEmail = key.ClientEmail
+	}
+	if c.GooglePrivateKey == "" {
+		c.GooglePrivateKey = key.PrivateKey
+	}
+	if c.GooglePrivateKeyID == "" {
+		c.GooglePrivateKeyID = key.PrivateKeyID
+	}
+	return nil
+}
+
 func (c *Config) validate() error {
 	seen := make(map[string]bool)
 	for i, a := range c.Accounts {
@@ -395,8 +654,22 @@ func (c *Config) validate() error {
 		if a.User == "" {
 			return fmt.Errorf("accounts[%d].user is required", i)
 		}
-		if a.Pass == "" {
-			return fmt.Errorf("accounts[%d].pass is required", i)
+		switch a.EffectiveTLSMode() {
+		case TLSModeImplicit, TLSModeStartTLS:
+		default:
+			return fmt.Errorf("accounts[%d].tls_mode %q must be %q or %q", i, a.TLSMode, TLSModeImplicit, TLSModeStartTLS)
+		}
+		switch a.EffectiveAuth() {
+		case AuthPassword:
+			if a.Pass == "" {
+				return fmt.Errorf("accounts[%d].pass is required for password authentication", i)
+			}
+		case AuthXOAuth2:
+			if a.OAuth2AccessToken == "" && a.OAuth2TokenCommand == "" {
+				return fmt.Errorf("accounts[%d] uses auth xoauth2 but has neither oauth2_access_token nor oauth2_token_command", i)
+			}
+		default:
+			return fmt.Errorf("accounts[%d].auth %q must be %q or %q", i, a.Auth, AuthPassword, AuthXOAuth2)
 		}
 		if seen[a.Name] {
 			return fmt.Errorf("duplicate account name %q", a.Name)
@@ -416,10 +689,55 @@ func (c *Config) validate() error {
 			c.SpamScore, c.RejectScore)
 	}
 
+	// A negative retention turns the purge cutoff into the future, which would
+	// delete every stored EML (including quarantined evidence) on the next run.
+	if c.RetentionDays < 0 {
+		return fmt.Errorf("MAILHOOK_RETENTION_DAYS must be greater than or equal to 0")
+	}
+	if c.EMLQuarantineRetentionDays < 0 {
+		return fmt.Errorf("MAILHOOK_EML_QUARANTINE_RETENTION_DAYS must be greater than or equal to 0")
+	}
+
 	if c.NtfyURL != "" {
 		if _, err := url.ParseRequestURI(c.NtfyURL); err != nil {
 			return fmt.Errorf("MAILHOOK_NTFY_URL is not a valid URL: %w", err)
 		}
+	}
+	if c.MaxConcurrentNotifications < 1 {
+		return fmt.Errorf("MAILHOOK_MAX_CONCURRENT_NOTIFICATIONS must be at least 1")
+	}
+
+	if c.DNSBLTimeout <= 0 {
+		return fmt.Errorf("MAILHOOK_DNSBL_TIMEOUT must be greater than zero")
+	}
+	if c.DNSBLTTL <= 0 {
+		return fmt.Errorf("MAILHOOK_DNSBL_TTL must be greater than zero")
+	}
+	if c.SafeBrowsingTimeout <= 0 {
+		return fmt.Errorf("MAILHOOK_SAFEBROWSING_TIMEOUT must be greater than zero")
+	}
+
+	// Sandbox settings are validated even when disabled so a typo in a
+	// duration or rate fails at startup instead of the first detonation.
+	if c.SandboxURL != "" {
+		if _, err := url.ParseRequestURI(c.SandboxURL); err != nil {
+			return fmt.Errorf("MAILHOOK_SANDBOX_URL is not a valid URL: %w", err)
+		}
+	}
+	if c.SandboxPollInterval <= 0 {
+		return fmt.Errorf("MAILHOOK_SANDBOX_POLL_INTERVAL must be greater than zero")
+	}
+	if c.SandboxTimeout <= 0 {
+		return fmt.Errorf("MAILHOOK_SANDBOX_TIMEOUT must be greater than zero")
+	}
+	if c.SandboxRateLimit <= 0 {
+		return fmt.Errorf("MAILHOOK_SANDBOX_RATE_LIMIT must be greater than zero")
+	}
+	if c.SandboxRateBurst < 1 {
+		return fmt.Errorf("MAILHOOK_SANDBOX_RATE_BURST must be at least 1")
+	}
+	if c.SandboxMaxFileBytes <= 0 {
+		return fmt.Errorf("MAILHOOK_SANDBOX_MAX_FILE_BYTES must be greater than zero")
 	}
 
 	if c.DBEncryptionKey == "" {
@@ -440,6 +758,10 @@ func (c *Config) validate() error {
 	}
 	if len(c.CSRFSecret) < 32 {
 		return fmt.Errorf("MAILHOOK_CSRF_SECRET must be at least 32 characters; generate with: openssl rand -hex 32")
+	}
+
+	if c.M365Enabled && c.GoogleEnabled && (!strings.EqualFold(c.M365OrganizationSlug, c.GoogleOrganizationSlug) || c.M365OrganizationName != c.GoogleOrganizationName) {
+		return fmt.Errorf("Microsoft 365 and Google Workspace must target the same organization in a single-customer deployment")
 	}
 
 	if c.M365Enabled {
@@ -463,6 +785,33 @@ func (c *Config) validate() error {
 			if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
 				return fmt.Errorf("MAILHOOK_PUBLIC_BASE_URL must be an absolute HTTPS origin without credentials, path, query, or fragment")
 			}
+		}
+		if c.EnterpriseSyncInterval < 15*time.Second {
+			return fmt.Errorf("MAILHOOK_ENTERPRISE_SYNC_INTERVAL must be at least 15s")
+		}
+	}
+
+	if c.GoogleEnabled {
+		if c.GoogleServiceAccountEmail == "" || c.GooglePrivateKey == "" {
+			return fmt.Errorf("Google Workspace connector requires a service account email and private key")
+		}
+		if len(c.GoogleMailboxes) == 0 {
+			return fmt.Errorf("Google Workspace connector requires MAILHOOK_GOOGLE_MAILBOXES")
+		}
+		for _, mailbox := range c.GoogleMailboxes {
+			parsed, err := netmail.ParseAddress(mailbox)
+			if err != nil || !strings.EqualFold(parsed.Address, mailbox) {
+				return fmt.Errorf("MAILHOOK_GOOGLE_MAILBOXES contains invalid mailbox address %q", mailbox)
+			}
+		}
+		if c.GoogleInitialLookback <= 0 || c.GoogleInitialLookback > 30*24*time.Hour {
+			return fmt.Errorf("MAILHOOK_GOOGLE_INITIAL_LOOKBACK must be greater than zero and no more than 30d")
+		}
+		if c.GooglePubSubTopic != "" && !strings.HasPrefix(c.GooglePubSubTopic, "projects/") {
+			return fmt.Errorf("MAILHOOK_GOOGLE_PUBSUB_TOPIC must be a full projects/<project>/topics/<topic> name")
+		}
+		if c.GooglePubSubTopic != "" && len(c.GooglePubSubVerificationToken) < 32 {
+			return fmt.Errorf("MAILHOOK_GOOGLE_PUBSUB_VERIFICATION_TOKEN must contain at least 32 characters when push is enabled")
 		}
 		if c.EnterpriseSyncInterval < 15*time.Second {
 			return fmt.Errorf("MAILHOOK_ENTERPRISE_SYNC_INTERVAL must be at least 15s")
@@ -552,6 +901,18 @@ func getEnvInt(key string, def int) (int, error) {
 		return def, nil
 	}
 	i, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, fmt.Errorf("env %s=%q: %w", key, v, err)
+	}
+	return i, nil
+}
+
+func getEnvInt64(key string, def int64) (int64, error) {
+	v := os.Getenv(key)
+	if v == "" {
+		return def, nil
+	}
+	i, err := strconv.ParseInt(v, 10, 64)
 	if err != nil {
 		return 0, fmt.Errorf("env %s=%q: %w", key, v, err)
 	}

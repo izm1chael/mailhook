@@ -30,6 +30,8 @@ import (
 	"github.com/izm1chael/mailhook/metrics"
 	"github.com/izm1chael/mailhook/notify"
 	"github.com/izm1chael/mailhook/pipeline"
+	enterprisePolicy "github.com/izm1chael/mailhook/policy"
+	"github.com/izm1chael/mailhook/sandbox"
 	"github.com/izm1chael/mailhook/scanners"
 	"github.com/izm1chael/mailhook/storage"
 	"github.com/izm1chael/mailhook/web"
@@ -90,8 +92,13 @@ func main() {
 		log.Error("db migrate failed", "err", err)
 		os.Exit(1)
 	}
-	if err := gdb.IntegrityCheck(); err != nil {
-		log.Warn("db integrity check failed", "err", err)
+	// QuickCheck is the cheap liveness probe documented for startup; the full
+	// integrity_check runs in daily maintenance. A database that cannot answer
+	// a trivial query must not be trusted to ingest or quarantine mail, so fail
+	// closed instead of continuing in a degraded state.
+	if err := gdb.QuickCheck(); err != nil {
+		log.Error("database health check failed", "err", err)
+		os.Exit(1)
 	}
 	// Rewrite plaintext, legacy enc:<base64>, and previous-key envelopes using
 	// the active versioned key. The protected row set is deliberately small, so
@@ -121,9 +128,25 @@ func main() {
 		log.Error("enterprise connector provisioning failed", "err", err)
 		os.Exit(1)
 	}
-	// The bootstrap secret is encrypted in SQLite; avoid retaining a duplicate
-	// plaintext copy in the long-lived runtime configuration.
+	// Create the named bootstrap administrator and a monitor-only policy after
+	// ownership migration. Existing installations keep the same credentials.
+	var bootstrapOrg db.Organization
+	if err := gdb.Order("id").First(&bootstrapOrg).Error; err != nil {
+		log.Error("bootstrap organization missing", "err", err)
+		os.Exit(1)
+	}
+	if _, err := gdb.EnsureBootstrapAdmin(bootstrapOrg.ID, cfg.AdminUser, cfg.AdminPasswordBcrypt); err != nil {
+		log.Error("bootstrap administrator creation failed", "err", err)
+		os.Exit(1)
+	}
+	if err := enterprisePolicy.EnsureDefault(gdb, bootstrapOrg.ID, "system:upgrade"); err != nil {
+		log.Error("default enterprise policy creation failed", "err", err)
+		os.Exit(1)
+	}
+	// Bootstrap provider secrets are encrypted in SQLite; avoid retaining duplicate
+	// plaintext copies in the long-lived runtime configuration.
 	cfg.M365ClientSecret = ""
+	cfg.GooglePrivateKey = ""
 
 	if err := web.InitTemplates(); err != nil {
 		log.Error("template init failed", "err", err)
@@ -137,6 +160,8 @@ func main() {
 	}
 
 	sessions := auth.NewStore(24 * time.Hour)
+	// Persist revocations as they happen so restarts cannot resurrect them.
+	sessions.AttachDB(gdb)
 	sessions.LoadFromDB(gdb)
 
 	// CSRFSecret is required (enforced by config.validate()).
@@ -147,18 +172,12 @@ func main() {
 
 	hub := web.NewSSEHub()
 	notifier := notify.New(cfg, log)
+	notifier.SetMaxConcurrentNotifications(cfg.MaxConcurrentNotifications)
+	notifier.SetAllowedPrivateHosts(cfg.NtfyAllowedPrivateHosts...)
+	notifier.AttachDB(gdb)
 
 	// Load persisted webhook config
-	{
-		var webhookURL, webhookVerdicts db.AppSetting
-		if err := gdb.Where("key = ?", "webhook_url").First(&webhookURL).Error; err == nil {
-			if err2 := gdb.Where("key = ?", "webhook_verdicts").First(&webhookVerdicts).Error; err2 == nil {
-				notifier.SetWebhook(webhookURL.Value, webhookVerdicts.Value)
-			} else {
-				notifier.SetWebhook(webhookURL.Value, "")
-			}
-		}
-	}
+	loadWebhookSettings(gdb, notifier, log)
 
 	rspamd := scanners.NewRspamd(cfg.RspamdURL, log)
 	clamav := scanners.NewClamAV(cfg.ClamAVAddr, log)
@@ -181,6 +200,14 @@ func main() {
 
 	htmlSmuggling := scanners.NewHTMLSmuggling(cfg, log)
 	hiddenText := scanners.NewHiddenTextDetect(cfg, log)
+	identityRisk := scanners.NewIdentityRisk(cfg.ProtectedDomains, cfg.VIPIdentities)
+	authAnalysis := scanners.NewAuthAnalysis()
+	archiveInspect := scanners.NewArchiveInspect()
+	oleInspect := scanners.NewOLEInspect()
+	pdfInspect := scanners.NewPDFInspect()
+	pdfQR := scanners.NewPDFQR()
+	domainRep := scanners.NewDomainReputation(cfg, log)
+	safeBrowsing := scanners.NewSafeBrowsing(cfg, log)
 	mbScanner := scanners.NewMalwareBazaar(feedManager, log)
 	onnxScanner, err := scanners.NewONNXScanner(cfg, log)
 	if err != nil {
@@ -189,7 +216,7 @@ func main() {
 	}
 	defer onnxScanner.Close()
 
-	allScanners := []pipeline.Scanner{rspamd, clamav, yaraScanner, urlCheck, urlUnshorten, nrdCheck, ipRep, vt, htmlSmuggling, hiddenText, mbScanner, onnxScanner}
+	allScanners := []pipeline.Scanner{rspamd, clamav, yaraScanner, urlCheck, urlUnshorten, nrdCheck, ipRep, vt, htmlSmuggling, hiddenText, identityRisk, authAnalysis, archiveInspect, oleInspect, pdfInspect, pdfQR, domainRep, safeBrowsing, mbScanner, onnxScanner}
 
 	// Apply persisted scanner enabled states
 	for _, sc := range allScanners {
@@ -203,7 +230,7 @@ func main() {
 		}
 	}
 
-	settingsScanners := []handlers.ScannerEnabler{rspamd, clamav, yaraScanner, urlCheck, urlUnshorten, nrdCheck, ipRep, vt, htmlSmuggling, hiddenText, mbScanner, onnxScanner}
+	settingsScanners := []handlers.ScannerEnabler{rspamd, clamav, yaraScanner, urlCheck, urlUnshorten, nrdCheck, ipRep, vt, htmlSmuggling, hiddenText, identityRisk, authAnalysis, archiveInspect, oleInspect, pdfInspect, pdfQR, domainRep, safeBrowsing, mbScanner, onnxScanner}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -215,9 +242,11 @@ func main() {
 	defer bgCancel()
 
 	var wg sync.WaitGroup
-	// pipelineWg tracks in-flight p.Process() calls so shutdown waits for them
-	// to finish writing to the DB before sqlDB.Close() fires.
-	var pipelineWg sync.WaitGroup
+	// pipelineGate tracks in-flight p.Process() calls so shutdown waits for them
+	// to finish writing to the DB before sqlDB.Close() fires. Unlike a bare
+	// WaitGroup it can be closed first, so untracked IMAP dispatch goroutines
+	// cannot call Add concurrently with Wait (a documented misuse that panics).
+	var pipelineGate shutdownGate
 
 	// Global scan semaphore — shared across all pipeline instances (one per account)
 	// so the total concurrent scans across all accounts is bounded by MaxConcurrentScans.
@@ -227,11 +256,52 @@ func main() {
 	}
 	globalScanSem := make(chan struct{}, scanSemMax)
 
-	go func() {
-		log.Info("initial feed refresh starting")
-		feedManager.Refresh(bgCtx)
-		log.Info("initial feed refresh complete")
-	}()
+	// Dynamic analysis: a CAPE-like sandbox client plus the durable detonation
+	// queue drained by a background worker. With no MAILHOOK_SANDBOX_URL the
+	// provider is disabled; no job is enqueued and the worker exits at once.
+	sandboxProvider := scanners.NewHTTPSandbox(scanners.SandboxConfig{
+		BaseURL:           cfg.SandboxURL,
+		APIKey:            cfg.SandboxAPIKey,
+		APIKeyHeader:      cfg.SandboxAPIKeyHeader,
+		APIKeyPrefix:      cfg.SandboxAPIKeyPrefix,
+		PollInterval:      cfg.SandboxPollInterval,
+		Timeout:           cfg.SandboxTimeout,
+		RateLimit:         cfg.SandboxRateLimit,
+		RateBurst:         cfg.SandboxRateBurst,
+		MaxFileBytes:      cfg.SandboxMaxFileBytes,
+		AllowPrivateHosts: cfg.SandboxAllowPrivateHosts,
+	}, log)
+	sandboxQueue, err := sandbox.NewQueue(gdb, cfg.DataDir, cfg.SandboxMaxFileBytes, log)
+	if err != nil {
+		log.Error("sandbox queue init failed", "err", err)
+		os.Exit(1)
+	}
+	sandboxWorker := sandbox.NewWorker(sandboxQueue, sandboxProvider, hub, notifier, cfg, log)
+
+	// newPipeline centralises construction so every pipeline instance (live
+	// IMAP, backfill, enterprise connectors) shares the same sandbox wiring.
+	newPipeline := func(actions connectors.Actions) *pipeline.Pipeline {
+		p := pipeline.New(allScanners, store, gdb, actions, hub, notifier, cfg, log, globalScanSem)
+		if sandboxProvider.Enabled() {
+			p.SetSandboxEnqueuer(sandboxQueue)
+		}
+		return p
+	}
+
+	// Track the initial feed refresh like every other background writer: it
+	// persists feed metadata to SQLite, so shutdown must not exit mid-write.
+	// The gate is closed before shutdown waits, abandoning a refresh that has
+	// not started yet.
+	if pipelineGate.begin() {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer pipelineGate.done()
+			log.Info("initial feed refresh starting")
+			feedManager.Refresh(bgCtx)
+			log.Info("initial feed refresh complete")
+		}()
+	}
 
 	// Load accounts from DB (seeded from config.yaml above).
 	var dbAccounts []db.Account
@@ -250,7 +320,7 @@ func main() {
 		PublicBaseURL: cfg.PublicBaseURL,
 		SyncInterval:  cfg.EnterpriseSyncInterval,
 		PipelineFactory: func(_ db.Connector, actions connectors.Actions) enterprise.Processor {
-			return pipeline.New(allScanners, store, gdb, actions, hub, notifier, cfg, log, globalScanSem)
+			return newPipeline(actions)
 		},
 		Register: func(key string, actions connectors.Actions, processor enterprise.Processor) {
 			registry.Add(key, actions, processor)
@@ -266,13 +336,15 @@ func main() {
 		}
 		// pipelineAct is used by the pipeline for automatic IMAP moves/deletes.
 		pipelineAct := imaplib.NewActions(account, log)
-		p := pipeline.New(allScanners, store, gdb, pipelineAct, hub, notifier, cfg, log, globalScanSem)
+		p := newPipeline(pipelineAct)
 		// handlerAct is a separate connection used by user-triggered HTTP actions.
 		handlerAct := imaplib.NewActions(account, log)
 		registry.Add(account.Name, handlerAct, p)
 		return func(ctx context.Context, accountName string, raw []byte, uid uint32, mailbox string) {
-			pipelineWg.Add(1)
-			defer pipelineWg.Done()
+			if !pipelineGate.begin() {
+				return // shutting down: leave the message for the next run
+			}
+			defer pipelineGate.done()
 			ref := enterprise.IMAPMessageRef(gdb, accountName, mailbox, uid)
 			p.ProcessMessage(ctx, connectors.InboundMessage{Ref: ref, Raw: raw})
 		}
@@ -284,7 +356,11 @@ func main() {
 			User: a.User, Pass: string(a.Pass),
 			Mailbox: a.Mailbox, Quarantine: a.Quarantine,
 			TLSSkipVerify: a.TLSSkipVerify,
-			BackfillDays:  a.BackfillDays,
+			TLSMode:       a.TLSMode, TLSCAFile: a.TLSCAFile,
+			Auth:               a.AuthMode,
+			OAuth2AccessToken:  string(a.OAuth2AccessToken),
+			OAuth2TokenCommand: string(a.OAuth2TokenCommand),
+			BackfillDays:       a.BackfillDays,
 		}
 		act := imaplib.NewActions(acfg, log)
 		if err := act.EnsureFolderExists(ctx); err != nil {
@@ -296,10 +372,12 @@ func main() {
 		if acfg.BackfillDays != 0 {
 			makeBackfillEmail := func(account config.AccountConfig) imaplib.OnEmailFn {
 				pipelineAct := imaplib.NewActions(account, log)
-				p := pipeline.New(allScanners, store, gdb, pipelineAct, hub, notifier, cfg, log, globalScanSem)
+				p := newPipeline(pipelineAct)
 				return func(ctx context.Context, accountName string, raw []byte, uid uint32, mailbox string) {
-					pipelineWg.Add(1)
-					defer pipelineWg.Done()
+					if !pipelineGate.begin() {
+						return // shutting down: leave the message for the next run
+					}
+					defer pipelineGate.done()
 					ref := enterprise.IMAPMessageRef(gdb, accountName, mailbox, uid)
 					p.ProcessMessageBackfill(ctx, connectors.InboundMessage{Ref: ref, Raw: raw, Source: db.SourceBackfill})
 				}
@@ -383,18 +461,31 @@ func main() {
 		}
 	}()
 
+	// Sandbox detonation worker. bgCtx cancels it at shutdown; Run waits for
+	// in-flight polls and returns their jobs to the queue, so work survives a
+	// restart instead of being failed by a deployment.
+	if sandboxProvider.Enabled() {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sandboxWorker.Run(bgCtx)
+		}()
+	}
+
 	healthHandler := handlers.NewHealthHandler(gdb, rspamd, clamav, feedManager, yaraScanner, version, log)
 	metricsHandler, err := handlers.NewMetricsHandler(cfg.MetricsAllowedCIDRs, authMiddleware)
 	if err != nil {
 		log.Error("metrics handler init failed", "err", err)
 		os.Exit(1)
 	}
-	authHandler := handlers.NewAuthHandler(cfg, sessions, rateLimiter, authMiddleware, log)
-	dashHandler := handlers.NewDashboardHandler(gdb, authMiddleware, log)
+	authHandler := handlers.NewAuthHandler(gdb, cfg, sessions, rateLimiter, authMiddleware, log)
+	dashHandler := handlers.NewDashboardHandler(gdb, authMiddleware, cfg.DataDir, log)
 	emailsHandler := handlers.NewEmailsHandler(gdb, store)
 	actionsHandler := handlers.NewActionsHandler(gdb, store, registry, rspamd, log)
 	microsoftWebhook := enterprise.NewMicrosoftWebhookHandler(gdb, log, enterpriseMgr.Wake)
+	googleWebhook := enterprise.NewGoogleWebhookHandler(gdb, log, enterpriseMgr.Wake)
 	connectorStatusHandler := handlers.NewConnectorStatusHandler(gdb)
+	enterpriseAdmin := handlers.NewEnterpriseAdminHandler(gdb, authMiddleware, sessions, enterpriseMgr.Wake, enterpriseMgr.Reconfigure, log)
 	allowlistsHandler := handlers.NewAllowlistsHandler(gdb, authMiddleware, log)
 	settingsHandler := handlers.NewSettingsHandler(gdb, cfg, feedManager, feedManager, yaraScanner, notifier, vt, ipRep, settingsScanners, rspamd, clamav, accountMgr, makeOnEmail, registry, sessions, authMiddleware, log)
 	sseHandler := handlers.NewSSEHandler(hub)
@@ -415,12 +506,15 @@ func main() {
 	mux.HandleFunc("GET /health", authMiddleware.Require(healthHandler.GetHealth))
 	mux.HandleFunc("GET /metrics", metricsHandler.GetMetrics)
 	mux.HandleFunc("GET /login", authHandler.GetLogin)
-	mux.HandleFunc("POST /login", authHandler.PostLogin)
+	// The login form is unauthenticated and cannot carry a CSRF token, so the
+	// POST is guarded by Origin/Sec-Fetch-Site validation instead.
+	mux.HandleFunc("POST /login", authMiddleware.SameOrigin(authHandler.PostLogin))
 	mux.HandleFunc("POST /logout", authMiddleware.Require(authHandler.PostLogout))
 	// Microsoft Graph validates and delivers notifications to these public endpoints.
 	// The handler durably queues authenticated subscription events before returning.
 	mux.Handle("POST /api/connectors/microsoft365/webhook", microsoftWebhook)
 	mux.Handle("POST /api/connectors/microsoft365/lifecycle", microsoftWebhook)
+	mux.Handle("POST /api/connectors/google/webhook", googleWebhook)
 
 	// Protected pages
 	mux.HandleFunc("GET /", authMiddleware.Require(dashHandler.GetDashboard))
@@ -428,8 +522,12 @@ func main() {
 	mux.HandleFunc("GET /backfill", authMiddleware.Require(dashHandler.GetBackfill))
 	mux.HandleFunc("GET /stats", authMiddleware.Require(dashHandler.GetStats))
 	mux.HandleFunc("GET /allowlists", authMiddleware.Require(allowlistsHandler.GetAllowlists))
-	mux.HandleFunc("GET /settings", authMiddleware.Require(settingsHandler.GetSettings))
-	mux.HandleFunc("GET /audit", authMiddleware.Require(dashHandler.GetAuditLog))
+	mux.HandleFunc("GET /settings", authMiddleware.RequireRole(db.RoleAdmin)(settingsHandler.GetSettings))
+	mux.HandleFunc("GET /audit", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(dashHandler.GetAuditLog))
+	mux.HandleFunc("GET /api/audit/verify", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(dashHandler.GetAuditVerification))
+	mux.HandleFunc("GET /enterprise", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(enterpriseAdmin.GetOperations))
+	mux.HandleFunc("GET /enterprise/users", authMiddleware.RequireRole(db.RoleAdmin)(enterpriseAdmin.GetUsers))
+	mux.HandleFunc("GET /enterprise/policies", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(enterpriseAdmin.GetPolicies))
 
 	// API — read-only
 	mux.HandleFunc("POST /api/scan", authMiddleware.Require(scanHandler.PostScan))
@@ -446,36 +544,70 @@ func main() {
 
 	// API — mutating (CSRF required)
 	csrf := authMiddleware.CSRF
-	mux.HandleFunc("POST /api/bulk-action", authMiddleware.Require(csrf(actionsHandler.BulkAction)))
-	mux.HandleFunc("POST /api/release/", authMiddleware.Require(csrf(actionsHandler.Release)))
-	mux.HandleFunc("POST /api/release-learn/", authMiddleware.Require(csrf(actionsHandler.ReleaseAndLearn)))
-	mux.HandleFunc("POST /api/delete/", authMiddleware.Require(csrf(actionsHandler.Delete)))
-	mux.HandleFunc("POST /api/quarantine/", authMiddleware.Require(csrf(actionsHandler.Quarantine)))
-	mux.HandleFunc("POST /api/learn-spam/", authMiddleware.Require(csrf(actionsHandler.LearnSpam)))
-	mux.HandleFunc("POST /api/rescan/", authMiddleware.Require(csrf(actionsHandler.Rescan)))
-	mux.HandleFunc("POST /api/whitelist", authMiddleware.Require(csrf(allowlistsHandler.AddWhitelist)))
-	mux.HandleFunc("DELETE /api/whitelist/", authMiddleware.Require(csrf(allowlistsHandler.DeleteWhitelist)))
-	mux.HandleFunc("POST /api/blocklist", authMiddleware.Require(csrf(allowlistsHandler.AddBlocklist)))
-	mux.HandleFunc("DELETE /api/blocklist/", authMiddleware.Require(csrf(allowlistsHandler.DeleteBlocklist)))
-	mux.HandleFunc("POST /api/allowlists/bulk-import", authMiddleware.Require(csrf(allowlistsHandler.BulkImport)))
-	mux.HandleFunc("POST /api/settings/thresholds", authMiddleware.Require(csrf(settingsHandler.UpdateThresholds)))
-	mux.HandleFunc("POST /api/settings/notify-test", authMiddleware.Require(csrf(settingsHandler.NotifyTest)))
-	mux.HandleFunc("POST /api/settings/feeds-refresh", authMiddleware.Require(csrf(settingsHandler.FeedsRefresh)))
-	mux.HandleFunc("POST /api/settings/yara-reload", authMiddleware.Require(csrf(settingsHandler.YARAReload)))
-	mux.HandleFunc("POST /api/settings/api-keys", authMiddleware.Require(csrf(settingsHandler.UpdateAPIKeys)))
-	mux.HandleFunc("POST /api/settings/notifications", authMiddleware.Require(csrf(settingsHandler.UpdateNotifications)))
-	mux.HandleFunc("POST /api/settings/webhook", authMiddleware.Require(csrf(settingsHandler.UpdateWebhook)))
+	mux.HandleFunc("POST /api/bulk-action", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(actionsHandler.BulkAction)))
+	mux.HandleFunc("POST /api/release/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(actionsHandler.Release)))
+	mux.HandleFunc("POST /api/release-learn/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(actionsHandler.ReleaseAndLearn)))
+	mux.HandleFunc("POST /api/delete/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(actionsHandler.Delete)))
+	mux.HandleFunc("POST /api/quarantine/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(actionsHandler.Quarantine)))
+	mux.HandleFunc("POST /api/learn-spam/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(actionsHandler.LearnSpam)))
+	mux.HandleFunc("POST /api/rescan/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(actionsHandler.Rescan)))
+	mux.HandleFunc("POST /api/whitelist", authMiddleware.RequireRole(db.RoleAdmin)(csrf(allowlistsHandler.AddWhitelist)))
+	mux.HandleFunc("DELETE /api/whitelist/", authMiddleware.RequireRole(db.RoleAdmin)(csrf(allowlistsHandler.DeleteWhitelist)))
+	mux.HandleFunc("POST /api/blocklist", authMiddleware.RequireRole(db.RoleAdmin)(csrf(allowlistsHandler.AddBlocklist)))
+	mux.HandleFunc("DELETE /api/blocklist/", authMiddleware.RequireRole(db.RoleAdmin)(csrf(allowlistsHandler.DeleteBlocklist)))
+	mux.HandleFunc("POST /api/allowlists/bulk-import", authMiddleware.RequireRole(db.RoleAdmin)(csrf(allowlistsHandler.BulkImport)))
+	mux.HandleFunc("POST /api/settings/thresholds", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.UpdateThresholds)))
+	mux.HandleFunc("POST /api/settings/notify-test", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.NotifyTest)))
+	mux.HandleFunc("POST /api/settings/feeds-refresh", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.FeedsRefresh)))
+	mux.HandleFunc("POST /api/settings/yara-reload", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.YARAReload)))
+	mux.HandleFunc("POST /api/settings/api-keys", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.UpdateAPIKeys)))
+	mux.HandleFunc("POST /api/settings/notifications", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.UpdateNotifications)))
+	mux.HandleFunc("POST /api/settings/webhook", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.UpdateWebhook)))
+	// Any authenticated role may change its own password; the handler only
+	// touches the current user's row.
 	mux.HandleFunc("POST /api/settings/password", authMiddleware.Require(csrf(settingsHandler.ChangePassword)))
 	mux.HandleFunc("GET /api/settings/custom-feed", authMiddleware.Require(settingsHandler.ListCustomFeed))
-	mux.HandleFunc("POST /api/settings/custom-feed", authMiddleware.Require(csrf(settingsHandler.AddCustomFeed)))
-	mux.HandleFunc("DELETE /api/settings/custom-feed/", authMiddleware.Require(csrf(settingsHandler.DeleteCustomFeed)))
-	mux.HandleFunc("POST /api/settings/scanners", authMiddleware.Require(csrf(settingsHandler.UpdateScanners)))
-	mux.HandleFunc("POST /api/settings/endpoints", authMiddleware.Require(csrf(settingsHandler.UpdateEndpoints)))
+	mux.HandleFunc("POST /api/settings/custom-feed", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.AddCustomFeed)))
+	mux.HandleFunc("DELETE /api/settings/custom-feed/", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.DeleteCustomFeed)))
+	mux.HandleFunc("POST /api/settings/scanners", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.UpdateScanners)))
+	mux.HandleFunc("POST /api/settings/endpoints", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.UpdateEndpoints)))
 	mux.HandleFunc("GET /api/settings/accounts", authMiddleware.Require(settingsHandler.GetAccounts))
-	mux.HandleFunc("POST /api/settings/accounts/test", authMiddleware.Require(csrf(settingsHandler.TestAccount)))
-	mux.HandleFunc("POST /api/settings/accounts", authMiddleware.Require(csrf(settingsHandler.CreateAccount)))
-	mux.HandleFunc("PUT /api/settings/accounts/", authMiddleware.Require(csrf(settingsHandler.UpdateAccount)))
-	mux.HandleFunc("DELETE /api/settings/accounts/", authMiddleware.Require(csrf(settingsHandler.DeleteAccount)))
+	mux.HandleFunc("POST /api/settings/accounts/test", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.TestAccount)))
+	mux.HandleFunc("POST /api/settings/accounts", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.CreateAccount)))
+	mux.HandleFunc("PUT /api/settings/accounts/", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.UpdateAccount)))
+	mux.HandleFunc("DELETE /api/settings/accounts/", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.DeleteAccount)))
+
+	// Enterprise administration and policy APIs.
+	mux.HandleFunc("POST /api/enterprise/users", authMiddleware.RequireRole(db.RoleAdmin)(csrf(enterpriseAdmin.CreateUser)))
+	mux.HandleFunc("POST /api/enterprise/users/", authMiddleware.RequireRole(db.RoleAdmin)(csrf(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/mfa/setup"):
+			enterpriseAdmin.SetupUserMFA(w, r)
+		case strings.HasSuffix(r.URL.Path, "/mfa/enable"):
+			enterpriseAdmin.EnableUserMFA(w, r)
+		case strings.HasSuffix(r.URL.Path, "/mfa/disable"):
+			enterpriseAdmin.DisableUserMFA(w, r)
+		case strings.HasSuffix(r.URL.Path, "/sessions/revoke"):
+			enterpriseAdmin.RevokeUserSessions(w, r)
+		default:
+			enterpriseAdmin.UpdateUser(w, r)
+		}
+	})))
+	mux.HandleFunc("POST /api/enterprise/policies", authMiddleware.RequireRole(db.RoleAdmin)(csrf(enterpriseAdmin.CreatePolicy)))
+	mux.HandleFunc("GET /api/enterprise/policies/assignments", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(enterpriseAdmin.ListPolicyAssignments))
+	mux.HandleFunc("GET /api/enterprise/feedback", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(enterpriseAdmin.ListFeedback))
+	mux.HandleFunc("POST /api/enterprise/policies/simulate", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(enterpriseAdmin.SimulatePolicy)))
+	mux.HandleFunc("POST /api/enterprise/feedback", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(enterpriseAdmin.Feedback)))
+	mux.HandleFunc("POST /api/enterprise/events/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(enterpriseAdmin.ReplayEvent)))
+	mux.HandleFunc("POST /api/enterprise/connectors", authMiddleware.RequireRole(db.RoleAdmin)(csrf(enterpriseAdmin.CreateConnector)))
+	mux.HandleFunc("POST /api/enterprise/notifications", authMiddleware.RequireRole(db.RoleAdmin)(csrf(enterpriseAdmin.CreateNotification)))
+
+	// Every request context derives from httpBaseCtx. SSE handlers never
+	// finish on their own, so srv.Shutdown (via RegisterOnShutdown below)
+	// cancels this context to make them return instead of blocking the drain
+	// for the full 10s timeout.
+	httpBaseCtx, cancelHTTP := context.WithCancel(context.Background())
+	defer cancelHTTP()
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -484,7 +616,9 @@ func main() {
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return httpBaseCtx },
 	}
+	srv.RegisterOnShutdown(cancelHTTP)
 
 	listener, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {
@@ -511,7 +645,11 @@ func main() {
 		defer wg.Done()
 		<-ctx.Done()
 		log.Info("shutdown: stopping HTTP")
-		// Drain HTTP first so no new sessions can be created, then persist.
+		// Stage 1: close the pipeline gate before anything waits. begin() and
+		// close() share a mutex, so no Add can race with the Wait in stage 4.
+		pipelineGate.close()
+		// Drain HTTP (RegisterOnShutdown cancels SSE request contexts) so no
+		// new sessions or IMAP workers can be created, then persist.
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		srv.Shutdown(shutCtx) //nolint:errcheck
@@ -520,10 +658,14 @@ func main() {
 		// Stage 2: cancel background tasks immediately; they honour their own contexts.
 		log.Info("shutdown: cancelling background tasks")
 		bgCancel()
-		// Stage 3: wait for all in-flight p.Process() pipeline goroutines to finish
-		// writing their scan records before sqlDB.Close() fires.
+		// Stage 3: wait for IMAP listener/recovery workers to exit. Their parent
+		// context is the signal context, which is already cancelled here.
+		log.Info("shutdown: draining IMAP workers")
+		accountMgr.Wait()
+		// Stage 4: wait for all in-flight p.Process() pipeline goroutines to finish
+		// writing their scan records before the deferred sqlDB.Close() fires.
 		log.Info("shutdown: draining in-flight pipeline scans")
-		pipelineWg.Wait()
+		pipelineGate.wait()
 	}()
 
 	log.Info("HTTP server listening", "addr", cfg.ListenAddr)
@@ -555,22 +697,35 @@ func durationUntilHour(hour int) time.Duration {
 func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, log *slog.Logger) {
 	log.Info("daily maintenance starting")
 
+	// Full integrity check before any destructive step (retention deletes,
+	// backup rotation, vacuum). On corruption, stop: continuing could destroy
+	// the only recoverable copy of the data.
+	if err := gdb.IntegrityCheck(); err != nil {
+		log.Error("daily maintenance aborted: database integrity check failed", "err", err)
+		return
+	}
+
 	// EML retention for clean mail (only stored when EMLCleanRetain=true).
 	// Quarantined EML paths are excluded — they have their own longer retention below.
 	if cfg.EMLCleanRetain && cfg.RetentionDays > 0 {
 		var quarantinedPaths []string
-		gdb.Model(&db.Scan{}).
+		if err := gdb.Model(&db.Scan{}).
 			Where("status = ? AND eml_path != ''", db.StatusQuarantined).
-			Pluck("eml_path", &quarantinedPaths)
-		quarantineSet := make(map[string]struct{}, len(quarantinedPaths))
-		for _, p := range quarantinedPaths {
-			quarantineSet[p] = struct{}{}
-		}
-		age := time.Duration(cfg.RetentionDays) * 24 * time.Hour
-		if n, err := store.PurgeOlderThan(age, quarantineSet); err != nil {
-			log.Warn("eml clean retention error", "err", err)
-		} else if n > 0 {
-			log.Info("eml clean retention", "deleted", n, "retention_days", cfg.RetentionDays)
+			Pluck("eml_path", &quarantinedPaths).Error; err != nil {
+			// The protection set would be empty on error, turning the purge into
+			// a mass deletion of quarantined evidence. Skip the destructive step.
+			log.Error("eml clean retention skipped: quarantine path lookup failed", "err", err)
+		} else {
+			quarantineSet := make(map[string]struct{}, len(quarantinedPaths))
+			for _, p := range quarantinedPaths {
+				quarantineSet[p] = struct{}{}
+			}
+			age := time.Duration(cfg.RetentionDays) * 24 * time.Hour
+			if n, err := store.PurgeOlderThan(age, quarantineSet); err != nil {
+				log.Warn("eml clean retention error", "err", err)
+			} else if n > 0 {
+				log.Info("eml clean retention", "deleted", n, "retention_days", cfg.RetentionDays)
+			}
 		}
 	}
 
@@ -578,23 +733,25 @@ func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, l
 	if cfg.EMLQuarantineRetentionDays > 0 {
 		cutoff := time.Now().AddDate(0, 0, -cfg.EMLQuarantineRetentionDays)
 		var oldScans []db.Scan
-		gdb.Where("status = ? AND created_at < ? AND eml_path != ''",
+		if err := gdb.Where("status = ? AND created_at < ? AND eml_path != ''",
 			db.StatusQuarantined, cutoff).
-			Select("id, eml_path").Find(&oldScans)
-
-		deleted := 0
-		for _, s := range oldScans {
-			if err := store.Delete(s.EMLPath); err == nil {
-				gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
-					return tx.Model(&db.Scan{}).Where("id = ?", s.ID).
-						Update("eml_path", "").Error
-				})
-				deleted++
+			Select("id, eml_path").Find(&oldScans).Error; err != nil {
+			log.Error("quarantined eml retention skipped: lookup failed", "err", err)
+		} else {
+			deleted := 0
+			for _, s := range oldScans {
+				if err := store.Delete(s.EMLPath); err == nil {
+					gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
+						return tx.Model(&db.Scan{}).Where("id = ?", s.ID).
+							Update("eml_path", "").Error
+					})
+					deleted++
+				}
 			}
-		}
-		if deleted > 0 {
-			log.Info("quarantined eml retention", "deleted", deleted,
-				"retention_days", cfg.EMLQuarantineRetentionDays)
+			if deleted > 0 {
+				log.Info("quarantined eml retention", "deleted", deleted,
+					"retention_days", cfg.EMLQuarantineRetentionDays)
+			}
 		}
 	}
 
@@ -615,26 +772,29 @@ func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, l
 		return tx.Where("fetched_at < ?", time.Now().Add(-7*24*time.Hour)).Delete(&db.VTHashCache{}).Error
 	})
 
-	// Daily backup via VACUUM INTO
+	// Daily backup via VACUUM INTO. VacuumInto is idempotent per destination and
+	// verifies the snapshot, so a same-day retry keeps an intact existing file
+	// and only replaces a corrupt one.
 	backupPath := filepath.Join(cfg.DataDir,
 		fmt.Sprintf("mailhook-backup-%s.db", time.Now().Format("2006-01-02")))
 	if err := gdb.VacuumInto(backupPath); err != nil {
-		log.Warn("db backup failed", "err", err)
+		// Never rotate older backups away without a verified replacement.
+		log.Warn("db backup failed; skipping backup rotation", "err", err)
 	} else {
 		log.Info("db backup complete", "path", backupPath)
-	}
 
-	// Rotate old backups — keep 7 days
-	if matches, err := filepath.Glob(filepath.Join(cfg.DataDir, "mailhook-backup-*.db")); err == nil {
-		cutoff := time.Now().AddDate(0, 0, -7)
-		for _, f := range matches {
-			base := filepath.Base(f)
-			dateStr := strings.TrimPrefix(strings.TrimSuffix(base, ".db"), "mailhook-backup-")
-			if t, err2 := time.Parse("2006-01-02", dateStr); err2 == nil && t.Before(cutoff) {
-				if err3 := os.Remove(f); err3 == nil {
-					log.Info("db backup rotated", "path", f)
-				} else {
-					log.Warn("db backup rotation failed", "path", f, "err", err3)
+		// Rotate old backups — keep 7 days
+		if matches, err := filepath.Glob(filepath.Join(cfg.DataDir, "mailhook-backup-*.db")); err == nil {
+			cutoff := time.Now().AddDate(0, 0, -7)
+			for _, f := range matches {
+				base := filepath.Base(f)
+				dateStr := strings.TrimPrefix(strings.TrimSuffix(base, ".db"), "mailhook-backup-")
+				if t, err2 := time.Parse("2006-01-02", dateStr); err2 == nil && t.Before(cutoff) {
+					if err3 := os.Remove(f); err3 == nil {
+						log.Info("db backup rotated", "path", f)
+					} else {
+						log.Warn("db backup rotation failed", "path", f, "err", err3)
+					}
 				}
 			}
 		}
@@ -642,16 +802,40 @@ func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, l
 
 	// Orphan EML sweep: remove files on disk with no matching DB record.
 	// Catches EMLs written before a DB insert that then failed/panicked.
+	// The known-path set is the only protection against deleting live evidence:
+	// on a lookup error (or an empty set while scans exist) skip the sweep
+	// rather than treating every stored EML as an orphan.
 	var emlPaths []string
-	gdb.Model(&db.Scan{}).Where("eml_path != ''").Pluck("eml_path", &emlPaths)
-	known := make(map[string]struct{}, len(emlPaths))
-	for _, p := range emlPaths {
-		known[p] = struct{}{}
+	pluckErr := gdb.Model(&db.Scan{}).Where("eml_path != ''").Pluck("eml_path", &emlPaths).Error
+	var scanCount int64
+	countErr := gdb.Model(&db.Scan{}).Count(&scanCount).Error
+	switch {
+	case pluckErr != nil:
+		log.Error("orphan eml reconciliation skipped: known path lookup failed", "err", pluckErr)
+	case countErr != nil:
+		log.Error("orphan eml reconciliation skipped: scan count failed", "err", countErr)
+	case len(emlPaths) == 0 && scanCount > 0:
+		log.Error("orphan eml reconciliation skipped: scans exist but no EML paths were loaded",
+			"scans", scanCount)
+	default:
+		known := make(map[string]struct{}, len(emlPaths))
+		for _, p := range emlPaths {
+			known[p] = struct{}{}
+		}
+		if n, err := store.ReconcileOrphans(known); err != nil {
+			log.Warn("orphan reconciliation error", "err", err)
+		} else if n > 0 {
+			log.Info("orphaned eml files removed", "count", n)
+		}
 	}
-	if n, err := store.ReconcileOrphans(known); err == nil && n > 0 {
-		log.Info("orphaned eml files removed", "count", n)
-	} else if err != nil {
-		log.Warn("orphan reconciliation error", "err", err)
+
+	// External audit anchor: export each organization's verified chain head so
+	// truncating the newest audit rows (which the in-database chain alone cannot
+	// detect) is visible on the next comparison. A broken chain is not anchored.
+	if anchors, err := gdb.WriteAuditAnchors(cfg.DataDir); err != nil {
+		log.Error("audit anchor write failed", "err", err)
+	} else if len(anchors) > 0 {
+		log.Info("audit chain anchored", "organizations", len(anchors))
 	}
 
 	// Incremental page reclaim — releases a small batch of free pages without
@@ -667,9 +851,39 @@ func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, l
 	log.Info("daily maintenance complete")
 }
 
+// dirSizeCache rate-limits full walks of the EML store. The gauge is sampled
+// every 30s, but the store changes only as mail is processed; walking every
+// file that often is O(store size) for no benefit. One TTL of staleness is
+// acceptable for a capacity metric.
+type dirSizeCache struct {
+	mu    sync.Mutex
+	ttl   time.Duration
+	at    time.Time
+	size  int64
+	valid bool
+}
+
+func (c *dirSizeCache) get(store *storage.Store, now time.Time) (int64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.valid && now.Sub(c.at) < c.ttl {
+		return c.size, nil
+	}
+	size, err := store.DirSize()
+	if err != nil {
+		return 0, err
+	}
+	c.size, c.at, c.valid = size, now, true
+	return size, nil
+}
+
+// emlSizeCache is shared by the metrics loop: five minutes cuts the full walk
+// by 10x while keeping the gauge fresh enough for capacity alerting.
+var emlSizeCache = &dirSizeCache{ttl: 5 * time.Minute}
+
 // updateMetricGauges refreshes Prometheus gauges that require periodic sampling.
 func updateMetricGauges(gdb *db.DB, store *storage.Store, yara *scanners.YARA, feedMgr *feeds.Manager) {
-	if n, err := store.DirSize(); err == nil {
+	if n, err := emlSizeCache.get(store, time.Now()); err == nil {
 		metrics.EMLStoreSizeBytes.Set(float64(n))
 	}
 	if n, err := gdb.Size(); err == nil {
@@ -698,6 +912,7 @@ var encryptedSettingKeys = []string{
 	"vt_api_key",
 	"abuseipdb_key",
 	"phishtank_key",
+	"webhook_url",
 }
 
 // rotateEncryptedData rewrites every encrypted account credential and secret
@@ -742,6 +957,26 @@ func rotateEncryptedData(gdb *db.DB) error {
 		for i := range subscriptions {
 			if err := tx.Save(&subscriptions[i]).Error; err != nil {
 				return fmt.Errorf("re-encrypt provider subscription %d: %w", subscriptions[i].ID, err)
+			}
+		}
+
+		var users []db.User
+		if err := tx.Find(&users).Error; err != nil {
+			return fmt.Errorf("load encrypted users: %w", err)
+		}
+		for i := range users {
+			if err := tx.Save(&users[i]).Error; err != nil {
+				return fmt.Errorf("re-encrypt user %d: %w", users[i].ID, err)
+			}
+		}
+
+		var channels []db.NotificationChannel
+		if err := tx.Find(&channels).Error; err != nil {
+			return fmt.Errorf("load encrypted notification channels: %w", err)
+		}
+		for i := range channels {
+			if err := tx.Save(&channels[i]).Error; err != nil {
+				return fmt.Errorf("re-encrypt notification channel %d: %w", channels[i].ID, err)
 			}
 		}
 
@@ -802,6 +1037,35 @@ func loadPersistedSettings(gdb *db.DB, cfg *config.Config, log *slog.Logger) {
 	loadStr("admin_password_bcrypt", func(v string) { cfg.SetAdminPasswordBcrypt(v) })
 }
 
+// webhookSetter receives the persisted outbound webhook configuration.
+type webhookSetter interface {
+	SetWebhook(url, verdicts string)
+}
+
+// loadWebhookSettings applies the persisted webhook URL and verdict filter.
+// webhook_url is encrypted at rest; EncryptedString.Scan also accepts legacy
+// plaintext rows so databases written before encryption keep working.
+func loadWebhookSettings(gdb *db.DB, setter webhookSetter, log *slog.Logger) {
+	var webhookURL db.AppSetting
+	if err := gdb.Where("key = ?", "webhook_url").First(&webhookURL).Error; err != nil {
+		return
+	}
+	var urlValue db.EncryptedString
+	if err := urlValue.Scan(webhookURL.Value); err != nil {
+		log.Warn("stored webhook_url could not be decrypted", "err", err)
+		return
+	}
+	if urlValue == "" {
+		return
+	}
+	verdicts := ""
+	var webhookVerdicts db.AppSetting
+	if err := gdb.Where("key = ?", "webhook_verdicts").First(&webhookVerdicts).Error; err == nil {
+		verdicts = webhookVerdicts.Value
+	}
+	setter.SetWebhook(string(urlValue), verdicts)
+}
+
 // migrateAccountsToDB upserts all accounts from config.yaml into the DB on every start.
 // YAML always wins — if a credential is rotated in the config file the DB row is updated.
 // Accounts managed exclusively via the Settings UI should be removed from config.yaml
@@ -813,7 +1077,11 @@ func migrateAccountsToDB(gdb *db.DB, cfg *config.Config, log *slog.Logger) {
 			User: a.User, Pass: db.EncryptedString(a.Pass),
 			Mailbox: a.Mailbox, Quarantine: a.Quarantine,
 			TLSSkipVerify: a.TLSSkipVerify,
-			BackfillDays:  a.BackfillDays,
+			TLSMode:       a.TLSMode, TLSCAFile: a.TLSCAFile,
+			AuthMode:           a.Auth,
+			OAuth2AccessToken:  db.EncryptedString(a.OAuth2AccessToken),
+			OAuth2TokenCommand: db.EncryptedString(a.OAuth2TokenCommand),
+			BackfillDays:       a.BackfillDays,
 		}
 		if err := gdb.Write(func(tx *gorm.DB) error {
 			return tx.Save(&acc).Error

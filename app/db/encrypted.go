@@ -19,6 +19,10 @@ var encryptionState struct {
 	activeID string
 	active   []byte
 	keys     map[string][]byte
+	// allowPlaintextWrites is only set by the explicit legacy API
+	// SetEncryptionKey(nil). The default is fail-closed: without a keyring,
+	// writes return an error instead of silently storing plaintext.
+	allowPlaintextWrites bool
 }
 
 const (
@@ -34,13 +38,20 @@ func DeriveKeyID(key []byte) string {
 }
 
 // SetEncryptionKey preserves the original single-key API for tests and callers.
-// New deployments should use SetEncryptionKeyring.
-func SetEncryptionKey(key []byte) {
+// New deployments should use SetEncryptionKeyring. Passing nil clears the
+// keyring and explicitly enables legacy plaintext writes (migration/tests
+// only); invalid keys are rejected by SetEncryptionKeyring.
+func SetEncryptionKey(key []byte) error {
 	if len(key) == 0 {
-		_ = SetEncryptionKeyring("", nil, nil)
-		return
+		encryptionState.Lock()
+		encryptionState.activeID = ""
+		encryptionState.active = nil
+		encryptionState.keys = nil
+		encryptionState.allowPlaintextWrites = true
+		encryptionState.Unlock()
+		return nil
 	}
-	_ = SetEncryptionKeyring(DeriveKeyID(key), key, nil)
+	return SetEncryptionKeyring(DeriveKeyID(key), key, nil)
 }
 
 // SetEncryptionKeyring configures the active AES-256-GCM key and any previous
@@ -80,6 +91,7 @@ func SetEncryptionKeyring(activeID string, active []byte, previous map[string][]
 	encryptionState.activeID = activeID
 	encryptionState.active = append([]byte(nil), active...)
 	encryptionState.keys = keys
+	encryptionState.allowPlaintextWrites = false
 	encryptionState.Unlock()
 	return nil
 }
@@ -97,14 +109,24 @@ func ActiveEncryptionKeyID() string {
 type EncryptedString string
 
 // Value implements driver.Valuer — encrypts before writing to the DB.
+// Writes fail closed when no keyring is configured; legacy plaintext writes
+// require an explicit SetEncryptionKey(nil).
 func (e EncryptedString) Value() (driver.Value, error) {
+	plaintext := string(e)
+	if plaintext == "" {
+		return "", nil
+	}
+
 	encryptionState.RLock()
 	keyID := encryptionState.activeID
 	key := append([]byte(nil), encryptionState.active...)
+	allowPlaintext := encryptionState.allowPlaintextWrites
 	encryptionState.RUnlock()
 
-	plaintext := string(e)
 	if len(key) == 0 {
+		if !allowPlaintext {
+			return nil, fmt.Errorf("encrypted field: no encryption key configured, refusing to store plaintext")
+		}
 		return plaintext, nil
 	}
 	ciphertext, err := gcmEncrypt(key, []byte(plaintext), envelopeAAD(keyID))
@@ -179,6 +201,14 @@ func (e *EncryptedString) Scan(src interface{}) error {
 	}
 
 	// Plaintext is supported only to migrate pre-encryption rows.
+	return e.scanLegacyPlaintext(raw)
+}
+
+// scanLegacyPlaintext accepts an unencrypted value read from the database.
+// It exists solely for migration of rows written before at-rest encryption was
+// mandatory; new writes never take this path unless plaintext writes were
+// explicitly enabled with SetEncryptionKey(nil).
+func (e *EncryptedString) scanLegacyPlaintext(raw string) error {
 	*e = EncryptedString(raw)
 	return nil
 }

@@ -5,6 +5,7 @@ package scanners
 import (
 	"context"
 	"log/slog"
+	"math"
 	"net"
 	"os"
 	"testing"
@@ -67,6 +68,57 @@ func TestSoftmax2(t *testing.T) {
 	p2 := softmax2(-100, 100)
 	if p2 < 0.999 {
 		t.Errorf("softmax2(-100,100) = %f, want ~1.0", p2)
+	}
+}
+
+func TestSoftmax2_NoOverflow(t *testing.T) {
+	// exp(1000) overflows float32 to +Inf, making the naive ratio NaN. NaN
+	// comparisons are false, so a NaN score would silently count as clean.
+	if p := softmax2(0, 1000); math.IsNaN(float64(p)) || p < 0.999 {
+		t.Errorf("softmax2(0,1000) = %v, want ~1.0 (no NaN)", p)
+	}
+	if p := softmax2(1000, 0); math.IsNaN(float64(p)) || p > 0.001 {
+		t.Errorf("softmax2(1000,0) = %v, want ~0.0 (no NaN)", p)
+	}
+}
+
+func TestExtractDomains_UserinfoBypass(t *testing.T) {
+	// A manual host split reads http://google.com:80@evil.com/ as google.com,
+	// which would greylist the real attacker host against Tranco.
+	const u = "http://google.com:80@evil.com/payload"
+	if got := extractDomain(u); got != "evil.com" {
+		t.Errorf("extractDomain(%q) = %q, want evil.com", u, got)
+	}
+	got := extractDomains([]string{u})
+	if len(got) != 1 || got[0] != "evil.com" {
+		t.Errorf("extractDomains = %v, want [evil.com]", got)
+	}
+}
+
+func TestEncodeDomainChars_Multibyte(t *testing.T) {
+	// 'é' is 2 bytes: a byte index would place 'a' at position 2 instead of 1.
+	enc := encodeDomainChars("éab", 5)
+	want := []int64{0, 1, 2, 0, 0}
+	for i, v := range want {
+		if enc[i] != v {
+			t.Errorf("encodeDomainChars[%d] = %d, want %d", i, enc[i], v)
+		}
+	}
+}
+
+func TestPadOrTruncateInt_KeepsTrailingToken(t *testing.T) {
+	in := []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 102} // 102 = [SEP]
+	got := padOrTruncateInt(in, 5, 0)
+	want := []int{1, 2, 3, 4, 102}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("padOrTruncateInt[%d] = %d, want %d", i, got[i], want[i])
+		}
+	}
+
+	padded := padOrTruncateInt([]int{1, 2}, 4, 0)
+	if len(padded) != 4 || padded[0] != 1 || padded[1] != 2 || padded[2] != 0 || padded[3] != 0 {
+		t.Errorf("padOrTruncateInt padding = %v, want [1 2 0 0]", padded)
 	}
 }
 

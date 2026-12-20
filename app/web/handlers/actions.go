@@ -18,6 +18,48 @@ import (
 	"github.com/izm1chael/mailhook/storage"
 )
 
+// Audit action vocabulary for scan lifecycle events. Writers have always
+// stored the resulting scan status, so these values alias db.Status* to keep
+// historical rows filterable. The audit page dropdown and badges are built from
+// the same constants.
+const (
+	AuditActionQuarantine = db.StatusQuarantined
+	AuditActionRelease    = db.StatusReleased
+	AuditActionDelete     = db.StatusDeleted
+	AuditActionLearnHam   = db.StatusLearnedHam
+	AuditActionLearnSpam  = db.StatusLearnedSpam
+	AuditActionRescan     = db.ActionRescan
+)
+
+// auditActionOptions lists every action the audit page can filter on.
+func auditActionOptions() []string {
+	return []string{
+		AuditActionQuarantine, AuditActionRelease, AuditActionDelete,
+		AuditActionLearnHam, AuditActionLearnSpam, AuditActionRescan,
+		AuditActionEMLDownload, AuditActionEMLPreview,
+	}
+}
+
+// auditActionForStatus maps a scan lifecycle status to the shared audit
+// vocabulary. Unknown values pass through so provider/pipeline events remain
+// searchable.
+func auditActionForStatus(status string) string {
+	switch status {
+	case db.StatusQuarantined:
+		return AuditActionQuarantine
+	case db.StatusReleased:
+		return AuditActionRelease
+	case db.StatusDeleted:
+		return AuditActionDelete
+	case db.StatusLearnedHam:
+		return AuditActionLearnHam
+	case db.StatusLearnedSpam:
+		return AuditActionLearnSpam
+	default:
+		return status
+	}
+}
+
 // RspamdLearner can submit EML bytes to Rspamd's Bayes classifier.
 type RspamdLearner interface {
 	LearnSpam(ctx context.Context, raw []byte) error
@@ -228,14 +270,15 @@ func (h *ActionsHandler) Rescan(w http.ResponseWriter, r *http.Request) {
 			respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "read EML failed"})
 			return
 		}
-		h.gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
-			return tx.Create(&db.AuditLog{
-				ScanID:    scan.ID,
-				Action:    db.ActionRescan,
-				Actor:     actorFromRequest(r),
-				CreatedAt: time.Now(),
-			}).Error
-		})
+		if err := h.gdb.AppendAudit(&db.AuditLog{
+			OrganizationID: scan.OrganizationID,
+			ScanID:         scan.ID,
+			Action:         AuditActionRescan,
+			Actor:          actorFromRequest(r),
+			CreatedAt:      time.Now(),
+		}); err != nil {
+			h.log.Error("rescan audit write failed", "scan_id", scan.ID, "err", err)
+		}
 		// Run pipeline in background using the account-specific pipeline; caller gets immediate 202.
 		// context.WithoutCancel inherits values (trace IDs) from the request but is not cancelled
 		// when the HTTP response is written — without this, r.Context() would cancel immediately
@@ -276,6 +319,8 @@ func (h *ActionsHandler) updateStatusWithRef(scan *db.Scan, status, actor string
 	return h.gdb.Write(func(tx *gorm.DB) error {
 		updates := map[string]interface{}{"status": status, "actioned_by": actor, "actioned_at": now}
 		if ref != nil {
+			// Current location only. The immutable origin_* columns must never
+			// be written here: they record where the message was first seen.
 			updates["provider_message_id"] = ref.ExternalID
 			updates["provider_folder_id"] = ref.FolderID
 			updates["account_uid"] = ref.DedupKey()
@@ -316,7 +361,7 @@ func (h *ActionsHandler) updateStatusWithRef(scan *db.Scan, status, actor string
 				return err
 			}
 		}
-		return tx.Create(&db.AuditLog{ScanID: scan.ID, Action: status, Actor: actor, CreatedAt: now}).Error
+		return db.AppendAuditTx(tx, &db.AuditLog{OrganizationID: scan.OrganizationID, ScanID: scan.ID, Action: auditActionForStatus(status), Actor: actor, CreatedAt: now})
 	})
 }
 
@@ -327,7 +372,7 @@ func (h *ActionsHandler) withScan(w http.ResponseWriter, r *http.Request, fn fun
 		return
 	}
 	var scan db.Scan
-	if err := h.gdb.First(&scan, id).Error; err != nil {
+	if err := h.gdb.Where("organization_id = ?", requestOrgID(r)).First(&scan, id).Error; err != nil {
 		respondJSON(w, http.StatusNotFound, map[string]string{"error": "scan not found"})
 		return
 	}
@@ -350,13 +395,14 @@ func updateStatus(tx *gorm.DB, scan *db.Scan, status, actor, note string) error 
 	}).Error; err != nil {
 		return err
 	}
-	return tx.Create(&db.AuditLog{
-		ScanID:    scan.ID,
-		Action:    status,
-		Actor:     actor,
-		Note:      note,
-		CreatedAt: now,
-	}).Error
+	return db.AppendAuditTx(tx, &db.AuditLog{
+		OrganizationID: scan.OrganizationID,
+		ScanID:         scan.ID,
+		Action:         auditActionForStatus(status),
+		Actor:          actor,
+		Note:           note,
+		CreatedAt:      now,
+	})
 }
 
 // imapOutcome carries the result of a single bulk IMAP operation back to the
@@ -403,7 +449,7 @@ func (h *ActionsHandler) BulkAction(w http.ResponseWriter, r *http.Request) {
 			defer wg.Done()
 			for id := range jobs {
 				var scan db.Scan
-				if err := h.gdb.First(&scan, id).Error; err != nil {
+				if err := h.gdb.Where("organization_id = ?", requestOrgID(r)).First(&scan, id).Error; err != nil {
 					results <- result{id, fmt.Errorf("not found")}
 					continue
 				}

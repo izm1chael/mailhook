@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"testing"
+	"time"
 )
 
 const validYAML = `
@@ -99,8 +100,68 @@ func TestLoad_DefaultValues(t *testing.T) {
 	if cfg.EMLQuarantineRetentionDays != 90 {
 		t.Errorf("EMLQuarantineRetentionDays = %d, want 90", cfg.EMLQuarantineRetentionDays)
 	}
-	if cfg.EMLCleanRetain != false {
-		t.Errorf("EMLCleanRetain should default to false")
+	if !cfg.EMLCleanRetain {
+		t.Errorf("EMLCleanRetain should default to true so clean mail can be rescanned")
+	}
+}
+
+func TestLoad_MaxConcurrentNotifications(t *testing.T) {
+	cfgPath := writeConfigFile(t, validYAML)
+	defer os.Remove(cfgPath)
+	setupEnv(t, cfgPath)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.MaxConcurrentNotifications != 8 {
+		t.Errorf("MaxConcurrentNotifications = %d, want default 8", cfg.MaxConcurrentNotifications)
+	}
+
+	os.Setenv("MAILHOOK_MAX_CONCURRENT_NOTIFICATIONS", "3")
+	t.Cleanup(func() { os.Unsetenv("MAILHOOK_MAX_CONCURRENT_NOTIFICATIONS") })
+	cfg, err = Load()
+	if err != nil {
+		t.Fatalf("Load with override: %v", err)
+	}
+	if cfg.MaxConcurrentNotifications != 3 {
+		t.Errorf("MaxConcurrentNotifications = %d, want 3", cfg.MaxConcurrentNotifications)
+	}
+}
+
+func TestLoad_MaxConcurrentNotificationsMustBePositive(t *testing.T) {
+	cfgPath := writeConfigFile(t, validYAML)
+	defer os.Remove(cfgPath)
+	setupEnv(t, cfgPath)
+	os.Setenv("MAILHOOK_MAX_CONCURRENT_NOTIFICATIONS", "0")
+	t.Cleanup(func() { os.Unsetenv("MAILHOOK_MAX_CONCURRENT_NOTIFICATIONS") })
+
+	if _, err := Load(); err == nil {
+		t.Error("expected error for MAILHOOK_MAX_CONCURRENT_NOTIFICATIONS=0, got nil")
+	}
+}
+
+func TestLoad_NegativeRetentionDaysRejected(t *testing.T) {
+	cfgPath := writeConfigFile(t, validYAML)
+	defer os.Remove(cfgPath)
+	setupEnv(t, cfgPath)
+	os.Setenv("MAILHOOK_RETENTION_DAYS", "-1")
+	t.Cleanup(func() { os.Unsetenv("MAILHOOK_RETENTION_DAYS") })
+
+	if _, err := Load(); err == nil {
+		t.Error("expected error for negative MAILHOOK_RETENTION_DAYS, got nil")
+	}
+}
+
+func TestLoad_NegativeQuarantineRetentionDaysRejected(t *testing.T) {
+	cfgPath := writeConfigFile(t, validYAML)
+	defer os.Remove(cfgPath)
+	setupEnv(t, cfgPath)
+	os.Setenv("MAILHOOK_EML_QUARANTINE_RETENTION_DAYS", "-1")
+	t.Cleanup(func() { os.Unsetenv("MAILHOOK_EML_QUARANTINE_RETENTION_DAYS") })
+
+	if _, err := Load(); err == nil {
+		t.Error("expected error for negative MAILHOOK_EML_QUARANTINE_RETENTION_DAYS, got nil")
 	}
 }
 
@@ -666,5 +727,197 @@ func TestLoad_Microsoft365RejectsAggressiveSyncInterval(t *testing.T) {
 
 	if _, err := Load(); err == nil {
 		t.Fatal("expected Microsoft 365 sync interval validation error")
+	}
+}
+
+func TestLoad_DNSBLAndThreatIntelDefaults(t *testing.T) {
+	cfgPath := writeConfigFile(t, validYAML)
+	defer os.Remove(cfgPath)
+	setupEnv(t, cfgPath)
+	os.Unsetenv("MAILHOOK_DNSBL_ZONES")
+	os.Unsetenv("MAILHOOK_DNSBL_TIMEOUT")
+	os.Unsetenv("MAILHOOK_DNSBL_TTL")
+	os.Unsetenv("MAILHOOK_SAFEBROWSING_KEY")
+	os.Unsetenv("MAILHOOK_WEBRISK_KEY")
+	os.Unsetenv("MAILHOOK_SAFEBROWSING_TIMEOUT")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	// DNSBL is opt-in: the free Spamhaus/SURBL tiers are non-commercial.
+	if len(cfg.DNSBLZones) != 0 {
+		t.Errorf("DNSBLZones = %v, want empty default", cfg.DNSBLZones)
+	}
+	if cfg.DNSBLTimeout != 5*time.Second {
+		t.Errorf("DNSBLTimeout = %v, want 5s", cfg.DNSBLTimeout)
+	}
+	if cfg.DNSBLTTL != time.Hour {
+		t.Errorf("DNSBLTTL = %v, want 1h", cfg.DNSBLTTL)
+	}
+	if cfg.SafeBrowsingKey != "" || cfg.WebRiskKey != "" {
+		t.Errorf("threat-intel keys should default to empty")
+	}
+	if cfg.SafeBrowsingTimeout != 5*time.Second {
+		t.Errorf("SafeBrowsingTimeout = %v, want 5s", cfg.SafeBrowsingTimeout)
+	}
+}
+
+func TestLoad_DNSBLAndThreatIntelOverrides(t *testing.T) {
+	cfgPath := writeConfigFile(t, validYAML)
+	defer os.Remove(cfgPath)
+	setupEnv(t, cfgPath)
+	os.Setenv("MAILHOOK_DNSBL_ZONES", "zen.spamhaus.org, dbl.spamhaus.org ,multi.surbl.org")
+	os.Setenv("MAILHOOK_DNSBL_TIMEOUT", "2s")
+	os.Setenv("MAILHOOK_DNSBL_TTL", "30m")
+	os.Setenv("MAILHOOK_SAFEBROWSING_KEY", "sb-key")
+	os.Setenv("MAILHOOK_WEBRISK_KEY", "wr-key")
+	os.Setenv("MAILHOOK_SAFEBROWSING_TIMEOUT", "3s")
+	t.Cleanup(func() {
+		os.Unsetenv("MAILHOOK_DNSBL_ZONES")
+		os.Unsetenv("MAILHOOK_DNSBL_TIMEOUT")
+		os.Unsetenv("MAILHOOK_DNSBL_TTL")
+		os.Unsetenv("MAILHOOK_SAFEBROWSING_KEY")
+		os.Unsetenv("MAILHOOK_WEBRISK_KEY")
+		os.Unsetenv("MAILHOOK_SAFEBROWSING_TIMEOUT")
+	})
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := []string{"zen.spamhaus.org", "dbl.spamhaus.org", "multi.surbl.org"}
+	if len(cfg.DNSBLZones) != len(want) {
+		t.Fatalf("DNSBLZones = %v, want %v", cfg.DNSBLZones, want)
+	}
+	for i := range want {
+		if cfg.DNSBLZones[i] != want[i] {
+			t.Errorf("DNSBLZones[%d] = %q, want %q", i, cfg.DNSBLZones[i], want[i])
+		}
+	}
+	if cfg.DNSBLTimeout != 2*time.Second || cfg.DNSBLTTL != 30*time.Minute {
+		t.Errorf("timeouts = %v/%v, want 2s/30m", cfg.DNSBLTimeout, cfg.DNSBLTTL)
+	}
+	if cfg.SafeBrowsingKey != "sb-key" || cfg.WebRiskKey != "wr-key" || cfg.SafeBrowsingTimeout != 3*time.Second {
+		t.Errorf("threat-intel config = %q/%q/%v", cfg.SafeBrowsingKey, cfg.WebRiskKey, cfg.SafeBrowsingTimeout)
+	}
+}
+
+func TestLoad_InvalidDNSBLTimeout(t *testing.T) {
+	cfgPath := writeConfigFile(t, validYAML)
+	defer os.Remove(cfgPath)
+	setupEnv(t, cfgPath)
+	os.Setenv("MAILHOOK_DNSBL_TIMEOUT", "nope")
+	t.Cleanup(func() { os.Unsetenv("MAILHOOK_DNSBL_TIMEOUT") })
+
+	if _, err := Load(); err == nil {
+		t.Fatal("expected invalid MAILHOOK_DNSBL_TIMEOUT error")
+	}
+}
+
+func TestLoad_SandboxDefaults(t *testing.T) {
+	cfgPath := writeConfigFile(t, validYAML)
+	defer os.Remove(cfgPath)
+	setupEnv(t, cfgPath)
+	for _, key := range []string{
+		"MAILHOOK_SANDBOX_URL", "MAILHOOK_SANDBOX_API_KEY", "MAILHOOK_SANDBOX_API_KEY_HEADER",
+		"MAILHOOK_SANDBOX_API_KEY_PREFIX", "MAILHOOK_SANDBOX_POLL_INTERVAL",
+		"MAILHOOK_SANDBOX_TIMEOUT", "MAILHOOK_SANDBOX_RATE_LIMIT",
+		"MAILHOOK_SANDBOX_RATE_BURST", "MAILHOOK_SANDBOX_MAX_FILE_BYTES",
+		"MAILHOOK_SANDBOX_ALLOW_PRIVATE_HOSTS",
+	} {
+		t.Setenv(key, "")
+		os.Unsetenv(key)
+	}
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.SandboxURL != "" {
+		t.Errorf("SandboxURL = %q, want empty (disabled)", cfg.SandboxURL)
+	}
+	if cfg.SandboxAPIKeyHeader != "Authorization" || cfg.SandboxAPIKeyPrefix != "Bearer " {
+		t.Errorf("sandbox auth = %q/%q, want Authorization/Bearer ", cfg.SandboxAPIKeyHeader, cfg.SandboxAPIKeyPrefix)
+	}
+	if cfg.SandboxPollInterval != 10*time.Second {
+		t.Errorf("SandboxPollInterval = %v, want 10s", cfg.SandboxPollInterval)
+	}
+	if cfg.SandboxTimeout != 5*time.Minute {
+		t.Errorf("SandboxTimeout = %v, want 5m", cfg.SandboxTimeout)
+	}
+	if cfg.SandboxRateLimit != 1 || cfg.SandboxRateBurst != 1 {
+		t.Errorf("sandbox rate = %v/%d, want 1/1", cfg.SandboxRateLimit, cfg.SandboxRateBurst)
+	}
+	if cfg.SandboxMaxFileBytes != 25<<20 {
+		t.Errorf("SandboxMaxFileBytes = %d, want %d", cfg.SandboxMaxFileBytes, 25<<20)
+	}
+}
+
+func TestLoad_SandboxOverrides(t *testing.T) {
+	cfgPath := writeConfigFile(t, validYAML)
+	defer os.Remove(cfgPath)
+	setupEnv(t, cfgPath)
+	t.Setenv("MAILHOOK_SANDBOX_URL", "http://cape.internal:8000/")
+	t.Setenv("MAILHOOK_SANDBOX_API_KEY", "secret")
+	t.Setenv("MAILHOOK_SANDBOX_API_KEY_HEADER", "X-API-Key")
+	t.Setenv("MAILHOOK_SANDBOX_API_KEY_PREFIX", "")
+	t.Setenv("MAILHOOK_SANDBOX_POLL_INTERVAL", "3s")
+	t.Setenv("MAILHOOK_SANDBOX_TIMEOUT", "45s")
+	t.Setenv("MAILHOOK_SANDBOX_RATE_LIMIT", "0.5")
+	t.Setenv("MAILHOOK_SANDBOX_RATE_BURST", "4")
+	t.Setenv("MAILHOOK_SANDBOX_MAX_FILE_BYTES", "1048576")
+	t.Setenv("MAILHOOK_SANDBOX_ALLOW_PRIVATE_HOSTS", "cape.internal, 10.0.0.5")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.SandboxURL != "http://cape.internal:8000" {
+		t.Errorf("SandboxURL = %q, want trailing slash trimmed", cfg.SandboxURL)
+	}
+	if cfg.SandboxAPIKey != "secret" || cfg.SandboxAPIKeyHeader != "X-API-Key" || cfg.SandboxAPIKeyPrefix != "" {
+		t.Errorf("sandbox auth = %q/%q/%q", cfg.SandboxAPIKey, cfg.SandboxAPIKeyHeader, cfg.SandboxAPIKeyPrefix)
+	}
+	if cfg.SandboxPollInterval != 3*time.Second || cfg.SandboxTimeout != 45*time.Second {
+		t.Errorf("sandbox intervals = %v/%v, want 3s/45s", cfg.SandboxPollInterval, cfg.SandboxTimeout)
+	}
+	if cfg.SandboxRateLimit != 0.5 || cfg.SandboxRateBurst != 4 || cfg.SandboxMaxFileBytes != 1<<20 {
+		t.Errorf("sandbox limits = %v/%d/%d", cfg.SandboxRateLimit, cfg.SandboxRateBurst, cfg.SandboxMaxFileBytes)
+	}
+	if len(cfg.SandboxAllowPrivateHosts) != 2 || cfg.SandboxAllowPrivateHosts[0] != "cape.internal" || cfg.SandboxAllowPrivateHosts[1] != "10.0.0.5" {
+		t.Errorf("SandboxAllowPrivateHosts = %v", cfg.SandboxAllowPrivateHosts)
+	}
+}
+
+func TestLoad_SandboxInvalidURL(t *testing.T) {
+	cfgPath := writeConfigFile(t, validYAML)
+	defer os.Remove(cfgPath)
+	setupEnv(t, cfgPath)
+	t.Setenv("MAILHOOK_SANDBOX_URL", "://not-a-url")
+
+	if _, err := Load(); err == nil {
+		t.Fatal("expected invalid MAILHOOK_SANDBOX_URL error")
+	}
+}
+
+func TestLoad_SandboxNonPositiveDurationsRejected(t *testing.T) {
+	for _, tc := range []struct{ key, value string }{
+		{"MAILHOOK_SANDBOX_POLL_INTERVAL", "0s"},
+		{"MAILHOOK_SANDBOX_TIMEOUT", "-1m"},
+		{"MAILHOOK_SANDBOX_RATE_LIMIT", "0"},
+		{"MAILHOOK_SANDBOX_RATE_BURST", "0"},
+		{"MAILHOOK_SANDBOX_MAX_FILE_BYTES", "0"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			cfgPath := writeConfigFile(t, validYAML)
+			defer os.Remove(cfgPath)
+			setupEnv(t, cfgPath)
+			t.Setenv("MAILHOOK_SANDBOX_URL", "http://cape.internal:8000")
+			t.Setenv(tc.key, tc.value)
+			if _, err := Load(); err == nil {
+				t.Fatalf("expected error for %s=%s", tc.key, tc.value)
+			}
+		})
 	}
 }

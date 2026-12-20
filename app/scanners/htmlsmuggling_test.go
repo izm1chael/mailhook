@@ -237,6 +237,29 @@ func TestHTMLSmuggling_MultipleAPIsDetected(t *testing.T) {
 	}
 }
 
+func TestHTMLSmuggling_LineWrappedBase64URL(t *testing.T) {
+	// Base64 payloads are commonly wrapped every 76 chars and may use the
+	// URL-safe alphabet; both must still be recognised as one large blob.
+	s := newHTMLSmugglingScanner(t, true, 10)
+	b64 := strings.Repeat("Ab-_", 4000) // URL-safe alphabet, ~16KB
+
+	var wrapped strings.Builder
+	for i := 0; i < len(b64); i += 76 {
+		end := i + 76
+		if end > len(b64) {
+			end = len(b64)
+		}
+		wrapped.WriteString(b64[i:end])
+		wrapped.WriteString("\r\n")
+	}
+
+	html := `<script>var d="` + wrapped.String() + `"; new Blob([d]);</script>`
+	res := s.Scan(context.Background(), &pipeline.Email{HTMLBody: html})
+	if res.Verdict != "suspicious" {
+		t.Fatalf("expected suspicious for line-wrapped base64url blob, got %s", res.Verdict)
+	}
+}
+
 func TestHTMLSmuggling_SetEnabled(t *testing.T) {
 	s := newHTMLSmugglingScanner(t, true, 10)
 	if !s.IsEnabled() {

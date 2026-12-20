@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -33,6 +34,10 @@ type RetroNotifier interface {
 type ActionResolver interface {
 	GetActions(string) (connectors.Actions, bool)
 }
+
+// errRetroScanSuperseded means the scan row left INBOX (released or deleted)
+// while the clawback was in flight, so the clawback must not be recorded.
+var errRetroScanSuperseded = errors.New("retro clawback: scan row is no longer INBOX")
 
 // RetroScanner re-evaluates CLEAN INBOX emails from the past N hours against
 // the live in-memory threat feed index and claws them back when new hits are found.
@@ -215,7 +220,16 @@ func (r *RetroScanner) clawback(ctx context.Context, scan *db.Scan, hits []db.UR
 			r.log.Error("retro clawback: account not found", "account", scan.AccountName, "scan_id", scan.ID, "err", err)
 			return
 		}
-		accCfg := config.AccountConfig{Name: account.Name, Host: account.Host, Port: account.Port, User: account.User, Pass: string(account.Pass), Quarantine: account.Quarantine, Mailbox: account.Mailbox, TLSSkipVerify: account.TLSSkipVerify}
+		accCfg := config.AccountConfig{
+			Name: account.Name, Host: account.Host, Port: account.Port,
+			User: account.User, Pass: string(account.Pass),
+			Quarantine: account.Quarantine, Mailbox: account.Mailbox,
+			TLSSkipVerify: account.TLSSkipVerify,
+			TLSMode:       account.TLSMode, TLSCAFile: account.TLSCAFile,
+			Auth:               account.AuthMode,
+			OAuth2AccessToken:  string(account.OAuth2AccessToken),
+			OAuth2TokenCommand: string(account.OAuth2TokenCommand),
+		}
 		if accCfg.Port == 0 {
 			accCfg.Port = 993
 		}
@@ -248,26 +262,38 @@ func (r *RetroScanner) clawback(ctx context.Context, scan *db.Scan, hits []db.UR
 		hits[0].URL, hits[0].Feed, hits[0].ThreatType)
 	now := time.Now()
 
-	if err := r.gdb.Write(func(tx *gorm.DB) error {
+	err = r.gdb.Write(func(tx *gorm.DB) error {
 		updates := map[string]interface{}{
-			"verdict":             verdict,
-			"verdict_reason":      reason,
-			"status":              db.StatusQuarantined,
-			"url_hits":            datatypes.JSON(hitsJSON),
-			"actioned_by":         "retro",
-			"actioned_at":         &now,
-			"imap_mailbox":        updatedRef.FolderID,
-			"provider_folder_id":  updatedRef.FolderID,
-			"provider_message_id": updatedRef.ExternalID,
-			"account_uid":         updatedRef.DedupKey(),
+			"verdict":        verdict,
+			"verdict_reason": reason,
+			"status":         db.StatusQuarantined,
+			"url_hits":       datatypes.JSON(hitsJSON),
+			"actioned_by":    "retro",
+			"actioned_at":    &now,
 		}
-		if updatedRef.LegacyUID > 0 {
+		// Only overwrite provider identity with values the provider actually
+		// returned; an empty response must not erase a usable UID.
+		if updatedRef.FolderID != "" {
+			updates["imap_mailbox"] = updatedRef.FolderID
+			updates["provider_folder_id"] = updatedRef.FolderID
+		}
+		if updatedRef.ExternalID != "" {
+			updates["provider_message_id"] = updatedRef.ExternalID
+		}
+		if updatedRef.ExternalID != "" && (ref.Provider != connectors.ProviderIMAP || updatedRef.FolderID != "") {
+			updates["account_uid"] = updatedRef.DedupKey()
+		}
+		if ref.Provider == connectors.ProviderIMAP && updatedRef.LegacyUID > 0 {
 			updates["imap_uid"] = updatedRef.LegacyUID
 		}
-		if err := tx.Model(scan).
+		res := tx.Model(scan).
 			Where("status = ?", db.StatusInbox).
-			Updates(updates).Error; err != nil {
-			return err
+			Updates(updates)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return errRetroScanSuperseded
 		}
 		return tx.Create(&db.AuditLog{
 			ScanID:    scan.ID,
@@ -276,7 +302,15 @@ func (r *RetroScanner) clawback(ctx context.Context, scan *db.Scan, hits []db.UR
 			Note:      reason,
 			CreatedAt: now,
 		}).Error
-	}); err != nil {
+	})
+	if errors.Is(err, errRetroScanSuperseded) {
+		// A concurrent release/delete changed the row after the provider move:
+		// do not claim the clawback in the audit log or notify.
+		r.log.Warn("retro clawback: scan row is no longer INBOX (released/deleted concurrently) — skipping audit and notification",
+			"scan_id", scan.ID)
+		return
+	}
+	if err != nil {
 		r.log.Error("retro clawback: quarantine UID persist failed — release/delete will target stale UID",
 			"scan_id", scan.ID, "err", err)
 	}

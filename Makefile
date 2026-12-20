@@ -86,6 +86,11 @@ docker-build-ai:
 	docker compose -f docker-compose.yml -f docker-compose.ai.yml build --build-arg VERSION=$(VERSION)
 
 up:
+	@test -f config.yaml || { \
+	  echo "config.yaml not found - creating an empty one (no IMAP accounts);"; \
+	  echo "use 'cp config.example.yaml config.yaml' to start from the example."; \
+	  printf 'accounts: []\n' > config.yaml; \
+	}
 	docker compose up -d
 
 down:
@@ -181,8 +186,24 @@ bench-live-up:
 bench-live-down:
 	docker compose -f docker-compose.bench.yml down
 
+# Generate a bcrypt hash for MAILHOOK_ADMIN_PASSWORD_BCRYPT.
+# Portable /bin/sh: the password is read without echo where the terminal
+# supports it, and is piped via stdin (never exposed in argv or the process list).
 setup-password:
-	@read -s -p "Enter UI password: " pw; echo; \
-	python3 -c "import crypt; print(crypt.crypt('$$pw', crypt.mksalt(crypt.METHOD_BLOWFISH)))" 2>/dev/null || \
-	docker run --rm golang:1.23-alpine sh -c \
-	  "apk add -q apache2-utils && htpasswd -nbB -C 12 user '$$pw' | cut -d: -f2"
+	@printf 'Enter UI password: ' >&2; \
+	if stty -echo 2>/dev/null; then trap 'stty echo 2>/dev/null || true' EXIT INT TERM; fi; \
+	if ! read -r pw; then \
+	  echo >&2; echo "error: could not read password" >&2; exit 1; \
+	fi; \
+	stty echo 2>/dev/null || true; \
+	echo >&2; \
+	if [ -z "$$pw" ]; then echo "error: password must not be empty" >&2; exit 1; fi; \
+	if command -v htpasswd >/dev/null 2>&1; then \
+	  printf '%s\n' "$$pw" | htpasswd -niBC 12 user | cut -d: -f2 | head -n1; \
+	elif python3 -c 'import bcrypt' 2>/dev/null; then \
+	  printf '%s' "$$pw" | python3 -c 'import bcrypt, sys; print(bcrypt.hashpw(sys.stdin.buffer.read(), bcrypt.gensalt(rounds=12)).decode())'; \
+	elif command -v docker >/dev/null 2>&1; then \
+	  printf '%s\n' "$$pw" | docker run --rm -i httpd:2.4.62-alpine htpasswd -niBC 12 user | cut -d: -f2 | head -n1; \
+	else \
+	  echo "error: need htpasswd (apache2-utils), python3-bcrypt, or docker" >&2; exit 1; \
+	fi

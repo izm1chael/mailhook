@@ -246,8 +246,8 @@ func TestPipelineFullScanEICAR(t *testing.T) {
 	clamdAddr := startMockClamd(t)
 	clamav := scanners.NewClamAV(clamdAddr, log)
 
-	// YARA: disabled — no rules dir available in CI.
-	yaraScanner, err := scanners.NewYARA("", log)
+	// YARA: disabled — empty rules dir (no .yar files) yields a skip verdict.
+	yaraScanner, err := scanners.NewYARA(t.TempDir(), log)
 	if err != nil {
 		t.Fatalf("NewYARA: %v", err)
 	}
@@ -344,7 +344,7 @@ func TestPipelineCleanEmail(t *testing.T) {
 
 	clamdAddr := startMockClamd(t)
 
-	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, DataDir: dir}
+	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, DataDir: dir, TrustedAuthservID: "mx.example.com"}
 	hub := web.NewSSEHub()
 	notifier := notify.New(cfg, log)
 	if err := web.InitTemplates(); err != nil {
@@ -418,7 +418,7 @@ func TestPipelineRescanUpsert(t *testing.T) {
 	t.Cleanup(rspamdSrv.Close)
 	clamdAddr := startMockClamd(t)
 
-	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, DataDir: dir}
+	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, DataDir: dir, TrustedAuthservID: "mx.example.com"}
 	hub := web.NewSSEHub()
 	notifier := notify.New(cfg, log)
 	if err := web.InitTemplates(); err != nil {
@@ -441,6 +441,9 @@ func TestPipelineRescanUpsert(t *testing.T) {
 		"Subject: Dup test\r\n" +
 		"Date: Mon, 01 Jan 2024 00:00:00 +0000\r\n" +
 		"Message-ID: <dup-test@example.com>\r\n" +
+		// Explicit auth failures keep this message on the flag path so the
+		// rescan assertion below exercises a real IMAP action.
+		"Authentication-Results: mx.example.com; spf=fail; dkim=fail; dmarc=fail\r\n" +
 		"\r\n" +
 		"Duplicate test.\r\n")
 
@@ -460,9 +463,27 @@ func TestPipelineRescanUpsert(t *testing.T) {
 	}
 	firstActionCount := actionsCalled.count
 
-	// Second call with the same account+UID simulates a rescan — upsert must update
-	// the existing record (not create a duplicate) and the IMAP action should run again.
-	p.Process(ctx, "test-account", raw, 99, "INBOX")
+	// Second call with the same account+UID but different content simulates a
+	// rescan: the upsert must refresh every scanner-derived column instead of
+	// keeping the first run's data.
+	rescanRaw := []byte("From: alice@example.com\r\n" +
+		"To: bob@example.com\r\n" +
+		"Subject: Dup test v2\r\n" +
+		"Date: Mon, 01 Jan 2024 00:00:00 +0000\r\n" +
+		"Message-ID: <dup-test@example.com>\r\n" +
+		"Received: from mail.example.com ([9.9.9.9]) by mx.example.com\r\n" +
+		"Authentication-Results: mx.example.com; spf=fail; dkim=fail; dmarc=fail\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n" +
+		"--b\r\nContent-Type: text/plain\r\n\r\n" +
+		"Fresh URL: http://fresh.example/new\r\n" +
+		"--b\r\n" +
+		"Content-Type: application/octet-stream\r\n" +
+		"Content-Disposition: attachment; filename=\"fresh.bin\"\r\n" +
+		"Content-Transfer-Encoding: 8bit\r\n\r\n" +
+		"fresh-attachment-payload\r\n" +
+		"--b--\r\n")
+	p.Process(ctx, "test-account", rescanRaw, 99, "INBOX")
 	time.Sleep(50 * time.Millisecond)
 
 	// Still exactly one scan record (upsert, not insert).
@@ -471,12 +492,42 @@ func TestPipelineRescanUpsert(t *testing.T) {
 		t.Fatalf("query scans after rescan: %v", err)
 	}
 	if len(scans2) != 1 {
-		t.Errorf("expected 1 scan record after rescan (upsert), got %d", len(scans2))
+		t.Fatalf("expected 1 scan record after rescan (upsert), got %d", len(scans2))
 	}
 
 	// IMAP action ran for both passes (rescan re-applies the pipeline action).
 	if actionsCalled.count != firstActionCount+1 {
 		t.Errorf("IMAP action count = %d after rescan, want %d", actionsCalled.count, firstActionCount+1)
+	}
+
+	// Scanner-derived columns must reflect the second message.
+	s2 := scans2[0]
+	if !strings.Contains(string(s2.ScannedURLs), "http://fresh.example/new") {
+		t.Errorf("ScannedURLs not refreshed on rescan: %s", s2.ScannedURLs)
+	}
+	if s2.AttachmentCount != 1 {
+		t.Errorf("AttachmentCount = %d after rescan, want 1", s2.AttachmentCount)
+	}
+	if len(s2.Attachments) == 0 || string(s2.Attachments) == "null" {
+		t.Errorf("Attachments not refreshed on rescan: %s", s2.Attachments)
+	}
+	if s2.SendingIP != "9.9.9.9" {
+		t.Errorf("SendingIP = %q after rescan, want 9.9.9.9", s2.SendingIP)
+	}
+
+	// A backfill pass over the original message must clear the attachment data
+	// and record the new source.
+	p.ProcessBackfill(ctx, "test-account", raw, 99, "INBOX")
+	time.Sleep(50 * time.Millisecond)
+	var s3 db.Scan
+	if err := gdb.First(&s3).Error; err != nil {
+		t.Fatalf("reload scan: %v", err)
+	}
+	if s3.AttachmentCount != 0 || len(s3.Attachments) != 0 {
+		t.Errorf("attachment columns not cleared on rescan: count=%d attachments=%s", s3.AttachmentCount, s3.Attachments)
+	}
+	if s3.Source != db.SourceBackfill {
+		t.Errorf("Source = %q after backfill rescan, want %q", s3.Source, db.SourceBackfill)
 	}
 }
 
@@ -871,9 +922,12 @@ func newFixturePipeline(t *testing.T) (p *pipeline.Pipeline, gdb *db.DB) {
 		DataDir:              dir,
 		HTMLSmugglingEnabled: true,
 		HiddenTextEnabled:    true,
+		// The fixtures carry Authentication-Results from mx.mailhook.test;
+		// without this the headers are (correctly) untrusted.
+		TrustedAuthservID: "mx.mailhook.test",
 	}
 
-	yaraScanner, err := scanners.NewYARA("", log)
+	yaraScanner, err := scanners.NewYARA(t.TempDir(), log)
 	if err != nil {
 		t.Fatalf("NewYARA: %v", err)
 	}
@@ -968,9 +1022,9 @@ func TestPipelineEMLFixtures(t *testing.T) {
 		},
 		{
 			eml: "hidden_text.eml",
-			// No auth headers (empty = !pass → allAuthFail=true) + hidden text detected.
-			// Two suspicious signals → quarantine.
-			wantVerdict: "SUSPICIOUS", wantStatus: db.StatusQuarantined,
+			// No auth headers (absent is not a failure) + hidden text detected.
+			// One suspicious signal → flag → INBOX.
+			wantVerdict: "SUSPICIOUS", wantStatus: db.StatusInbox,
 		},
 	}
 
@@ -1062,6 +1116,24 @@ func TestPipelineProcessPanicRecovery(t *testing.T) {
 		t.Fatal("expected a Scan record after panic recovery, but none found")
 	}
 	t.Logf("scan recovered: verdict=%s reason=%q", scans[0].Verdict, scans[0].VerdictReason)
+}
+
+// TestRunScanScannerPanicRecovered verifies the side-effect-free bench path
+// recovers a scanner panic like Process does, instead of crashing the caller.
+func TestRunScanScannerPanicRecovered(t *testing.T) {
+	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, ScanTimeout: time.Second}
+	raw := []byte("From: a@example.com\r\nTo: b@example.com\r\nSubject: panic\r\n\r\nhello\r\n")
+
+	_, results, _, err := pipeline.RunScan(context.Background(), []pipeline.Scanner{panicScanner{}}, cfg, raw)
+	if err != nil {
+		t.Fatalf("RunScan returned error: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("results = %d, want 1 recovered result", len(results))
+	}
+	if results[0].Verdict != "error" {
+		t.Errorf("recovered verdict = %q, want error", results[0].Verdict)
+	}
 }
 
 // panicParseScanner demonstrates that even if we feed a zero-length raw body,

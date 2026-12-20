@@ -3,11 +3,15 @@ package notify
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +28,7 @@ type Notifier struct {
 	cfg    *config.Config
 	client *http.Client
 	log    *slog.Logger
+	gdb    *db.DB
 
 	// Debounce: track last engine-down notification to avoid spam
 	lastEngineDown map[string]time.Time
@@ -32,23 +37,133 @@ type Notifier struct {
 	webhookURL      string
 	webhookVerdicts []string
 	webhookMu       sync.RWMutex
+
+	// notificationSem bounds how many outbound notification requests may run
+	// at once. Excess work is dropped and logged rather than spawning an
+	// unbounded number of goroutines during a mail flood.
+	notificationMu  sync.Mutex
+	notificationSem chan struct{}
+
+	allowedPrivateHosts *privateHostAllowlist
+}
+
+// defaultNotificationConcurrency is used until SetMaxConcurrentNotifications
+// is called.
+const defaultNotificationConcurrency = 8
+
+// privateHostAllowlist lets an operator opt specific hosts (for example a
+// self-hosted ntfy instance on a LAN or Docker network) out of the SSRF guard.
+// It is empty by default, so outbound requests stay restricted to public IPs.
+type privateHostAllowlist struct {
+	mu    sync.RWMutex
+	hosts map[string]struct{}
+}
+
+func newPrivateHostAllowlist() *privateHostAllowlist {
+	return &privateHostAllowlist{hosts: make(map[string]struct{})}
+}
+
+func normalizeAllowedHost(host string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+}
+
+func (a *privateHostAllowlist) replace(hosts []string) {
+	next := make(map[string]struct{}, len(hosts))
+	for _, host := range hosts {
+		if host = normalizeAllowedHost(host); host != "" {
+			next[host] = struct{}{}
+		}
+	}
+	a.mu.Lock()
+	a.hosts = next
+	a.mu.Unlock()
+}
+
+func (a *privateHostAllowlist) allows(host string) bool {
+	host = normalizeAllowedHost(host)
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	_, ok := a.hosts[host]
+	return ok
 }
 
 // New creates a Notifier. If cfg.NtfyURL is empty, Send is a no-op.
 func New(cfg *config.Config, log *slog.Logger) *Notifier {
+	allowedPrivateHosts := newPrivateHostAllowlist()
 	return &Notifier{
-		cfg:            cfg,
-		client:         newSSRFSafeClient(10 * time.Second),
-		log:            log,
-		lastEngineDown: make(map[string]time.Time),
+		cfg:                 cfg,
+		client:              newSSRFSafeClient(10*time.Second, allowedPrivateHosts),
+		log:                 log,
+		lastEngineDown:      make(map[string]time.Time),
+		allowedPrivateHosts: allowedPrivateHosts,
 	}
 }
 
+// SetAllowedPrivateHosts permits outbound notification requests to the given
+// hostnames or IP literals even when they resolve to private/loopback
+// addresses. It exists for self-hosted ntfy deployments on a LAN or Docker
+// network; every other host keeps the SSRF guard. Call it at startup with the
+// operator-configured allowlist.
+func (n *Notifier) SetAllowedPrivateHosts(hosts ...string) {
+	if n.allowedPrivateHosts == nil {
+		n.allowedPrivateHosts = newPrivateHostAllowlist()
+	}
+	n.allowedPrivateHosts.replace(hosts)
+}
+
+// SetMaxConcurrentNotifications bounds the number of outbound notification
+// requests that may run concurrently. When the limit is reached further
+// notifications are dropped and logged instead of queueing unbounded
+// goroutines. Values below 1 are clamped to 1. Call it at startup.
+func (n *Notifier) SetMaxConcurrentNotifications(limit int) {
+	if limit < 1 {
+		limit = 1
+	}
+	n.notificationMu.Lock()
+	n.notificationSem = make(chan struct{}, limit)
+	n.notificationMu.Unlock()
+}
+
+func (n *Notifier) notificationSlots() chan struct{} {
+	n.notificationMu.Lock()
+	defer n.notificationMu.Unlock()
+	if n.notificationSem == nil {
+		n.notificationSem = make(chan struct{}, defaultNotificationConcurrency)
+	}
+	return n.notificationSem
+}
+
+// dispatchNotification runs fn in a goroutine only when a notification slot is
+// free. The returned slot is released when fn returns. Saturated dispatches are
+// dropped with a warning so a flood cannot grow the goroutine count without
+// bound.
+func (n *Notifier) dispatchNotification(label string, fn func()) bool {
+	sem := n.notificationSlots()
+	select {
+	case sem <- struct{}{}:
+	default:
+		if n.log != nil {
+			n.log.Warn("notification dropped: concurrency limit reached", "notification", label)
+		}
+		return false
+	}
+	go func() {
+		defer func() { <-sem }()
+		fn()
+	}()
+	return true
+}
+
+// AttachDB enables organization-scoped notification channels. Kept separate
+// from New so existing integrations and tests remain source-compatible.
+func (n *Notifier) AttachDB(gdb *db.DB) { n.gdb = gdb }
+
 // newSSRFSafeClient returns an HTTP client whose DialContext resolves once,
-// validates that the resolved IP is public, and pins the connection to that IP.
-// This closes the TOCTOU window between a pre-flight DNS check and the actual
-// HTTP request — a DNS rebinding attacker cannot change the IP after the check.
-func newSSRFSafeClient(timeout time.Duration) *http.Client {
+// validates that the resolved IP is public (unless the host or IP is on the
+// operator allowlist), and pins the connection to that IP. This closes the
+// TOCTOU window between a pre-flight DNS check and the actual HTTP request — a
+// DNS rebinding attacker cannot change the IP after the check.
+func newSSRFSafeClient(timeout time.Duration, allowedPrivateHosts *privateHostAllowlist) *http.Client {
 	dialer := &net.Dialer{Timeout: timeout}
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -57,14 +172,28 @@ func newSSRFSafeClient(timeout time.Duration) *http.Client {
 				return nil, fmt.Errorf("ssrf: invalid addr %q: %w", addr, err)
 			}
 			ips, err := net.DefaultResolver.LookupHost(ctx, host)
-			if err != nil || len(ips) == 0 {
+			if err != nil {
 				return nil, fmt.Errorf("ssrf: cannot resolve %q: %w", host, err)
 			}
-			ip := net.ParseIP(ips[0])
-			if ip == nil || !util.IsPublicIP(ip) {
-				return nil, fmt.Errorf("ssrf: %q resolves to non-public address %s", host, ips[0])
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("ssrf: %q resolved to no addresses", host)
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0], port))
+			allowPrivate := allowedPrivateHosts != nil && allowedPrivateHosts.allows(host)
+			chosen := ""
+			for _, candidate := range ips {
+				ip := net.ParseIP(candidate)
+				if ip == nil {
+					continue
+				}
+				if allowPrivate || (allowedPrivateHosts != nil && allowedPrivateHosts.allows(candidate)) || util.IsPublicIP(ip) {
+					chosen = candidate
+					break
+				}
+			}
+			if chosen == "" {
+				return nil, fmt.Errorf("ssrf: %q resolves to non-public address %s", host, strings.Join(ips, ", "))
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(chosen, port))
 		},
 	}
 	return &http.Client{Timeout: timeout, Transport: transport}
@@ -172,6 +301,136 @@ func (n *Notifier) Send(ctx context.Context, email *pipeline.Email, vd pipeline.
 		go n.post(context.Background(), title, priority, tags, body) // #nosec G118 -- fire-and-forget notification must outlive the request context
 	}
 	n.sendWebhook(ctx, email, vd)
+	n.sendEnterpriseChannels(email, vd)
+}
+
+func (n *Notifier) sendEnterpriseChannels(email *pipeline.Email, vd pipeline.VerdictDecision) {
+	if n.gdb == nil || email.Ref.OrganizationID == 0 {
+		return
+	}
+	var channels []db.NotificationChannel
+	if err := n.gdb.Where("organization_id = ? AND enabled = ?", email.Ref.OrganizationID, true).Find(&channels).Error; err != nil {
+		n.log.Warn("notification channel query failed", "err", err)
+		return
+	}
+	from, subject := n.redact(email.From, email.Subject)
+	payload := map[string]any{"verdict": vd.Verdict, "decision": vd.Decision, "risk_score": vd.RiskScore, "from": from, "subject": subject, "mailbox": email.Ref.MailboxAddress, "provider": email.Ref.Provider, "reason": vd.Reason, "received_at": time.Now().UTC()}
+	for _, channel := range channels {
+		if !channelMatches(channel.Verdicts, vd.Verdict) {
+			continue
+		}
+		ch := channel
+		n.dispatchNotification("channel:"+ch.Name, func() { n.postChannel(ch, payload) })
+	}
+}
+
+func channelMatches(configured, verdict string) bool {
+	if strings.TrimSpace(configured) == "" {
+		return verdict == db.VerdictMalware || verdict == db.VerdictPhish
+	}
+	for _, v := range strings.Split(configured, ",") {
+		if strings.EqualFold(strings.TrimSpace(v), verdict) {
+			return true
+		}
+	}
+	return false
+}
+
+// signNotification returns the replay-resistant signature headers for an
+// outbound notification payload.
+//
+// Verification recipe for receivers:
+//  1. Read X-MailHook-Timestamp (Unix seconds) and reject the request when it
+//     is outside a small clock-skew window (for example five minutes).
+//  2. Recompute HMAC-SHA256(secret, timestamp + "." + rawRequestBody) and
+//     compare it in constant time with X-MailHook-Signature-V2 (the value is
+//     formatted "sha256=<hex>").
+//  3. Optionally still accept X-MailHook-Signature, which is the legacy
+//     HMAC-SHA256(secret, rawRequestBody) without replay protection, so that
+//     receivers that have not migrated keep working.
+//
+// Signing the timestamp together with the body lets receivers reject replayed
+// requests: a captured request stays valid only inside the skew window.
+func signNotification(secret string, body []byte, now time.Time) (timestamp, legacySignature, timestampedSignature string) {
+	timestamp = strconv.FormatInt(now.Unix(), 10)
+	legacy := hmac.New(sha256.New, []byte(secret))
+	_, _ = legacy.Write(body)
+	timestamped := hmac.New(sha256.New, []byte(secret))
+	_, _ = timestamped.Write([]byte(timestamp))
+	_, _ = timestamped.Write([]byte("."))
+	_, _ = timestamped.Write(body)
+	return timestamp,
+		"sha256=" + hex.EncodeToString(legacy.Sum(nil)),
+		"sha256=" + hex.EncodeToString(timestamped.Sum(nil))
+}
+
+func (n *Notifier) postChannel(channel db.NotificationChannel, payload map[string]any) {
+	endpoint := strings.TrimSpace(string(channel.Endpoint))
+	if endpoint == "" {
+		return
+	}
+	var body []byte
+	var err error
+	switch channel.Kind {
+	case "slack":
+		body, err = json.Marshal(map[string]any{"text": fmt.Sprintf("MailHook %s: %s — %s", payload["verdict"], chatText(payload, "subject"), chatText(payload, "reason"))})
+	case "teams":
+		body, err = json.Marshal(map[string]any{"type": "message", "attachments": []any{map[string]any{"contentType": "application/vnd.microsoft.card.adaptive", "content": map[string]any{"type": "AdaptiveCard", "version": "1.4", "body": []any{map[string]any{"type": "TextBlock", "weight": "Bolder", "text": fmt.Sprintf("MailHook %s", payload["verdict"])}, map[string]any{"type": "TextBlock", "wrap": true, "text": fmt.Sprintf("%s — %s", chatText(payload, "subject"), chatText(payload, "reason"))}}}}}})
+	case "ntfy":
+		body = []byte(fmt.Sprintf("%s\n%s", payload["subject"], payload["reason"]))
+	default:
+		body, err = json.Marshal(payload)
+	}
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	if channel.Kind == "ntfy" {
+		req.Header.Set("Title", fmt.Sprintf("MailHook: %s", payload["verdict"]))
+		req.Header.Set("Priority", "high")
+	} else {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if secret := string(channel.Secret); secret != "" {
+		if channel.Kind == "ntfy" {
+			// ntfy access tokens authenticate with a bearer header.
+			req.Header.Set("Authorization", "Bearer "+secret)
+		} else {
+			timestamp, legacySig, timestampedSig := signNotification(secret, body, time.Now())
+			req.Header.Set("X-MailHook-Timestamp", timestamp)
+			req.Header.Set("X-MailHook-Signature", legacySig)
+			req.Header.Set("X-MailHook-Signature-V2", timestampedSig)
+		}
+	}
+	resp, err := n.client.Do(req)
+	if err != nil {
+		n.log.Warn("notification channel send failed", "channel", channel.Name, "err", err)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		n.log.Warn("notification channel returned error", "channel", channel.Name, "status", resp.StatusCode)
+	}
+}
+
+// chatText returns an attacker-controlled payload field neutralized for chat
+// markup. Slack and Teams interpret <...> as mentions/links, so escaping the
+// angle brackets prevents <!channel>, <@user> and <url|label> injection;
+// markdown link brackets are escaped as well.
+func chatText(payload map[string]any, key string) string {
+	value, _ := payload[key].(string)
+	return strings.NewReplacer(
+		"&", "&amp;",
+		"<", "&lt;",
+		">", "&gt;",
+		"[", "\\[",
+		"]", "\\]",
+	).Replace(value)
 }
 
 func marshalJSON(v interface{}) ([]byte, error) {
@@ -255,7 +514,7 @@ func (n *Notifier) post(ctx context.Context, title, priority, tags, body string)
 // NotifyRetroClawback sends a push notification when a previously-clean email is
 // retrospectively quarantined after a threat feed update.
 func (n *Notifier) NotifyRetroClawback(ctx context.Context, scan *db.Scan, hits []db.URLHit) {
-	if n.cfg.NtfyURL == "" {
+	if n.cfg.NtfyURL == "" || len(hits) == 0 {
 		return
 	}
 	feedNames := make([]string, 0, len(hits))

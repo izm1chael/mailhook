@@ -3,8 +3,12 @@ package pipeline
 import (
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/izm1chael/mailhook/connectors"
 )
 
 func loadFixture(t *testing.T, name string) []byte {
@@ -16,9 +20,38 @@ func loadFixture(t *testing.T, name string) []byte {
 	return raw
 }
 
+// parseMessageWithin parses raw in a goroutine so a MIME walker regression
+// (infinite loop) fails the test instead of hanging it.
+func parseMessageWithin(t *testing.T, raw []byte, timeout time.Duration) (*Email, error) {
+	t.Helper()
+	ref := connectors.MessageRef{
+		Provider:    connectors.ProviderIMAP,
+		AccountName: "test-account",
+		FolderID:    "INBOX",
+		ExternalID:  "1",
+		LegacyUID:   1,
+	}
+	type parseResult struct {
+		email *Email
+		err   error
+	}
+	done := make(chan parseResult, 1)
+	go func() {
+		email, err := ParseMessage(raw, ref, 0, "")
+		done <- parseResult{email, err}
+	}()
+	select {
+	case res := <-done:
+		return res.email, res.err
+	case <-time.After(timeout):
+		t.Fatalf("ParseMessage did not return within %s (possible MIME walker loop)", timeout)
+		return nil, nil
+	}
+}
+
 func TestParse_SimpleEmail(t *testing.T) {
 	raw := loadFixture(t, "simple.eml")
-	email, err := Parse(raw, "test-account", 1, "INBOX", 0, "")
+	email, err := Parse(raw, "test-account", 1, "INBOX", 0, "mx.mailhook.test")
 	if err != nil {
 		t.Fatalf("Parse failed: %v", err)
 	}
@@ -106,7 +139,7 @@ func TestParse_HTMLWithURLs(t *testing.T) {
 
 func TestParse_AuthFail(t *testing.T) {
 	raw := loadFixture(t, "auth_fail.eml")
-	email, err := Parse(raw, "test-account", 3, "INBOX", 0, "")
+	email, err := Parse(raw, "test-account", 3, "INBOX", 0, "mx.mailhook.test")
 	if err != nil {
 		t.Fatalf("Parse failed: %v", err)
 	}
@@ -203,6 +236,21 @@ func TestParse_AttachmentSizeCap(t *testing.T) {
 	if total2 > 150 {
 		t.Errorf("capped(150): total attachment bytes %d exceeds cap 150", total2)
 	}
+	if email2.Attachments[0].Truncated {
+		t.Error("capped(150): first attachment fits the budget and must not be marked truncated")
+	}
+	if email2.Attachments[0].SHA256 == "" {
+		t.Error("capped(150): complete attachment must carry its SHA256")
+	}
+	if !email2.Attachments[1].Truncated {
+		t.Error("capped(150): second attachment was cut off and must be marked truncated")
+	}
+	if email2.Attachments[1].SHA256 != "" {
+		t.Errorf("capped(150): truncated attachment must not expose a prefix hash as SHA256, got %q", email2.Attachments[1].SHA256)
+	}
+	if got := truncatedAttachmentCount(email2.Attachments); got != 1 {
+		t.Errorf("capped(150): truncatedAttachmentCount = %d, want 1", got)
+	}
 
 	// Capped at 80 bytes: first attachment is truncated to 80 bytes, remaining budget
 	// is exhausted so the second attachment is skipped entirely.
@@ -215,6 +263,169 @@ func TestParse_AttachmentSizeCap(t *testing.T) {
 	}
 	if email3.Attachments[0].SizeBytes > 80 {
 		t.Errorf("capped(80): attachment size %d exceeds cap 80", email3.Attachments[0].SizeBytes)
+	}
+	if !email3.Attachments[0].Truncated {
+		t.Error("capped(80): attachment must be marked truncated")
+	}
+	if email3.Attachments[0].SHA256 != "" {
+		t.Error("capped(80): truncated attachment must not carry a SHA256")
+	}
+}
+
+func TestExtractURLs_Evasion(t *testing.T) {
+	html := `<a href="HTTPS://EVIL.example/Path">click</a>
+<img src="//proto.example/pixel.png">
+<img srcset="//cdn.example/a.png 1x, HTTPS://CDN.example/b.png 2x">
+<div style="background:url('HTTPS://css.example/bg.png')">x</div>
+<style>@import url(//css.example/import.css); .x{background:url("https://css.example/x.png")}</style>`
+
+	got := extractURLs("", html)
+	want := []string{
+		"https://evil.example/Path",
+		"https://proto.example/pixel.png",
+		"https://cdn.example/a.png",
+		"https://cdn.example/b.png",
+		"https://css.example/bg.png",
+		"https://css.example/import.css",
+		"https://css.example/x.png",
+	}
+	set := make(map[string]bool, len(got))
+	for _, u := range got {
+		set[u] = true
+	}
+	for _, w := range want {
+		if !set[w] {
+			t.Errorf("extractURLs missed %q; got %v", w, got)
+		}
+	}
+}
+
+func TestExtractURLs_UppercaseSchemeInText(t *testing.T) {
+	got := extractURLs("visit HTTPS://EVIL.example/Path now", "")
+	if len(got) != 1 || got[0] != "https://evil.example/Path" {
+		t.Fatalf("uppercase scheme not extracted/normalized: %v", got)
+	}
+}
+
+func TestExtractURLs_ProtocolRelativeInText(t *testing.T) {
+	got := extractURLs("see //evil.example/x and http://ok.example/y", "")
+	set := make(map[string]bool, len(got))
+	for _, u := range got {
+		set[u] = true
+	}
+	if !set["https://evil.example/x"] {
+		t.Errorf("protocol-relative text URL not extracted: %v", got)
+	}
+	if !set["http://ok.example/y"] {
+		t.Errorf("absolute text URL not extracted: %v", got)
+	}
+	if set["https://ok.example/y"] {
+		t.Errorf("scheme of an absolute URL must not be re-prefixed: %v", got)
+	}
+}
+
+func TestExtractURLs_ProtocolRelativeUsesBaseScheme(t *testing.T) {
+	html := `<base href="http://base.example/"><img src="//evil.example/x.png">`
+	got := extractURLs("", html)
+	found := false
+	for _, u := range got {
+		if u == "http://evil.example/x.png" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("protocol-relative URL should inherit the base scheme, got %v", got)
+	}
+}
+
+func TestExtractURLs_Capped(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < maxURLsPerEmail*3; i++ {
+		b.WriteString("https://example.com/")
+		b.WriteString(strconv.Itoa(i))
+		b.WriteString(" ")
+	}
+	got := extractURLs(b.String(), "")
+	if len(got) > maxURLsPerEmail {
+		t.Fatalf("extractURLs returned %d URLs, cap is %d", len(got), maxURLsPerEmail)
+	}
+}
+
+// TestParseMessage_MalformedMIME_DoesNotHang is a regression test for the MIME
+// walker looping forever: go-message never pops a failed multipart reader, so
+// retrying NextPart after a non-recoverable error spins on the same reader.
+func TestParseMessage_MalformedMIME_DoesNotHang(t *testing.T) {
+	cases := []struct{ name, raw string }{
+		{
+			name: "truncated multipart",
+			raw: "From: a@b.c\r\nMIME-Version: 1.0\r\n" +
+				"Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n" +
+				"--b\r\nContent-Type: text/plain\r\n\r\nhello\r\n",
+		},
+		{
+			name: "truncated nested alternative",
+			raw: "From: a@b.c\r\nMIME-Version: 1.0\r\n" +
+				"Content-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n" +
+				"--outer\r\nContent-Type: multipart/alternative; boundary=\"inner\"\r\n\r\n" +
+				"--inner\r\nContent-Type: text/plain\r\n\r\nhello\r\n",
+		},
+		{
+			name: "empty nested boundary",
+			raw: "From: a@b.c\r\nMIME-Version: 1.0\r\n" +
+				"Content-Type: multipart/mixed; boundary=\"outer\"\r\n\r\n" +
+				"--outer\r\nContent-Type: multipart/alternative; boundary=\"\"\r\n\r\n" +
+				"--outer--\r\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			email, err := parseMessageWithin(t, []byte(tc.raw), 5*time.Second)
+			if err != nil {
+				t.Fatalf("ParseMessage returned error: %v", err)
+			}
+			if !email.HadMIMEErrors {
+				t.Error("HadMIMEErrors = false, want true for malformed MIME")
+			}
+			if vd := Decide(defaultThresholds, email, nil); vd.Decision == "pass" {
+				t.Errorf("malformed MIME should not pass, got %s (%s)", vd.Verdict, vd.Reason)
+			}
+		})
+	}
+}
+
+// TestParseMessage_UnknownCharset_KeepsBody verifies that a part returned
+// together with an unknown-charset error is still read instead of dropped.
+func TestParseMessage_UnknownCharset_KeepsBody(t *testing.T) {
+	raw := []byte("From: a@b.c\r\nMIME-Version: 1.0\r\n" +
+		"Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n" +
+		"--b\r\nContent-Type: text/plain; charset=\"x-unknown\"\r\n\r\nhello unknown charset\r\n" +
+		"--b--\r\n")
+	email, err := parseMessageWithin(t, raw, 5*time.Second)
+	if err != nil {
+		t.Fatalf("ParseMessage returned error: %v", err)
+	}
+	if !email.HadMIMEErrors {
+		t.Error("HadMIMEErrors = false, want true for unknown charset")
+	}
+	if !strings.Contains(email.TextBody, "hello unknown charset") {
+		t.Errorf("TextBody = %q, want the unknown-charset part body to be kept", email.TextBody)
+	}
+}
+
+// TestParseMessage_TopLevelUnknownCharset verifies a single-part message with an
+// unknown charset is parsed (flagged) instead of rejected outright.
+func TestParseMessage_TopLevelUnknownCharset(t *testing.T) {
+	raw := []byte("From: a@b.c\r\nMIME-Version: 1.0\r\n" +
+		"Content-Type: text/plain; charset=\"x-unknown\"\r\n\r\nhello top level\r\n")
+	email, err := parseMessageWithin(t, raw, 5*time.Second)
+	if err != nil {
+		t.Fatalf("ParseMessage returned error: %v", err)
+	}
+	if !email.HadMIMEErrors {
+		t.Error("HadMIMEErrors = false, want true for unknown charset")
+	}
+	if !strings.Contains(email.TextBody, "hello top level") {
+		t.Errorf("TextBody = %q, want body kept", email.TextBody)
 	}
 }
 
@@ -400,5 +611,112 @@ func TestDetectEntryType(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("detectEntryType(%q) = %q, want %q", tc.entry, got, tc.want)
 		}
+	}
+}
+
+// buildAuthRaw builds a minimal message carrying the given raw header lines.
+func buildAuthRaw(headers ...string) []byte {
+	raw := "From: Alice <alice@example.com>\r\nTo: bob@example.com\r\nSubject: auth\r\n"
+	for _, header := range headers {
+		raw += header + "\r\n"
+	}
+	return []byte(raw + "\r\nbody\r\n")
+}
+
+func TestParse_UntrustedAuthResultsByDefault(t *testing.T) {
+	raw := buildAuthRaw("Authentication-Results: attacker.example; spf=pass; dkim=pass; dmarc=pass")
+	email, err := Parse(raw, "test-account", 1, "INBOX", 0, "")
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if email.AuthResultsTrusted {
+		t.Error("Authentication-Results must be untrusted when no authserv-id is configured")
+	}
+	if email.HeaderSPF != "pass" || email.HeaderDKIM != "pass" || email.HeaderDMARC != "pass" {
+		t.Errorf("header values = %q/%q/%q, want pass/pass/pass", email.HeaderSPF, email.HeaderDKIM, email.HeaderDMARC)
+	}
+	if email.SPFResult != "none" || email.DKIMResult != "none" || email.DMARCResult != "none" {
+		t.Errorf("effective auth = %q/%q/%q, want none (forged header must not authenticate)",
+			email.SPFResult, email.DKIMResult, email.DMARCResult)
+	}
+}
+
+func TestParse_TrustedAuthservID(t *testing.T) {
+	raw := buildAuthRaw("Authentication-Results: mx.example.com; spf=pass; dkim=pass; dmarc=pass")
+	email, err := Parse(raw, "test-account", 1, "INBOX", 0, "mx.example.com")
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if !email.AuthResultsTrusted {
+		t.Error("Authentication-Results from the configured authserv-id should be trusted")
+	}
+	if email.SPFResult != "pass" || email.DKIMResult != "pass" || email.DMARCResult != "pass" {
+		t.Errorf("effective auth = %q/%q/%q, want pass/pass/pass", email.SPFResult, email.DKIMResult, email.DMARCResult)
+	}
+}
+
+func TestParse_OnlyFirstAuthResultsHeader(t *testing.T) {
+	// RFC 8601 §5: only the topmost header is authoritative. A forged header
+	// above a genuine one must win (and, being untrusted, authenticate nothing).
+	raw := buildAuthRaw(
+		"Authentication-Results: attacker.example; spf=pass; dkim=pass; dmarc=pass",
+		"Authentication-Results: mx.example.com; spf=fail; dkim=fail; dmarc=fail",
+	)
+	email, err := Parse(raw, "test-account", 1, "INBOX", 0, "mx.example.com")
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if email.AuthResultsTrusted {
+		t.Error("the second (trusted) header must not be used")
+	}
+	if email.HeaderSPF != "pass" || email.SPFResult != "none" {
+		t.Errorf("HeaderSPF/SPFResult = %q/%q, want pass/none from the first header only", email.HeaderSPF, email.SPFResult)
+	}
+}
+
+func TestParse_TrustedAuthservIDMismatch(t *testing.T) {
+	raw := buildAuthRaw("Authentication-Results: other.example; spf=pass")
+	email, err := Parse(raw, "test-account", 1, "INBOX", 0, "mx.example.com")
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if email.AuthResultsTrusted || email.SPFResult != "none" {
+		t.Errorf("trusted=%v SPFResult=%q, want false/none", email.AuthResultsTrusted, email.SPFResult)
+	}
+}
+
+func TestParse_AuthResultPropertyNotMistakenForMechanism(t *testing.T) {
+	raw := buildAuthRaw("Authentication-Results: mx.example.com; dkim=pass header.d=spf.example.com")
+	email, err := Parse(raw, "test-account", 1, "INBOX", 0, "mx.example.com")
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if email.SPFResult != "none" {
+		t.Errorf("SPFResult = %q, want none (header.d is not an spf result)", email.SPFResult)
+	}
+	if email.DKIMResult != "pass" {
+		t.Errorf("DKIMResult = %q, want pass", email.DKIMResult)
+	}
+}
+
+func TestParse_ForgedAuthHeaderDoesNotSatisfyWhitelistGate(t *testing.T) {
+	raw := buildAuthRaw("Authentication-Results: attacker.example; spf=pass; dkim=pass; dmarc=pass")
+	email, err := Parse(raw, "test-account", 1, "INBOX", 0, "")
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if senderAuthAligned(email) {
+		t.Error("a forged Authentication-Results header must not satisfy the whitelist auth gate")
+	}
+}
+
+func TestParse_TrustedAuthHeaderSatisfiesWhitelistGate(t *testing.T) {
+	raw := buildAuthRaw("Authentication-Results: mx.example.com; spf=pass; dkim=pass; dmarc=pass")
+	email, err := Parse(raw, "test-account", 1, "INBOX", 0, "mx.example.com")
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if !senderAuthAligned(email) {
+		t.Error("a trusted Authentication-Results header with SPF+DKIM pass should satisfy the whitelist auth gate")
 	}
 }

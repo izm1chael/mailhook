@@ -10,8 +10,10 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 
+	"github.com/izm1chael/mailhook/auth"
 	"github.com/izm1chael/mailhook/metrics"
 )
 
@@ -147,6 +149,12 @@ func SecurityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		// Authenticated pages, login responses and API payloads must not be
+		// stored by browsers or intermediate caches. Static assets keep their
+		// normal caching behaviour.
+		if !strings.HasPrefix(r.URL.Path, "/static/") {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		// HSTS — only effective over HTTPS; include on all responses so browsers
 		// remember to use HTTPS for all future requests.
 		w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
@@ -161,7 +169,11 @@ func SecurityHeaders(next http.Handler) http.Handler {
 				"img-src 'self' data:; "+
 				"connect-src 'self'; "+
 				"frame-src 'self'; "+
-				"font-src 'self';")
+				"font-src 'self'; "+
+				"base-uri 'none'; "+
+				"object-src 'none'; "+
+				"form-action 'self'; "+
+				"frame-ancestors 'none';")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -190,6 +202,12 @@ func Render(w http.ResponseWriter, r *http.Request, name string, data interface{
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if m, ok := data.(map[string]interface{}); ok {
 		m["Nonce"] = NonceFromContext(r)
+		if sess := auth.SessionFromContext(r); sess != nil {
+			m["CurrentUser"] = sess
+			m["IsAdmin"] = auth.CanAdmin(sess)
+			m["CanAction"] = auth.CanActionMessages(sess)
+			m["CanAudit"] = auth.CanViewAudit(sess)
+		}
 	}
 	if err := Templates.ExecuteTemplate(w, name, data); err != nil {
 		http.Error(w, "template error: "+err.Error(), http.StatusInternalServerError)

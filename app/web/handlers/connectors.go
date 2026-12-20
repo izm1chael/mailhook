@@ -35,10 +35,11 @@ type connectorStatusResponse struct {
 	SubscriptionExpiry *time.Time `json:"subscription_expiry,omitempty"`
 }
 
-// List returns connector health and subscription freshness.
-func (h *ConnectorStatusHandler) List(w http.ResponseWriter, _ *http.Request) {
+// List returns connector health and subscription freshness for the caller's
+// organization only.
+func (h *ConnectorStatusHandler) List(w http.ResponseWriter, r *http.Request) {
 	var connectors []db.Connector
-	if err := h.gdb.Order("organization_id, provider, name").Find(&connectors).Error; err != nil {
+	if err := h.gdb.Where("organization_id = ?", requestOrgID(r)).Order("organization_id, provider, name").Find(&connectors).Error; err != nil {
 		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "connector query failed"})
 		return
 	}

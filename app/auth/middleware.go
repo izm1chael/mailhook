@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -117,6 +118,40 @@ func (m *Middleware) CSRF(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r)
 	}
+}
+
+// SameOrigin rejects browser requests that are explicitly cross-origin before
+// they reach next. It protects endpoints that cannot carry a double-submit CSRF
+// token (the unauthenticated login form): the Origin header is authoritative
+// for cross-site POSTs, Sec-Fetch-Site covers browsers that omit Origin, and
+// Referer is the legacy fallback. Requests carrying none of these headers are
+// non-browser clients (curl, API tests) and are allowed through.
+func (m *Middleware) SameOrigin(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !requestIsSameOrigin(r) {
+			http.Error(w, "cross-origin request rejected", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func requestIsSameOrigin(r *http.Request) bool {
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, err := url.Parse(origin)
+		return err == nil && u.Host != "" && strings.EqualFold(u.Host, r.Host)
+	}
+	if site := r.Header.Get("Sec-Fetch-Site"); site != "" {
+		// "same-origin" is a same-origin browser request; "none" is a
+		// user-initiated navigation. "same-site" (sibling subdomain) is not
+		// trusted because it may be attacker-controlled.
+		return site == "same-origin" || site == "none"
+	}
+	if ref := r.Header.Get("Referer"); ref != "" {
+		u, err := url.Parse(ref)
+		return err == nil && u.Host != "" && strings.EqualFold(u.Host, r.Host)
+	}
+	return true
 }
 
 // SetCSRFCookie generates a signed CSRF token, stores "nonce.HMAC" in an HttpOnly

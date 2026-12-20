@@ -33,8 +33,14 @@
       <option value="{{.}}" {{if eq (index $.Filters "verdict") .}}selected{{end}}>{{.}}</option>
       {{end}}
     </select>
-    <input type="text" name="q" value="{{index .Filters "q"}}" placeholder="Search sender or subject…"
+    <input type="text" name="q" value="{{index .Filters "q"}}" placeholder="Search sender, recipient, subject or Message-ID…"
       class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 w-64">
+    <input type="text" name="to" value="{{index .Filters "to"}}" placeholder="Recipient…"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 w-44">
+    <input type="text" name="message_id" value="{{index .Filters "message_id"}}" placeholder="Message-ID…"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 w-48">
+    <input type="text" name="account" value="{{index .Filters "account"}}" placeholder="Account…"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 w-44">
     <input type="date" name="from_date" value="{{index .Filters "from_date"}}"
       class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500">
     <input type="date" name="to_date" value="{{index .Filters "to_date"}}"
@@ -127,7 +133,11 @@ Alpine.data('dashboard', () => ({
     const src = new EventSource('/api/events');
     src.onmessage = () => { this.liveCount++; };
     src.onerror = () => {};
-    this.exportUrl = '/api/export?' + new URLSearchParams(new URL(window.location.href).searchParams).toString();
+    const params = new URLSearchParams(window.location.search);
+    this.exportUrl = '/api/export?' + params.toString();
+    // Deep link from the audit log: /?scan=<id> opens the scan detail drawer.
+    const scanID = Number(params.get('scan'));
+    if (scanID) this.openDetail(scanID);
   },
   async openDetail(id) {
     this.detailOpen = true;
@@ -296,6 +306,23 @@ Alpine.data('dashboard', () => ({
         display: r.positives + '/' + r.total + ' engines — ' + String(r.sha256 || '').slice(0, 12) + '...',
       }));
     } catch { return []; }
+  },
+  sandboxArray() {
+    if (!this.detailScan || !this.detailScan.SandboxResults) return [];
+    try {
+      const raw = this.detailScan.SandboxResults;
+      // datatypes.JSON is encoded as a JSON array; tolerate a string too.
+      return Array.isArray(raw) ? raw : JSON.parse(raw || '[]');
+    } catch { return []; }
+  },
+  get sandboxEmpty() { return this.sandboxArray().length === 0; },
+  get sandboxPresent() { return !this.sandboxEmpty; },
+  get sandboxItems() {
+    return this.sandboxArray().map((r, i) => ({
+      key: String(r.task_id || r.sha256 || '') + '-' + i,
+      cls: r.verdict === 'malicious' ? 'text-red-700 font-bold' : r.verdict === 'suspicious' ? 'text-yellow-700' : 'text-gray-600',
+      display: (r.filename || 'artifact') + ' — ' + (r.verdict || 'unknown') + ' (' + Number(r.score || 0).toFixed(1) + '/10)',
+    }));
   },
   get noAttachments() { return this.hasNoAttachments(); },
   get hasAttachmentsVal() { return !this.noAttachments; },

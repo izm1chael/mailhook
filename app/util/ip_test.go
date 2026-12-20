@@ -33,6 +33,12 @@ func TestIsPublicIP(t *testing.T) {
 		{"fc00::1", false},
 		{"2001:db8::1", false},
 		{"ff02::1", false},
+		// IPv4-embedded / transition ranges that can reach private IPv4 space.
+		{"64:ff9b::1.2.3.4", false},  // NAT64
+		{"2002:0808:0808::1", false}, // 6to4
+		{"2001::1", false},           // Teredo
+		{"::1.2.3.4", false},         // IPv4-compatible
+		{"::192.168.1.1", false},     // IPv4-compatible private
 	}
 
 	for _, tc := range cases {

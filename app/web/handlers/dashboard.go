@@ -18,33 +18,64 @@ import (
 type DashboardHandler struct {
 	gdb        *db.DB
 	middleware *auth.Middleware
+	dataDir    string
 	log        *slog.Logger
 }
 
-// NewDashboardHandler creates a DashboardHandler.
-func NewDashboardHandler(gdb *db.DB, middleware *auth.Middleware, log *slog.Logger) *DashboardHandler {
-	return &DashboardHandler{gdb: gdb, middleware: middleware, log: log}
+// NewDashboardHandler creates a DashboardHandler. dataDir locates the external
+// audit-chain anchors written by daily maintenance.
+func NewDashboardHandler(gdb *db.DB, middleware *auth.Middleware, dataDir string, log *slog.Logger) *DashboardHandler {
+	return &DashboardHandler{gdb: gdb, middleware: middleware, dataDir: dataDir, log: log}
 }
 
-// buildScanFilters applies common query params to a GORM query and returns active filter values.
-func buildScanFilters(r *http.Request, q *gorm.DB) (*gorm.DB, map[string]string) {
+// applyScanFilters applies the scan search filters shared by the JSON API, the
+// CSV export and the server-rendered lists. All values are bound as query
+// parameters; LIKE patterns are escaped so user input cannot inject wildcards.
+func applyScanFilters(r *http.Request, q *gorm.DB) (*gorm.DB, map[string]string) {
 	applied := map[string]string{}
-	if v := r.URL.Query().Get("verdict"); v != "" {
+	query := r.URL.Query()
+
+	// Tenant isolation is not a filter the caller can clear: every scan list,
+	// export and dashboard query is scoped to the session's organization.
+	q = q.Where("organization_id = ?", requestOrgID(r))
+
+	if v := query.Get("status"); v != "" {
+		q = q.Where("status = ?", strings.ToUpper(v))
+		applied["status"] = v
+	}
+	if v := query.Get("verdict"); v != "" {
 		q = q.Where("verdict = ?", strings.ToUpper(v))
 		applied["verdict"] = v
 	}
-	if v := r.URL.Query().Get("q"); v != "" {
+	if v := query.Get("source"); v != "" {
+		q = q.Where("source = ?", v)
+		applied["source"] = v
+	}
+	for _, f := range []struct{ param, column string }{
+		{"account", "account_name"},
+		{"from", "`from`"},
+		{"to", "`to`"},
+		{"subject", "subject"},
+		{"message_id", "message_id"},
+	} {
+		if v := query.Get(f.param); v != "" {
+			q = q.Where(f.column+" LIKE ?", "%"+escapeLike(v)+"%")
+			applied[f.param] = v
+		}
+	}
+	if v := query.Get("q"); v != "" {
 		pattern := "%" + escapeLike(v) + "%"
-		q = q.Where("`from` LIKE ? OR subject LIKE ?", pattern, pattern)
+		q = q.Where("(`from` LIKE ? OR subject LIKE ? OR `to` LIKE ? OR message_id LIKE ?)",
+			pattern, pattern, pattern, pattern)
 		applied["q"] = v
 	}
-	if v := r.URL.Query().Get("from_date"); v != "" {
+	if v := query.Get("from_date"); v != "" {
 		if t, err := time.Parse("2006-01-02", v); err == nil {
 			q = q.Where("created_at >= ?", t)
 			applied["from_date"] = v
 		}
 	}
-	if v := r.URL.Query().Get("to_date"); v != "" {
+	if v := query.Get("to_date"); v != "" {
 		if t, err := time.Parse("2006-01-02", v); err == nil {
 			q = q.Where("created_at <= ?", t.Add(24*time.Hour-time.Second))
 			applied["to_date"] = v
@@ -53,22 +84,28 @@ func buildScanFilters(r *http.Request, q *gorm.DB) (*gorm.DB, map[string]string)
 	return q, applied
 }
 
+// buildScanFilters applies common query params to a GORM query and returns active filter values.
+func buildScanFilters(r *http.Request, q *gorm.DB) (*gorm.DB, map[string]string) {
+	return applyScanFilters(r, q)
+}
+
 // GetDashboard renders the dashboard with recent scans and summary stats.
 func (h *DashboardHandler) GetDashboard(w http.ResponseWriter, r *http.Request) {
 	csrfToken := csrfFromRequest(h.middleware, w, r)
 
+	orgID := requestOrgID(r)
 	baseQ, applied := buildScanFilters(r, h.gdb.Model(&db.Scan{}))
 	var recentScans []db.Scan
 	baseQ.Order("created_at desc").Limit(100).Find(&recentScans)
 
 	var total, quarantined, deleted int64
-	h.gdb.Model(&db.Scan{}).Count(&total)
-	h.gdb.Model(&db.Scan{}).Where("status = ?", db.StatusQuarantined).Count(&quarantined)
-	h.gdb.Model(&db.Scan{}).Where("status = ?", db.StatusDeleted).Count(&deleted)
+	h.gdb.Model(&db.Scan{}).Where("organization_id = ?", orgID).Count(&total)
+	h.gdb.Model(&db.Scan{}).Where("organization_id = ? AND status = ?", orgID, db.StatusQuarantined).Count(&quarantined)
+	h.gdb.Model(&db.Scan{}).Where("organization_id = ? AND status = ?", orgID, db.StatusDeleted).Count(&deleted)
 
 	since24h := time.Now().Add(-24 * time.Hour)
 	var last24h int64
-	h.gdb.Model(&db.Scan{}).Where("created_at > ?", since24h).Count(&last24h)
+	h.gdb.Model(&db.Scan{}).Where("organization_id = ? AND created_at > ?", orgID, since24h).Count(&last24h)
 
 	web.Render(w, r, "dashboard.html", map[string]interface{}{
 		"CSRFToken":      csrfToken,
@@ -150,17 +187,22 @@ func (h *DashboardHandler) GetAuditLog(w http.ResponseWriter, r *http.Request) {
 
 	type auditRow struct {
 		db.AuditLog
-		Subject string
-		From    string
+		Subject   string
+		From      string
+		MessageID string
 	}
 	var rows []auditRow
 	q := h.gdb.Table("audit_logs").
-		Select("audit_logs.*, scans.subject, scans.`from`").
+		Select("audit_logs.*, scans.subject, scans.`from`, scans.message_id").
 		Joins("LEFT JOIN scans ON scans.id = audit_logs.scan_id").
+		Where("audit_logs.organization_id = ?", requestOrgID(r)).
 		Order("audit_logs.created_at desc")
 
 	if v := r.URL.Query().Get("action"); v != "" {
 		q = q.Where("audit_logs.action = ?", strings.ToUpper(v))
+	}
+	if v := r.URL.Query().Get("actor"); v != "" {
+		q = q.Where("audit_logs.actor LIKE ?", "%"+escapeLike(v)+"%")
 	}
 	if v := r.URL.Query().Get("from_date"); v != "" {
 		if t, err := time.Parse("2006-01-02", v); err == nil {
@@ -183,9 +225,11 @@ func (h *DashboardHandler) GetAuditLog(w http.ResponseWriter, r *http.Request) {
 		"Total":         total,
 		"Page":          page,
 		"Pages":         totalPages(total, limit),
-		"ActionOptions": []string{"QUARANTINE", "RELEASE", "DELETE", "LEARN_HAM", "LEARN_SPAM", "RESCAN"},
+		"ActionOptions": auditActionOptions(),
+		"ActionBadges":  auditActionBadges,
 		"Filters": map[string]string{
 			"action":    r.URL.Query().Get("action"),
+			"actor":     r.URL.Query().Get("actor"),
 			"from_date": r.URL.Query().Get("from_date"),
 			"to_date":   r.URL.Query().Get("to_date"),
 		},
@@ -193,11 +237,53 @@ func (h *DashboardHandler) GetAuditLog(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// GetAuditVerification handles GET /api/audit/verify. It recomputes the
+// caller's audit hash chain and compares the live head with the last external
+// anchor, so both in-place edits and truncation of the newest rows are visible.
+func (h *DashboardHandler) GetAuditVerification(w http.ResponseWriter, r *http.Request) {
+	orgID := requestOrgID(r)
+	status, err := h.gdb.VerifyAuditChain(orgID)
+	if err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	anchor, err := h.gdb.CompareAuditAnchor(h.dataDir, orgID)
+	if err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	respondJSON(w, http.StatusOK, map[string]any{
+		"organization_id": status.OrganizationID,
+		"entries":         status.Entries,
+		"head_hash":       status.HeadHash,
+		"ok":              status.OK,
+		"broken_at":       status.BrokenAt,
+		"reason":          status.Reason,
+		"anchor_status":   anchor.Status,
+		"anchor":          anchor.Anchor,
+		"anchor_reason":   anchor.Reason,
+	})
+}
+
+// auditActionBadges maps the shared audit action vocabulary to the Tailwind
+// classes used for the action pill in audit.html.
+var auditActionBadges = map[string]string{
+	AuditActionQuarantine:  "bg-orange-100 text-orange-800",
+	AuditActionRelease:     "bg-blue-100 text-blue-800",
+	AuditActionDelete:      "bg-red-100 text-red-800",
+	AuditActionLearnHam:    "bg-teal-100 text-teal-800",
+	AuditActionLearnSpam:   "bg-amber-100 text-amber-800",
+	AuditActionRescan:      "bg-gray-100 text-gray-700",
+	AuditActionEMLDownload: "bg-gray-100 text-gray-700",
+	AuditActionEMLPreview:  "bg-gray-100 text-gray-700",
+}
+
 // GetStats renders the statistics page.
 func (h *DashboardHandler) GetStats(w http.ResponseWriter, r *http.Request) {
 	csrfToken := csrfFromRequest(h.middleware, w, r)
 
 	since30d := time.Now().AddDate(0, 0, -30)
+	orgID := requestOrgID(r)
 
 	type verdictCount struct {
 		Verdict string
@@ -206,7 +292,7 @@ func (h *DashboardHandler) GetStats(w http.ResponseWriter, r *http.Request) {
 	var verdictCounts []verdictCount
 	h.gdb.Model(&db.Scan{}).
 		Select("verdict, count(*) as count").
-		Where("created_at > ?", since30d).
+		Where("organization_id = ? AND created_at > ?", orgID, since30d).
 		Group("verdict").
 		Scan(&verdictCounts)
 
@@ -217,7 +303,7 @@ func (h *DashboardHandler) GetStats(w http.ResponseWriter, r *http.Request) {
 	var topSenders []senderCount
 	h.gdb.Model(&db.Scan{}).
 		Select("`from`, count(*) as count").
-		Where("created_at > ?", since30d).
+		Where("organization_id = ? AND created_at > ?", orgID, since30d).
 		Group("`from`").Order("count desc").Limit(10).
 		Scan(&topSenders)
 
@@ -235,7 +321,7 @@ func (h *DashboardHandler) GetStats(w http.ResponseWriter, r *http.Request) {
 	var flowData []flowStat
 	h.gdb.Model(&db.Scan{}).
 		Select("verdict, status, count(*) as count").
-		Where("created_at > ?", since30d).
+		Where("organization_id = ? AND created_at > ?", orgID, since30d).
 		Group("verdict, status").
 		Scan(&flowData)
 

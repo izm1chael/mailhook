@@ -23,5 +23,6 @@ services:
     deploy:
       resources:
         limits:
-          # +265MB for DistilBERT (~250MB) + DGA CNN (~15MB) over standard ~600MB.
-          memory: 1.5g
+          # AI adds +265MB for DistilBERT (~250MB) + DGA CNN (~15MB) to the
+          # standard footprint, so never set this below the base 3g limit.
+          memory: 3g

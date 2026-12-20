@@ -1,0 +1,26 @@
+# Root build context (all-in-one images: docker build -f app/Dockerfile.allinone .)
+# Keep secrets and runtime state out of the context.
+
+# Secrets / local config
+.env
+.env.*
+!.env.example
+config.yaml
+
+# Runtime data (feeds-cache alone can be hundreds of MB)
+data/
+feeds-cache/
+
+# Build output
+bin/
+dist/
+coverage.out
+coverage.html
+
+# VCS / editor / CI artifacts
+.git/
+.github/
+.idea/
+.vscode/
+*.swp
+*.log

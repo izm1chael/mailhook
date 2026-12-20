@@ -1,6 +1,11 @@
 package feeds
 
 import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -80,5 +85,49 @@ func TestParseThreatFox_MixedTypes(t *testing.T) {
 	}
 	if !strings.HasPrefix(got[1], "http://") {
 		t.Errorf("domain should be wrapped with http://, got %q", got[1])
+	}
+}
+
+func TestThreatFoxFetch_SendsAuthKey(t *testing.T) {
+	var gotKey string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotKey = r.Header.Get("Auth-Key")
+		io.WriteString(w, "# id,ioc,threat_type,ioc_type,malware\n1,http://evil.example/x,botnet_cc,url,Emotet\n")
+	}))
+	defer srv.Close()
+
+	old := threatfoxURL
+	threatfoxURL = srv.URL
+	t.Cleanup(func() { threatfoxURL = old })
+
+	urls, err := threatfoxFeed{keyFn: func() string { return "secret-key" }}.Fetch(context.Background(), t.TempDir())
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if gotKey != "secret-key" {
+		t.Errorf("Auth-Key header = %q, want secret-key", gotKey)
+	}
+	if len(urls) != 1 || urls[0] != "http://evil.example/x" {
+		t.Errorf("urls = %v, want [http://evil.example/x]", urls)
+	}
+}
+
+func TestThreatFoxFetch_SkipsWithoutAuthKey(t *testing.T) {
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+	}))
+	defer srv.Close()
+
+	old := threatfoxURL
+	threatfoxURL = srv.URL
+	t.Cleanup(func() { threatfoxURL = old })
+
+	_, err := threatfoxFeed{}.Fetch(context.Background(), t.TempDir())
+	if !errors.Is(err, errAbuseCHAuthKeyMissing) {
+		t.Fatalf("err = %v, want errAbuseCHAuthKeyMissing", err)
+	}
+	if hits != 0 {
+		t.Errorf("made %d HTTP requests without an Auth-Key, want 0", hits)
 	}
 }

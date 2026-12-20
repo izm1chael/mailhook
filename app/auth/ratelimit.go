@@ -23,15 +23,17 @@ func NewLoginRateLimiter() *LoginRateLimiter {
 	return &LoginRateLimiter{buckets: make(map[string]*bucket)}
 }
 
-// Allow returns (true, 0) if the IP is allowed to attempt login.
-// Returns (false, retryAfter) if the IP is locked out.
+// Allow returns (true, 0) if the IP is allowed to attempt login, reserving one
+// attempt slot atomically. Returns (false, retryAfter) if the IP is locked out.
+// Reserving inside the lock is what caps parallel guesses: without it every
+// concurrent request would observe the same pre-increment count and pass.
 func (l *LoginRateLimiter) Allow(ip string) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	b, ok := l.buckets[ip]
 	if !ok {
-		l.buckets[ip] = &bucket{windowStart: time.Now()}
+		l.buckets[ip] = &bucket{count: 1, windowStart: time.Now()}
 		return true, 0
 	}
 
@@ -52,20 +54,21 @@ func (l *LoginRateLimiter) Allow(ip string) (bool, time.Duration) {
 		return false, 15 * time.Minute
 	}
 
+	b.count++
 	return true, 0
 }
 
-// Record increments the attempt count for the given IP.
-// Call this after every failed login attempt.
-func (l *LoginRateLimiter) Record(ip string) {
+// Record is retained for callers that report a failed attempt. Allow already
+// reserved the attempt, so there is nothing left to increment.
+//
+// Deprecated: call Reset after a successful login instead.
+func (l *LoginRateLimiter) Record(ip string) {}
+
+// Reset clears the attempt history for an IP, e.g. after a successful login.
+func (l *LoginRateLimiter) Reset(ip string) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	b, ok := l.buckets[ip]
-	if !ok {
-		l.buckets[ip] = &bucket{count: 1, windowStart: time.Now()}
-		return
-	}
-	b.count++
+	delete(l.buckets, ip)
+	l.mu.Unlock()
 }
 
 // Sweep removes old buckets that are no longer relevant.

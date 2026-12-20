@@ -413,7 +413,74 @@ type accountResponse struct {
 	Mailbox       string `json:"mailbox"`
 	Quarantine    string `json:"quarantine"`
 	TLSSkipVerify bool   `json:"tls_skip_verify"`
-	Running       bool   `json:"running"`
+	TLSMode       string `json:"tls_mode"`
+	TLSCAFile     string `json:"tls_ca_file"`
+	AuthMode      string `json:"auth_mode"`
+	// Secrets are never echoed back; the UI only needs to know whether they are set.
+	OAuth2AccessTokenSet  bool `json:"oauth2_access_token_set"`
+	OAuth2TokenCommandSet bool `json:"oauth2_token_command_set"`
+	Running               bool `json:"running"`
+}
+
+func newAccountResponse(a db.Account, running bool) accountResponse {
+	return accountResponse{
+		Name: a.Name, Host: a.Host, Port: a.Port,
+		User: a.User, Mailbox: a.Mailbox, Quarantine: a.Quarantine,
+		TLSSkipVerify: a.TLSSkipVerify,
+		TLSMode:       a.TLSMode, TLSCAFile: a.TLSCAFile, AuthMode: a.AuthMode,
+		OAuth2AccessTokenSet:  a.OAuth2AccessToken != "",
+		OAuth2TokenCommandSet: a.OAuth2TokenCommand != "",
+		Running:               running,
+	}
+}
+
+// accountConfig converts a persisted account row into the runtime IMAP config.
+func accountConfig(a db.Account) config.AccountConfig {
+	return config.AccountConfig{
+		Name: a.Name, Host: a.Host, Port: a.Port,
+		User: a.User, Pass: string(a.Pass),
+		Mailbox: a.Mailbox, Quarantine: a.Quarantine,
+		TLSSkipVerify: a.TLSSkipVerify,
+		TLSMode:       a.TLSMode, TLSCAFile: a.TLSCAFile,
+		Auth:               a.AuthMode,
+		OAuth2AccessToken:  string(a.OAuth2AccessToken),
+		OAuth2TokenCommand: string(a.OAuth2TokenCommand),
+		BackfillDays:       a.BackfillDays,
+	}
+}
+
+func validAccountTLSMode(mode string) bool {
+	return mode == "" || mode == config.TLSModeImplicit || mode == config.TLSModeStartTLS
+}
+
+func validAccountAuthMode(mode string) bool {
+	return mode == "" || mode == config.AuthPassword || mode == config.AuthXOAuth2
+}
+
+func effectiveAccountTLSMode(mode string) string {
+	if mode == "" {
+		return config.TLSModeImplicit
+	}
+	return mode
+}
+
+func effectiveAccountAuthMode(mode string) string {
+	if mode == "" {
+		return config.AuthPassword
+	}
+	return mode
+}
+
+// defaultAccountPort picks the conventional port for the TLS mode when the
+// request does not specify one.
+func defaultAccountPort(mode string, port int) int {
+	if port != 0 {
+		return port
+	}
+	if effectiveAccountTLSMode(mode) == config.TLSModeStartTLS {
+		return 143
+	}
+	return 993
 }
 
 // GetAccounts handles GET /api/settings/accounts
@@ -425,12 +492,7 @@ func (h *SettingsHandler) GetAccounts(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := make([]accountResponse, 0, len(accounts))
 	for _, a := range accounts {
-		resp = append(resp, accountResponse{
-			Name: a.Name, Host: a.Host, Port: a.Port,
-			User: a.User, Mailbox: a.Mailbox, Quarantine: a.Quarantine,
-			TLSSkipVerify: a.TLSSkipVerify,
-			Running:       h.accountMgr != nil && h.accountMgr.IsRunning(a.Name),
-		})
+		resp = append(resp, newAccountResponse(a, h.accountMgr != nil && h.accountMgr.IsRunning(a.Name)))
 	}
 	respondJSON(w, http.StatusOK, resp)
 }
@@ -438,29 +500,49 @@ func (h *SettingsHandler) GetAccounts(w http.ResponseWriter, r *http.Request) {
 // CreateAccount handles POST /api/settings/accounts
 func (h *SettingsHandler) CreateAccount(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name          string `json:"name"`
-		Host          string `json:"host"`
-		Port          int    `json:"port"`
-		User          string `json:"user"`
-		Pass          string `json:"pass"`
-		Mailbox       string `json:"mailbox"`
-		Quarantine    string `json:"quarantine"`
-		TLSSkipVerify bool   `json:"tls_skip_verify"`
+		Name               string `json:"name"`
+		Host               string `json:"host"`
+		Port               int    `json:"port"`
+		User               string `json:"user"`
+		Pass               string `json:"pass"`
+		Mailbox            string `json:"mailbox"`
+		Quarantine         string `json:"quarantine"`
+		TLSSkipVerify      bool   `json:"tls_skip_verify"`
+		TLSMode            string `json:"tls_mode"`
+		TLSCAFile          string `json:"tls_ca_file"`
+		AuthMode           string `json:"auth_mode"`
+		OAuth2AccessToken  string `json:"oauth2_access_token"`
+		OAuth2TokenCommand string `json:"oauth2_token_command"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if req.Name == "" || req.Host == "" || req.User == "" || req.Pass == "" {
-		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "name, host, user, and pass are required"})
+	if req.Name == "" || req.Host == "" || req.User == "" {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "name, host, and user are required"})
 		return
 	}
 	if strings.ContainsAny(req.Name, " /\\") {
 		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "name must not contain spaces or slashes"})
 		return
 	}
-	if req.Port == 0 {
-		req.Port = 993
+	if !validAccountTLSMode(req.TLSMode) {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "tls_mode must be implicit or starttls"})
+		return
 	}
+	if !validAccountAuthMode(req.AuthMode) {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "auth_mode must be password or xoauth2"})
+		return
+	}
+	if effectiveAccountAuthMode(req.AuthMode) == config.AuthXOAuth2 {
+		if req.OAuth2AccessToken == "" && req.OAuth2TokenCommand == "" {
+			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "xoauth2 requires an access token or token command"})
+			return
+		}
+	} else if req.Pass == "" {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "pass is required for password authentication"})
+		return
+	}
+	req.Port = defaultAccountPort(req.TLSMode, req.Port)
 	if req.Mailbox == "" {
 		req.Mailbox = "INBOX"
 	}
@@ -473,6 +555,10 @@ func (h *SettingsHandler) CreateAccount(w http.ResponseWriter, r *http.Request) 
 		User: req.User, Pass: db.EncryptedString(req.Pass),
 		Mailbox: req.Mailbox, Quarantine: req.Quarantine,
 		TLSSkipVerify: req.TLSSkipVerify,
+		TLSMode:       req.TLSMode, TLSCAFile: strings.TrimSpace(req.TLSCAFile),
+		AuthMode:           req.AuthMode,
+		OAuth2AccessToken:  db.EncryptedString(req.OAuth2AccessToken),
+		OAuth2TokenCommand: db.EncryptedString(req.OAuth2TokenCommand),
 	}
 	if err := h.gdb.Write(func(tx *gorm.DB) error {
 		return tx.Create(&acc).Error
@@ -481,24 +567,14 @@ func (h *SettingsHandler) CreateAccount(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	cfg := config.AccountConfig{
-		Name: acc.Name, Host: acc.Host, Port: acc.Port,
-		User: acc.User, Pass: string(acc.Pass),
-		Mailbox: acc.Mailbox, Quarantine: acc.Quarantine,
-		TLSSkipVerify: acc.TLSSkipVerify,
-	}
+	cfg := accountConfig(acc)
 	if h.accountMgr != nil && h.makeEmail != nil {
 		if err := h.accountMgr.Start(cfg, h.makeEmail(cfg)); err != nil {
 			h.log.Warn("account created but listener failed to start", "account", acc.Name, "err", err)
 		}
 	}
 	h.log.Info("account created", "account", acc.Name, "by", actorFromRequest(r))
-	respondJSON(w, http.StatusCreated, accountResponse{
-		Name: acc.Name, Host: acc.Host, Port: acc.Port,
-		User: acc.User, Mailbox: acc.Mailbox, Quarantine: acc.Quarantine,
-		TLSSkipVerify: acc.TLSSkipVerify,
-		Running:       h.accountMgr != nil && h.accountMgr.IsRunning(acc.Name),
-	})
+	respondJSON(w, http.StatusCreated, newAccountResponse(acc, h.accountMgr != nil && h.accountMgr.IsRunning(acc.Name)))
 }
 
 // UpdateAccount handles PUT /api/settings/accounts/{name}
@@ -509,13 +585,18 @@ func (h *SettingsHandler) UpdateAccount(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req struct {
-		Host          string `json:"host"`
-		Port          int    `json:"port"`
-		User          string `json:"user"`
-		Pass          string `json:"pass"`
-		Mailbox       string `json:"mailbox"`
-		Quarantine    string `json:"quarantine"`
-		TLSSkipVerify *bool  `json:"tls_skip_verify"`
+		Host               string  `json:"host"`
+		Port               int     `json:"port"`
+		User               string  `json:"user"`
+		Pass               string  `json:"pass"`
+		Mailbox            string  `json:"mailbox"`
+		Quarantine         string  `json:"quarantine"`
+		TLSSkipVerify      *bool   `json:"tls_skip_verify"`
+		TLSMode            string  `json:"tls_mode"`
+		TLSCAFile          *string `json:"tls_ca_file"`
+		AuthMode           string  `json:"auth_mode"`
+		OAuth2AccessToken  string  `json:"oauth2_access_token"`
+		OAuth2TokenCommand string  `json:"oauth2_token_command"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -546,30 +627,55 @@ func (h *SettingsHandler) UpdateAccount(w http.ResponseWriter, r *http.Request) 
 	if req.TLSSkipVerify != nil {
 		acc.TLSSkipVerify = *req.TLSSkipVerify
 	}
+	if req.TLSMode != "" {
+		if !validAccountTLSMode(req.TLSMode) {
+			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "tls_mode must be implicit or starttls"})
+			return
+		}
+		acc.TLSMode = req.TLSMode
+	}
+	if req.TLSCAFile != nil {
+		acc.TLSCAFile = strings.TrimSpace(*req.TLSCAFile)
+	}
+	if req.AuthMode != "" {
+		if !validAccountAuthMode(req.AuthMode) {
+			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "auth_mode must be password or xoauth2"})
+			return
+		}
+		acc.AuthMode = req.AuthMode
+	}
+	if req.OAuth2AccessToken != "" {
+		acc.OAuth2AccessToken = db.EncryptedString(req.OAuth2AccessToken)
+	}
+	if req.OAuth2TokenCommand != "" {
+		acc.OAuth2TokenCommand = db.EncryptedString(req.OAuth2TokenCommand)
+	}
+	switch effectiveAccountAuthMode(acc.AuthMode) {
+	case config.AuthXOAuth2:
+		if acc.OAuth2AccessToken == "" && acc.OAuth2TokenCommand == "" {
+			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "xoauth2 requires an access token or token command"})
+			return
+		}
+	default:
+		if acc.Pass == "" {
+			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "pass is required for password authentication"})
+			return
+		}
+	}
 	if err := h.gdb.Write(func(tx *gorm.DB) error {
 		return tx.Save(&acc).Error
 	}); err != nil {
 		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "db error"})
 		return
 	}
-	cfg := config.AccountConfig{
-		Name: acc.Name, Host: acc.Host, Port: acc.Port,
-		User: acc.User, Pass: string(acc.Pass),
-		Mailbox: acc.Mailbox, Quarantine: acc.Quarantine,
-		TLSSkipVerify: acc.TLSSkipVerify,
-	}
+	cfg := accountConfig(acc)
 	if h.accountMgr != nil && h.makeEmail != nil {
 		if err := h.accountMgr.Restart(cfg, h.makeEmail(cfg)); err != nil {
 			h.log.Warn("account updated but listener restart failed", "account", acc.Name, "err", err)
 		}
 	}
 	h.log.Info("account updated", "account", acc.Name, "by", actorFromRequest(r))
-	respondJSON(w, http.StatusOK, accountResponse{
-		Name: acc.Name, Host: acc.Host, Port: acc.Port,
-		User: acc.User, Mailbox: acc.Mailbox, Quarantine: acc.Quarantine,
-		TLSSkipVerify: acc.TLSSkipVerify,
-		Running:       h.accountMgr != nil && h.accountMgr.IsRunning(acc.Name),
-	})
+	respondJSON(w, http.StatusOK, newAccountResponse(acc, h.accountMgr != nil && h.accountMgr.IsRunning(acc.Name)))
 }
 
 // DeleteAccount handles DELETE /api/settings/accounts/{name}
@@ -608,7 +714,7 @@ func (h *SettingsHandler) UpdateWebhook(w http.ResponseWriter, r *http.Request) 
 	actor := actorFromRequest(r)
 	now := time.Now()
 	if err := h.gdb.Write(func(tx *gorm.DB) error {
-		if err := tx.Save(&db.AppSetting{Key: "webhook_url", Value: req.URL, UpdatedAt: now, UpdatedBy: actor}).Error; err != nil {
+		if err := tx.Save(&db.AppSetting{Key: "webhook_url", Value: encryptSetting(req.URL), UpdatedAt: now, UpdatedBy: actor}).Error; err != nil {
 			return err
 		}
 		return tx.Save(&db.AppSetting{Key: "webhook_verdicts", Value: req.Verdicts, UpdatedAt: now, UpdatedBy: actor}).Error
@@ -634,7 +740,13 @@ func (h *SettingsHandler) ChangePassword(w http.ResponseWriter, r *http.Request)
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(h.cfg.GetAdminPasswordBcrypt()), []byte(req.Current)); err != nil {
+	sess := auth.SessionFromContext(r)
+	if sess == nil || sess.UserID == 0 {
+		respondJSON(w, http.StatusUnauthorized, map[string]string{"error": "named user session required"})
+		return
+	}
+	var user db.User
+	if err := h.gdb.First(&user, sess.UserID).Error; err != nil || bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.Current)) != nil {
 		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "current password incorrect"})
 		return
 	}
@@ -652,12 +764,31 @@ func (h *SettingsHandler) ChangePassword(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	actor := actorFromRequest(r)
-	now := time.Now()
-	h.gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
-		tx.Save(&db.AppSetting{Key: "admin_password_bcrypt", Value: string(hash), UpdatedAt: now, UpdatedBy: actor})
-		return nil
-	})
-	h.cfg.SetAdminPasswordBcrypt(string(hash))
+	now := time.Now().UTC()
+	user.PasswordHash = string(hash)
+	user.PasswordChangedAt = &now
+	if err := h.gdb.Write(func(tx *gorm.DB) error {
+		if err := tx.Save(&user).Error; err != nil {
+			return err
+		}
+		if user.Role != db.RoleAdmin {
+			// Non-admin users may change their own password, but must never
+			// rotate the bootstrap administrator setting below.
+			return nil
+		}
+		// Keep the bootstrap AppSetting in sync with the User row. On startup
+		// loadPersistedSettings re-applies it to cfg.AdminPasswordBcrypt and
+		// EnsureBootstrapAdmin would otherwise rotate the User row back to the
+		// old hash, silently reverting the password after a restart.
+		// This value is plaintext because main.go loads the key with loadStr;
+		// if it is ever encrypted, add "admin_password_bcrypt" to
+		// encryptedSettingKeys and switch that loader to loadSecret.
+		return tx.Save(&db.AppSetting{Key: "admin_password_bcrypt", Value: string(hash), UpdatedAt: now, UpdatedBy: actor}).Error
+	}); err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "password update failed"})
+		return
+	}
+	_ = h.gdb.AuditEnterprise(&db.EnterpriseAuditLog{OrganizationID: user.OrganizationID, UserID: user.ID, Actor: actor, Action: "USER_PASSWORD_CHANGED", ResourceType: "user", ResourceID: user.Username, IPAddress: h.middleware.ClientIP(r), UserAgent: r.UserAgent()})
 	// Invalidate all active sessions so anyone holding an old session must re-authenticate.
 	h.sessions.DeleteAll()
 	w.WriteHeader(http.StatusNoContent)
@@ -741,12 +872,17 @@ func (h *SettingsHandler) DeleteCustomFeed(w http.ResponseWriter, r *http.Reques
 // the stored password is looked up from the DB so the user doesn't need to re-enter it.
 func (h *SettingsHandler) TestAccount(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name          string `json:"name"`
-		Host          string `json:"host"`
-		Port          int    `json:"port"`
-		User          string `json:"user"`
-		Pass          string `json:"pass"`
-		TLSSkipVerify bool   `json:"tls_skip_verify"`
+		Name               string `json:"name"`
+		Host               string `json:"host"`
+		Port               int    `json:"port"`
+		User               string `json:"user"`
+		Pass               string `json:"pass"`
+		TLSSkipVerify      bool   `json:"tls_skip_verify"`
+		TLSMode            string `json:"tls_mode"`
+		TLSCAFile          string `json:"tls_ca_file"`
+		AuthMode           string `json:"auth_mode"`
+		OAuth2AccessToken  string `json:"oauth2_access_token"`
+		OAuth2TokenCommand string `json:"oauth2_token_command"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -755,21 +891,57 @@ func (h *SettingsHandler) TestAccount(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "host and user are required"})
 		return
 	}
-	// When editing an existing account, pass may be blank — look it up from DB.
-	if req.Pass == "" && req.Name != "" {
+	// When editing an existing account, secret fields may be blank (the UI never
+	// receives them) — fill them from the stored row.
+	if req.Name != "" {
 		var acc db.Account
 		if err := h.gdb.Where("name = ?", req.Name).First(&acc).Error; err == nil {
-			req.Pass = string(acc.Pass)
+			if req.Pass == "" {
+				req.Pass = string(acc.Pass)
+			}
+			if req.TLSMode == "" {
+				req.TLSMode = acc.TLSMode
+			}
+			if req.TLSCAFile == "" {
+				req.TLSCAFile = acc.TLSCAFile
+			}
+			if req.AuthMode == "" {
+				req.AuthMode = acc.AuthMode
+			}
+			if req.OAuth2AccessToken == "" {
+				req.OAuth2AccessToken = string(acc.OAuth2AccessToken)
+			}
+			if req.OAuth2TokenCommand == "" {
+				req.OAuth2TokenCommand = string(acc.OAuth2TokenCommand)
+			}
 		}
 	}
-	if req.Pass == "" {
+	if !validAccountTLSMode(req.TLSMode) {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "tls_mode must be implicit or starttls"})
+		return
+	}
+	if !validAccountAuthMode(req.AuthMode) {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "auth_mode must be password or xoauth2"})
+		return
+	}
+	if effectiveAccountAuthMode(req.AuthMode) == config.AuthXOAuth2 {
+		if req.OAuth2AccessToken == "" && req.OAuth2TokenCommand == "" {
+			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "xoauth2 requires an access token or token command"})
+			return
+		}
+	} else if req.Pass == "" {
 		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "password is required"})
 		return
 	}
-	if req.Port == 0 {
-		req.Port = 993
+	req.Port = defaultAccountPort(req.TLSMode, req.Port)
+	cfg := config.AccountConfig{
+		Host: req.Host, Port: req.Port, User: req.User, Pass: req.Pass,
+		TLSSkipVerify: req.TLSSkipVerify,
+		TLSMode:       req.TLSMode, TLSCAFile: req.TLSCAFile,
+		Auth:               req.AuthMode,
+		OAuth2AccessToken:  req.OAuth2AccessToken,
+		OAuth2TokenCommand: req.OAuth2TokenCommand,
 	}
-	cfg := config.AccountConfig{Host: req.Host, Port: req.Port, User: req.User, Pass: req.Pass, TLSSkipVerify: req.TLSSkipVerify}
 	if h.accountMgr == nil {
 		respondJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "account manager unavailable"})
 		return

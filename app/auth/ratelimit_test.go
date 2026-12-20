@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -23,6 +25,51 @@ func TestLoginRateLimiter_AllowAndRecord(t *testing.T) {
 	}
 	if retryAfter <= 0 {
 		t.Errorf("retryAfter = %v, want > 0", retryAfter)
+	}
+}
+
+// TestLoginRateLimiter_ConcurrentAllowCapped verifies that parallel guesses
+// cannot all pass: Allow reserves the slot under the mutex, so exactly the
+// five-attempt budget is handed out regardless of goroutine interleaving.
+func TestLoginRateLimiter_ConcurrentAllowCapped(t *testing.T) {
+	rl := NewLoginRateLimiter()
+	const attempts = 100
+
+	var allowed atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < attempts; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if ok, _ := rl.Allow("192.0.2.99"); ok {
+				allowed.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if got := allowed.Load(); got != 5 {
+		t.Fatalf("concurrent Allow handed out %d attempts, want 5", got)
+	}
+}
+
+// TestLoginRateLimiter_ResetAfterSuccess verifies a successful login clears
+// the reserved attempts for that IP.
+func TestLoginRateLimiter_ResetAfterSuccess(t *testing.T) {
+	rl := NewLoginRateLimiter()
+	for i := 0; i < 4; i++ {
+		if ok, _ := rl.Allow("192.0.2.100"); !ok {
+			t.Fatalf("attempt %d should be allowed", i+1)
+		}
+	}
+	rl.Reset("192.0.2.100")
+	for i := 0; i < 5; i++ {
+		if ok, _ := rl.Allow("192.0.2.100"); !ok {
+			t.Fatalf("attempt %d after reset should be allowed", i+1)
+		}
 	}
 }
 

@@ -24,6 +24,10 @@ var dangerousExtensions = map[string]bool{
 	".one": true,
 	// Macro-enabled Office formats
 	".docm": true, ".xlsm": true, ".pptm": true, ".dotm": true,
+	// Legacy Office formats that can carry macros
+	".doc": true, ".xls": true, ".ppt": true, ".xlsb": true, ".dot": true,
+	// Help files, scriptable images and HTML (macro/script carriers)
+	".chm": true, ".svg": true, ".htm": true, ".html": true,
 }
 
 // executableMIMETypes is the set of MIME types associated with executable content.
@@ -40,8 +44,11 @@ var executableMIMETypes = map[string]bool{
 }
 
 // DangerousExtension reports whether filename has a dangerous extension.
+// Trailing dots and spaces are stripped first because Windows ignores them
+// (e.g. "invoice.exe." or "invoice.exe " still execute as .exe).
 func DangerousExtension(filename string) bool {
-	ext := strings.ToLower(filepath.Ext(filename))
+	trimmed := strings.TrimRight(filename, " .")
+	ext := strings.ToLower(filepath.Ext(trimmed))
 	return dangerousExtensions[ext]
 }
 

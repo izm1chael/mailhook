@@ -44,8 +44,6 @@ func (m *mockRspamd) LearnHam(_ context.Context, _ []byte) error  { return nil }
 // mockProcessor satisfies handlers.EmailProcessor.
 type mockProcessor struct{}
 
-func (m *mockProcessor) Process(_ context.Context, _ string, _ []byte, _ uint32, _ string) {}
-
 func (m *mockProcessor) ProcessMessage(_ context.Context, _ connectors.InboundMessage) {}
 
 // mockFeeds satisfies both handlers.FeedStatsProvider and handlers.FeedRefresher.
@@ -173,10 +171,17 @@ func newTestEnv(t *testing.T) *testEnv {
 	if err := gdb.Migrate(); err != nil {
 		t.Fatalf("db.Migrate: %v", err)
 	}
+	var bootstrapOrg db.Organization
+	if err := gdb.Where("slug = ?", "default").First(&bootstrapOrg).Error; err != nil {
+		t.Fatalf("load bootstrap organization: %v", err)
+	}
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(testPassword), bcrypt.MinCost)
 	if err != nil {
 		t.Fatalf("bcrypt: %v", err)
+	}
+	if _, err := gdb.EnsureBootstrapAdmin(bootstrapOrg.ID, "admin", string(hash)); err != nil {
+		t.Fatalf("ensure bootstrap admin: %v", err)
 	}
 
 	cfg := &config.Config{
@@ -217,8 +222,8 @@ func newTestEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatalf("NewMetricsHandler: %v", err)
 	}
-	authHandler := handlers.NewAuthHandler(cfg, sessions, rateLimiter, authMiddleware, log)
-	dashHandler := handlers.NewDashboardHandler(gdb, authMiddleware, log)
+	authHandler := handlers.NewAuthHandler(gdb, cfg, sessions, rateLimiter, authMiddleware, log)
+	dashHandler := handlers.NewDashboardHandler(gdb, authMiddleware, cfg.DataDir, log)
 	emailsHandler := handlers.NewEmailsHandler(gdb, store)
 	testRegistry := handlers.NewAccountRegistry()
 	testRegistry.Add("test", nil, mProc)

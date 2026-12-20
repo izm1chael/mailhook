@@ -2,14 +2,12 @@ package imap
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"sync"
 	"time"
 
 	"github.com/emersion/go-imap/v2"
-	"github.com/emersion/go-imap/v2/imapclient"
 	"github.com/izm1chael/mailhook/config"
 	"github.com/izm1chael/mailhook/db"
 )
@@ -61,26 +59,16 @@ func (b *BackfillScanner) Run(ctx context.Context) {
 }
 
 func (b *BackfillScanner) scan(ctx context.Context) error {
-	addr := fmt.Sprintf("%s:%d", b.account.Host, b.account.Port)
 	if b.account.TLSSkipVerify {
 		b.log.Warn("TLS certificate verification disabled for IMAP backfill", "account", b.account.Name)
 	}
-	conn, err := tls.Dial("tcp", addr, &tls.Config{
-		ServerName:         b.account.Host,
-		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: b.account.TLSSkipVerify, // #nosec G402 -- per-account opt-in
-	})
+	c, err := dialAccount(ctx, b.account, nil)
 	if err != nil {
-		return fmt.Errorf("dial: %w", err)
+		return err
 	}
-
-	c := imapclient.New(conn, nil)
 	defer c.Logout()
-
-	if err := c.Login(b.account.User, b.account.Pass).Wait(); err != nil {
-		return fmt.Errorf("login: %w", err)
-	}
-	if _, err := c.Select(b.account.Mailbox, nil).Wait(); err != nil {
+	selectData, err := c.Select(b.account.Mailbox, nil).Wait()
+	if err != nil {
 		return fmt.Errorf("select: %w", err)
 	}
 
@@ -105,17 +93,25 @@ func (b *BackfillScanner) scan(ctx context.Context) error {
 		"account", b.account.Name, "total", len(allUIDs))
 
 	// Load all existing account_uids from the DB for this account+mailbox so we
-	// can dedup without an individual query per message.
-	var existing []struct{ IMAPUID uint32 }
-	if err := b.gdb.Model(&db.Scan{}).
-		Select("imap_uid").
-		Where("account_name = ? AND imap_mailbox = ?", b.account.Name, b.account.Mailbox).
-		Find(&existing).Error; err != nil {
-		return fmt.Errorf("db uid lookup: %w", err)
-	}
-	knownUIDs := make(map[uint32]struct{}, len(existing))
-	for _, e := range existing {
-		knownUIDs[e.IMAPUID] = struct{}{}
+	// can dedup without an individual query per message. After a UIDVALIDITY
+	// change the stored UIDs belong to the previous mailbox generation and
+	// skipping by them could silently drop new mail, so dedup is disabled.
+	knownUIDs := make(map[uint32]struct{})
+	if previous, changed := uidValidity.observe(b.account.Name, b.account.Mailbox, selectData.UIDValidity); changed {
+		b.log.Warn("backfill: IMAP UIDVALIDITY changed; ignoring stored UID dedup",
+			"account", b.account.Name, "mailbox", b.account.Mailbox, "previous", previous, "current", selectData.UIDValidity)
+		persistUIDValidity(b.gdb, b.account.Name, b.account.Mailbox, selectData.UIDValidity, b.log)
+	} else {
+		var existing []struct{ IMAPUID uint32 }
+		if err := b.gdb.Model(&db.Scan{}).
+			Select("imap_uid").
+			Where("account_name = ? AND imap_mailbox = ?", b.account.Name, b.account.Mailbox).
+			Find(&existing).Error; err != nil {
+			return fmt.Errorf("db uid lookup: %w", err)
+		}
+		for _, e := range existing {
+			knownUIDs[e.IMAPUID] = struct{}{}
+		}
 	}
 
 	var newUIDs []imap.UID
@@ -135,53 +131,59 @@ func (b *BackfillScanner) scan(ctx context.Context) error {
 	// Streaming via Next() instead of Collect() keeps memory proportional to
 	// dispatchSem concurrency (50 bodies) rather than the full mailbox size,
 	// which matters for backfill_days: -1 on a large inbox.
-	uidSet := imap.UIDSetNum(newUIDs...)
-	fetchCmd := c.Fetch(uidSet, &imap.FetchOptions{
-		UID:         true,
-		BodySection: []*imap.FetchItemBodySection{{Peek: true}},
-	})
-	defer fetchCmd.Close() //nolint:errcheck
-
+	// UID sets are chunked so no FETCH command line exceeds the server limit.
 	var wg sync.WaitGroup
-	for {
-		msgData := fetchCmd.Next()
-		if msgData == nil {
-			break
-		}
+	for _, chunk := range uidSetChunks(newUIDs) {
+		fetchCmd := c.Fetch(chunk, &imap.FetchOptions{
+			UID:         true,
+			BodySection: []*imap.FetchItemBodySection{{Peek: true}},
+		})
 
-		buf, err := msgData.Collect()
-		if err != nil {
-			b.log.Warn("backfill: message collect failed", "account", b.account.Name, "err", err)
-			continue
-		}
+		for {
+			msgData := fetchCmd.Next()
+			if msgData == nil {
+				break
+			}
 
-		uid := uint32(buf.UID)
-		var raw []byte
-		for _, section := range buf.BodySection {
-			raw = section.Bytes
-			break
-		}
-		if len(raw) == 0 {
-			b.log.Warn("backfill: empty message body", "account", b.account.Name, "uid", uid)
-			continue
-		}
+			buf, err := msgData.Collect()
+			if err != nil {
+				b.log.Warn("backfill: message collect failed", "account", b.account.Name, "err", err)
+				continue
+			}
 
-		// Acquire dispatch slot or abort cleanly on context cancellation.
-		// Must return (not break) so the goroutine is never launched without
-		// a slot — a bare break only exits the select and falls into wg.Add.
-		select {
-		case b.dispatchSem <- struct{}{}:
-		case <-ctx.Done():
+			uid := uint32(buf.UID)
+			var raw []byte
+			for _, section := range buf.BodySection {
+				raw = section.Bytes
+				break
+			}
+			if len(raw) == 0 {
+				b.log.Warn("backfill: empty message body", "account", b.account.Name, "uid", uid)
+				continue
+			}
+
+			// Acquire dispatch slot or abort cleanly on context cancellation.
+			// Must return (not break) so the goroutine is never launched without
+			// a slot — a bare break only exits the select and falls into wg.Add.
+			select {
+			case b.dispatchSem <- struct{}{}:
+			case <-ctx.Done():
+				fetchCmd.Close() //nolint:errcheck
+				wg.Wait()
+				return nil
+			}
+
+			wg.Add(1)
+			go func(raw []byte, uid uint32) {
+				defer wg.Done()
+				defer func() { <-b.dispatchSem }()
+				b.onEmail(ctx, b.account.Name, raw, uid, b.account.Mailbox)
+			}(raw, uid)
+		}
+		if err := fetchCmd.Close(); err != nil {
 			wg.Wait()
-			return nil
+			return fmt.Errorf("backfill fetch: %w", err)
 		}
-
-		wg.Add(1)
-		go func(raw []byte, uid uint32) {
-			defer wg.Done()
-			defer func() { <-b.dispatchSem }()
-			b.onEmail(ctx, b.account.Name, raw, uid, b.account.Mailbox)
-		}(raw, uid)
 	}
 	wg.Wait()
 	return nil

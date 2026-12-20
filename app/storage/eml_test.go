@@ -321,3 +321,75 @@ func TestStore_ReconcileOrphans_KeepsKnownFiles(t *testing.T) {
 		t.Errorf("expected 0 deleted (file is known), got %d", n)
 	}
 }
+
+func TestStore_WriteCreatesOwnerOnlyFile(t *testing.T) {
+	store, cleanup := newTestStore(t)
+	defer cleanup()
+
+	relPath, err := store.Write("acct1", "<perms@example.com>", 1, []byte("permissions"))
+	if err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	info, err := os.Stat(filepath.Join(store.dataDir, relPath))
+	if err != nil {
+		t.Fatalf("stat: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Errorf("eml permissions = %o, want 600", perm)
+	}
+}
+
+// TestStore_WriteRejectsSymlinkedDirectoryEscape verifies that a date directory
+// replaced with a symlink cannot redirect EML writes outside the store.
+func TestStore_WriteRejectsSymlinkedDirectoryEscape(t *testing.T) {
+	store, cleanup := newTestStore(t)
+	defer cleanup()
+
+	if _, err := store.Write("acct1", "<seed@example.com>", 1, []byte("seed")); err != nil {
+		t.Fatalf("seed Write: %v", err)
+	}
+	now := time.Now()
+	dayDir := filepath.Join(store.dataDir, "emls", now.Format("2006"), now.Format("01"), now.Format("02"))
+	if err := os.RemoveAll(dayDir); err != nil {
+		t.Fatalf("remove day dir: %v", err)
+	}
+	outside := t.TempDir()
+	if err := os.Symlink(outside, dayDir); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if _, err := store.Write("acct1", "<escape@example.com>", 2, []byte("escape")); err == nil {
+		t.Fatal("expected symlink escape to be rejected")
+	}
+	entries, err := os.ReadDir(outside)
+	if err != nil {
+		t.Fatalf("read outside dir: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("wrote %d file(s) outside the store", len(entries))
+	}
+}
+
+// TestStore_ReadRejectsSymlinkedFile verifies that a symlink placed in the store
+// cannot be used to read files outside it.
+func TestStore_ReadRejectsSymlinkedFile(t *testing.T) {
+	store, cleanup := newTestStore(t)
+	defer cleanup()
+
+	outside := filepath.Join(t.TempDir(), "outside.eml")
+	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+	relPath := filepath.Join("emls", "2026", "01", "02", "link.eml")
+	absPath := filepath.Join(store.dataDir, relPath)
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o750); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.Symlink(outside, absPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+
+	if _, err := store.Read(relPath); err == nil {
+		t.Fatal("expected symlinked file read to be rejected")
+	}
+}

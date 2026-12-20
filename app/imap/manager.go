@@ -2,12 +2,10 @@ package imap
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"sync"
 
-	"github.com/emersion/go-imap/v2/imapclient"
 	"github.com/izm1chael/mailhook/config"
 	"github.com/izm1chael/mailhook/db"
 )
@@ -16,6 +14,7 @@ import (
 type Manager struct {
 	mu        sync.RWMutex
 	cancels   map[string]context.CancelFunc
+	workers   sync.WaitGroup
 	parentCtx context.Context
 	gdb       *db.DB
 	log       *slog.Logger
@@ -38,12 +37,31 @@ func (m *Manager) Start(account config.AccountConfig, onEmail OnEmailFn) error {
 	if _, exists := m.cancels[account.Name]; exists {
 		return fmt.Errorf("account %q already running", account.Name)
 	}
+	// Load the persisted mailbox generation before any component selects the
+	// mailbox, so actions can detect a UIDVALIDITY change too (they have no
+	// database access of their own).
+	seedUIDValidity(m.gdb, account.Name, account.Mailbox, m.log)
+
 	ctx, cancel := context.WithCancel(m.parentCtx) // #nosec G118 -- cancel is retained in m.cancels and invoked by Stop()
 	m.cancels[account.Name] = cancel
 
-	go NewListener(account, onEmail, m.log).Run(ctx)
-	go NewRecovery(account, m.gdb, onEmail, m.log).Run(ctx)
+	m.workers.Add(2)
+	go func() {
+		defer m.workers.Done()
+		NewListener(account, m.gdb, onEmail, m.log).Run(ctx)
+	}()
+	go func() {
+		defer m.workers.Done()
+		NewRecovery(account, m.gdb, onEmail, m.log).Run(ctx)
+	}()
 	return nil
+}
+
+// Wait blocks until every listener/recovery goroutine started by this Manager
+// has exited. Call it only after the parent context is cancelled (or every
+// account is stopped) and no further Start can run, e.g. during shutdown.
+func (m *Manager) Wait() {
+	m.workers.Wait()
 }
 
 // Stop cancels goroutines for the named account. No-op if not running.
@@ -73,20 +91,10 @@ func (m *Manager) IsRunning(name string) bool {
 // Test dials the IMAP server and attempts authentication to verify credentials.
 // Returns nil on success.
 func (m *Manager) Test(ctx context.Context, account config.AccountConfig) error {
-	addr := fmt.Sprintf("%s:%d", account.Host, account.Port)
-	c, err := imapclient.DialTLS(addr, &imapclient.Options{
-		TLSConfig: &tls.Config{
-			ServerName:         account.Host,
-			MinVersion:         tls.VersionTLS12,
-			InsecureSkipVerify: account.TLSSkipVerify, // #nosec G402 -- per-account opt-in (TLSSkipVerify); MITM risk warned in logs
-		},
-	})
+	c, err := dialAccount(ctx, account, nil)
 	if err != nil {
-		return fmt.Errorf("connect: %w", err)
+		return err
 	}
 	defer c.Close()
-	if err := c.Login(account.User, account.Pass).Wait(); err != nil {
-		return fmt.Errorf("login: %w", err)
-	}
 	return nil
 }

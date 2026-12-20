@@ -21,9 +21,11 @@
   <a href="/backfill" class="text-sm hover:text-white {{if eq .Nav "backfill"}}text-white font-semibold{{else}}text-gray-400{{end}}">Backfill</a>
   <a href="/stats" class="text-sm hover:text-white {{if eq .Nav "stats"}}text-white font-semibold{{else}}text-gray-400{{end}}">Stats</a>
   <a href="/allowlists" class="text-sm hover:text-white {{if eq .Nav "allowlists"}}text-white font-semibold{{else}}text-gray-400{{end}}">Lists</a>
-  <a href="/audit" class="text-sm hover:text-white {{if eq .Nav "audit"}}text-white font-semibold{{else}}text-gray-400{{end}}">Audit</a>
-  <a href="/settings" class="text-sm hover:text-white {{if eq .Nav "settings"}}text-white font-semibold{{else}}text-gray-400{{end}}">Settings</a>
+  {{if .CanAudit}}<a href="/audit" class="text-sm hover:text-white {{if eq .Nav "audit"}}text-white font-semibold{{else}}text-gray-400{{end}}">Audit</a>{{end}}
+  {{if .IsAdmin}}<a href="/settings" class="text-sm hover:text-white {{if eq .Nav "settings"}}text-white font-semibold{{else}}text-gray-400{{end}}">Settings</a>{{end}}
+  {{if .CanAudit}}<a href="/enterprise" class="text-sm hover:text-white {{if eq .Nav "enterprise"}}text-white font-semibold{{else}}text-gray-400{{end}}">Enterprise</a>{{end}}
   <div class="ml-auto flex items-center gap-4">
+    {{if .CurrentUser}}<span class="text-xs text-gray-400">{{.CurrentUser.Username}} · {{.CurrentUser.Role}}</span>{{end}}
     <span x-data="healthDot" class="flex items-center gap-1.5 text-xs text-gray-400">
       <span :class="dot" class="inline-block w-2 h-2 rounded-full bg-gray-500"></span>
       <span x-text="label">...</span>

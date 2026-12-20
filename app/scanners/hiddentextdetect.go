@@ -94,43 +94,60 @@ func (h *HiddenTextDetect) Scan(ctx context.Context, email *pipeline.Email) pipe
 
 	// Walk all elements with a style attribute.
 	doc.Find("[style]").Each(func(_ int, s *goquery.Selection) {
+		if ctx.Err() != nil {
+			return
+		}
 		style, _ := s.Attr("style")
 		if style == "" {
 			return
 		}
+
+		var techniques []string
+		if htZeroFontRe.MatchString(style) {
+			techniques = append(techniques, "zero_font")
+		}
+		if htDisplayNoneRe.MatchString(style) {
+			techniques = append(techniques, "display_none")
+		}
+		if htVisibilityHiddenRe.MatchString(style) {
+			techniques = append(techniques, "visibility_hidden")
+		}
+		if htOpacityZeroRe.MatchString(style) {
+			techniques = append(techniques, "opacity_zero")
+		}
+		if isColorMatch(style) {
+			techniques = append(techniques, "color_match")
+		}
+		if len(techniques) == 0 {
+			return
+		}
+
+		// s.Text() walks the entire subtree; only pay for it once a hiding
+		// technique has actually matched.
 		text := strings.TrimSpace(s.Text())
 		if text == "" {
 			return // no text to hide — not an evasion attempt
 		}
-
-		if htZeroFontRe.MatchString(style) {
-			record("zero_font", text)
-		}
-		if htDisplayNoneRe.MatchString(style) {
-			record("display_none", text)
-		}
-		if htVisibilityHiddenRe.MatchString(style) {
-			record("visibility_hidden", text)
-		}
-		if htOpacityZeroRe.MatchString(style) {
-			record("opacity_zero", text)
-		}
-		if isColorMatch(style) {
-			record("color_match", text)
+		for _, technique := range techniques {
+			record(technique, text)
 		}
 	})
 
 	// Also check <font size="0"> and <font color=...> elements.
 	doc.Find("font[size]").Each(func(_ int, s *goquery.Selection) {
+		if ctx.Err() != nil {
+			return
+		}
 		size, _ := s.Attr("size")
+		size = strings.TrimSpace(size)
+		if size != "0" && size != "1" {
+			return
+		}
 		text := strings.TrimSpace(s.Text())
 		if text == "" {
 			return
 		}
-		size = strings.TrimSpace(size)
-		if size == "0" || size == "1" {
-			record("zero_font", text)
-		}
+		record("zero_font", text)
 	})
 
 	if len(counts) == 0 {

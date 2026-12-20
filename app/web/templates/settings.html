@@ -346,12 +346,51 @@
             <input type="text" x-model="form.user" autocomplete="off" placeholder="user@example.com"
               class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
           </div>
-          <div class="col-span-2">
+          <div>
+            <label class="block text-xs font-medium text-gray-600 mb-1">Auth</label>
+            <select x-model="form.auth_mode"
+              class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
+              <option value="password">Password (LOGIN)</option>
+              <option value="xoauth2">OAuth2 (XOAUTH2)</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-gray-600 mb-1">TLS mode</label>
+            <select x-model="form.tls_mode"
+              @change="if (form.port === 993 || form.port === 143) form.port = form.tls_mode === 'starttls' ? 143 : 993"
+              class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
+              <option value="implicit">Implicit TLS</option>
+              <option value="starttls">STARTTLS</option>
+            </select>
+          </div>
+          <div class="col-span-2" x-show="form.auth_mode !== 'xoauth2'">
             <label class="block text-xs font-medium text-gray-600 mb-1">
               Password
               <span x-show="hasEditName" class="text-gray-400">(leave blank to keep current)</span>
             </label>
             <input type="password" x-model="form.pass" autocomplete="new-password" placeholder="••••••••"
+              class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
+          </div>
+          <div class="col-span-2" x-show="form.auth_mode === 'xoauth2'" x-cloak>
+            <label class="block text-xs font-medium text-gray-600 mb-1">
+              OAuth2 access token
+              <span x-show="hasEditName && form.oauth2_access_token_set" class="text-gray-400">(configured — leave blank to keep)</span>
+            </label>
+            <input type="password" x-model="form.oauth2_access_token" autocomplete="off" placeholder="••••••••"
+              class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
+          </div>
+          <div class="col-span-2" x-show="form.auth_mode === 'xoauth2'" x-cloak>
+            <label class="block text-xs font-medium text-gray-600 mb-1">
+              OAuth2 token command
+              <span class="text-gray-400">(optional; stdout is used as the token)</span>
+              <span x-show="hasEditName && form.oauth2_token_command_set" class="text-gray-400">(configured — leave blank to keep)</span>
+            </label>
+            <input type="text" x-model="form.oauth2_token_command" autocomplete="off" placeholder="vault read -field=token secret/mailhook"
+              class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
+          </div>
+          <div class="col-span-2">
+            <label class="block text-xs font-medium text-gray-600 mb-1">CA file <span class="text-gray-400">(optional, PEM bundle for private CAs)</span></label>
+            <input type="text" x-model="form.tls_ca_file" placeholder="/etc/mailhook/bridge-ca.pem"
               class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
           </div>
           <div>
@@ -703,7 +742,7 @@ Alpine.data('passwordChange', () => ({
 }))
 
 Alpine.data('imapAccounts', () => {
-  const blank = () => ({name:'',host:'',port:993,user:'',pass:'',mailbox:'INBOX',quarantine:'Quarantine',tls_skip_verify:false});
+  const blank = () => ({name:'',host:'',port:993,user:'',pass:'',mailbox:'INBOX',quarantine:'Quarantine',tls_skip_verify:false,tls_mode:'implicit',tls_ca_file:'',auth_mode:'password',oauth2_access_token:'',oauth2_token_command:''});
   return {
     accounts: [], loading: true, err: '',
     showForm: false, editName: '', form: blank(),
@@ -730,7 +769,7 @@ Alpine.data('imapAccounts', () => {
       } catch(e) { this.err = e.message; } finally { this.loading = false; }
     },
     openAdd() { this.form = blank(); this.editName = ''; this.formErr = ''; this.formFlash = ''; this.showForm = true; },
-    openEdit(a) { this.form = {...a, pass:''}; this.editName = a.name; this.formErr = ''; this.formFlash = ''; this.showForm = true; },
+    openEdit(a) { this.form = {...a, pass:'', oauth2_access_token:'', oauth2_token_command:''}; this.editName = a.name; this.formErr = ''; this.formFlash = ''; this.showForm = true; },
     async save() {
       this.saving = true; this.formErr = ''; this.formFlash = '';
       try {
@@ -771,7 +810,7 @@ Alpine.data('imapAccounts', () => {
         const r = await fetch('/api/settings/accounts/test', {
           method: 'POST',
           headers: {'Content-Type':'application/json','X-CSRF-Token':csrf()},
-          body: JSON.stringify({name:this.editName, host:this.form.host, port:this.form.port, user:this.form.user, pass:this.form.pass, tls_skip_verify:this.form.tls_skip_verify})
+          body: JSON.stringify({name:this.editName, host:this.form.host, port:this.form.port, user:this.form.user, pass:this.form.pass, tls_skip_verify:this.form.tls_skip_verify, tls_mode:this.form.tls_mode, tls_ca_file:this.form.tls_ca_file, auth_mode:this.form.auth_mode, oauth2_access_token:this.form.oauth2_access_token, oauth2_token_command:this.form.oauth2_token_command})
         });
         if (!r.ok) { const d = await r.json(); throw new Error(d.error || r.status); }
         this.formFlash = 'Connection successful';

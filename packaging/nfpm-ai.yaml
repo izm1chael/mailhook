@@ -44,11 +44,19 @@ contents:
   - src: packaging/mailhook-ai.env
     dst: /etc/mailhook/mailhook.env
     type: config|noreplace
+    file_info:
+      owner: root
+      group: mailhook
+      mode: 0640
 
   # Example IMAP config
   - src: config.example.yaml
     dst: /etc/mailhook/config.yaml
     type: config|noreplace
+    file_info:
+      owner: root
+      group: mailhook
+      mode: 0640
 
   # Runtime directories
   - dst: /var/lib/mailhook

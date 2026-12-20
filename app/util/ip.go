@@ -23,9 +23,13 @@ var nonPublicPrefixes = mustPrefixes(
 	"198.51.100.0/24",
 	"203.0.113.0/24",
 	"240.0.0.0/4",
-	"2001:db8::/32",
+	"::/96",         // IPv4-compatible (deprecated; includes :: and ::1)
+	"2001::/32",     // Teredo
+	"2001:db8::/32", // documentation
 	"2001:10::/28",
 	"2001:20::/28",
+	"2002::/16",    // 6to4
+	"64:ff9b::/96", // NAT64 well-known prefix
 )
 
 func mustPrefixes(values ...string) []netip.Prefix {

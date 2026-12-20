@@ -27,31 +27,14 @@ func NewEmailsHandler(gdb *db.DB, store *storage.Store) *EmailsHandler {
 }
 
 // ListScans handles GET /api/scans
-// Supports query params: status, verdict, account, from, subject, source, page, limit
+// Supports query params: status, verdict, account, from, to, subject,
+// message_id, q, source, from_date, to_date, page, limit.
 func (h *EmailsHandler) ListScans(w http.ResponseWriter, r *http.Request) {
 	page, limit := paginationParams(r, 50)
 	offset := (page - 1) * limit
 
-	q := h.gdb.Model(&db.Scan{}).Order("created_at desc")
-
-	if status := r.URL.Query().Get("status"); status != "" {
-		q = q.Where("status = ?", strings.ToUpper(status))
-	}
-	if verdict := r.URL.Query().Get("verdict"); verdict != "" {
-		q = q.Where("verdict = ?", strings.ToUpper(verdict))
-	}
-	if account := r.URL.Query().Get("account"); account != "" {
-		q = q.Where("account_name = ?", account)
-	}
-	if from := r.URL.Query().Get("from"); from != "" {
-		q = q.Where("`from` LIKE ?", "%"+escapeLike(from)+"%")
-	}
-	if subject := r.URL.Query().Get("subject"); subject != "" {
-		q = q.Where("subject LIKE ?", "%"+escapeLike(subject)+"%")
-	}
-	if source := r.URL.Query().Get("source"); source != "" {
-		q = q.Where("source = ?", source)
-	}
+	q, _ := applyScanFilters(r, h.gdb.Model(&db.Scan{}))
+	q = q.Order("created_at desc")
 
 	var total int64
 	q.Count(&total)
@@ -75,12 +58,46 @@ func (h *EmailsHandler) GetScan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var scan db.Scan
-	if err := h.gdb.First(&scan, id).Error; err != nil {
+	if err := h.gdb.Where("organization_id = ?", requestOrgID(r)).First(&scan, id).Error; err != nil {
 		respondJSON(w, http.StatusNotFound, map[string]string{"error": "scan not found"})
 		return
 	}
 
-	respondJSON(w, http.StatusOK, scan)
+	// Include the managed mailbox address (when known) so the detail drawer can
+	// show a human-readable mailbox next to the durable MailboxID.
+	resp := struct {
+		db.Scan
+		MailboxAddress string
+	}{Scan: scan}
+	if scan.MailboxID != 0 {
+		var mailbox db.ManagedMailbox
+		if err := h.gdb.First(&mailbox, scan.MailboxID).Error; err == nil {
+			resp.MailboxAddress = mailbox.Address
+			if resp.MailboxAddress == "" {
+				resp.MailboxAddress = mailbox.ExternalID
+			}
+		}
+	}
+
+	respondJSON(w, http.StatusOK, resp)
+}
+
+// Audit actions recorded whenever raw message content is accessed.
+const (
+	AuditActionEMLDownload = "EML_DOWNLOAD"
+	AuditActionEMLPreview  = "EML_PREVIEW"
+)
+
+// auditEMLAccess records an audit entry for a raw-EML download or preview.
+func (h *EmailsHandler) auditEMLAccess(r *http.Request, scan *db.Scan, action string) error {
+	return h.gdb.AppendAudit(&db.AuditLog{
+		OrganizationID: scan.OrganizationID,
+		ScanID:         scan.ID,
+		Action:         action,
+		Actor:          actorFromRequest(r),
+		Note:           fmt.Sprintf("scan %d", scan.ID),
+		CreatedAt:      time.Now(),
+	})
 }
 
 // DownloadEML handles GET /api/eml/{id} — streams the raw EML file.
@@ -91,7 +108,7 @@ func (h *EmailsHandler) DownloadEML(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var scan db.Scan
-	if err := h.gdb.First(&scan, id).Error; err != nil {
+	if err := h.gdb.Where("organization_id = ?", requestOrgID(r)).First(&scan, id).Error; err != nil {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
@@ -103,6 +120,10 @@ func (h *EmailsHandler) DownloadEML(w http.ResponseWriter, r *http.Request) {
 	raw, err := h.store.Read(scan.EMLPath)
 	if err != nil {
 		http.Error(w, "EML read error", http.StatusInternalServerError)
+		return
+	}
+	if err := h.auditEMLAccess(r, &scan, AuditActionEMLDownload); err != nil {
+		http.Error(w, "audit write failed", http.StatusInternalServerError)
 		return
 	}
 
@@ -130,7 +151,7 @@ func (h *EmailsHandler) PreviewHTML(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var scan db.Scan
-	if err := h.gdb.First(&scan, id).Error; err != nil {
+	if err := h.gdb.Where("organization_id = ?", requestOrgID(r)).First(&scan, id).Error; err != nil {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
@@ -139,6 +160,10 @@ func (h *EmailsHandler) PreviewHTML(w http.ResponseWriter, r *http.Request) {
 	if scan.EMLPath != "" {
 		raw, err := h.store.Read(scan.EMLPath)
 		if err == nil {
+			if err := h.auditEMLAccess(r, &scan, AuditActionEMLPreview); err != nil {
+				http.Error(w, "audit write failed", http.StatusInternalServerError)
+				return
+			}
 			// ExtractAndSanitizeHTML sanitizes with bluemonday UGCPolicy (allows common formatting tags; strips scripts, iframes, and event handlers).
 			body = template.HTML(util.ExtractAndSanitizeHTML(raw)) // #nosec G203 -- input sanitized by bluemonday UGCPolicy (scripts/iframes/handlers stripped). nosemgrep: go.lang.security.audit.xss.template-html-does-not-escape.unsafe-template-type
 		}
@@ -159,29 +184,7 @@ func (h *EmailsHandler) PreviewHTML(w http.ResponseWriter, r *http.Request) {
 // Export handles GET /api/export — streams matching scans as a CSV download.
 func (h *EmailsHandler) Export(w http.ResponseWriter, r *http.Request) {
 	q := h.gdb.Model(&db.Scan{})
-	if v := r.URL.Query().Get("verdict"); v != "" {
-		q = q.Where("verdict = ?", strings.ToUpper(v))
-	}
-	if v := r.URL.Query().Get("status"); v != "" {
-		q = q.Where("status = ?", strings.ToUpper(v))
-	}
-	if v := r.URL.Query().Get("source"); v != "" {
-		q = q.Where("source = ?", v)
-	}
-	if v := r.URL.Query().Get("q"); v != "" {
-		pattern := "%" + escapeLike(v) + "%"
-		q = q.Where("`from` LIKE ? OR subject LIKE ?", pattern, pattern)
-	}
-	if v := r.URL.Query().Get("from_date"); v != "" {
-		if t, err := time.Parse("2006-01-02", v); err == nil {
-			q = q.Where("created_at >= ?", t)
-		}
-	}
-	if v := r.URL.Query().Get("to_date"); v != "" {
-		if t, err := time.Parse("2006-01-02", v); err == nil {
-			q = q.Where("created_at <= ?", t.Add(24*time.Hour-time.Second))
-		}
-	}
+	q, _ = applyScanFilters(r, q)
 
 	// Default to last 90 days when no date window is specified to prevent OOM on large tables.
 	if r.URL.Query().Get("from_date") == "" && r.URL.Query().Get("to_date") == "" {
@@ -200,7 +203,7 @@ func (h *EmailsHandler) Export(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 
 	cw := csv.NewWriter(w)
-	cw.Write([]string{"ID", "Received", "From", "To", "Subject", "Verdict", "RspamdScore", "SPF", "DKIM", "DMARC", "ClamAV", "Status", "ActionedBy", "ActionedAt"}) //nolint:errcheck
+	cw.Write([]string{"ID", "Received", "From", "To", "Subject", "Verdict", "RspamdScore", "SPF", "DKIM", "DMARC", "ClamAV", "Status", "ActionedBy", "ActionedAt", "MessageID", "Account"}) //nolint:errcheck
 	for rows.Next() {
 		var s db.Scan
 		if err := h.gdb.ScanRows(rows, &s); err != nil {
@@ -219,6 +222,7 @@ func (h *EmailsHandler) Export(w http.ResponseWriter, r *http.Request) {
 			s.SPFResult, s.DKIMResult, s.DMARCResult,
 			s.ClamAVStatus,
 			s.Status, sanitizeCSVField(s.ActionedBy), actionedAt,
+			sanitizeCSVField(s.MessageID), sanitizeCSVField(s.AccountName),
 		})
 	}
 	cw.Flush()

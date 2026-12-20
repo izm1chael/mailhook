@@ -299,6 +299,23 @@ Alpine.data('backfill', () => ({
       }));
     } catch { return []; }
   },
+  sandboxArray() {
+    if (!this.detailScan || !this.detailScan.SandboxResults) return [];
+    try {
+      const raw = this.detailScan.SandboxResults;
+      // datatypes.JSON is encoded as a JSON array; tolerate a string too.
+      return Array.isArray(raw) ? raw : JSON.parse(raw || '[]');
+    } catch { return []; }
+  },
+  get sandboxEmpty() { return this.sandboxArray().length === 0; },
+  get sandboxPresent() { return !this.sandboxEmpty; },
+  get sandboxItems() {
+    return this.sandboxArray().map((r, i) => ({
+      key: String(r.task_id || r.sha256 || '') + '-' + i,
+      cls: r.verdict === 'malicious' ? 'text-red-700 font-bold' : r.verdict === 'suspicious' ? 'text-yellow-700' : 'text-gray-600',
+      display: (r.filename || 'artifact') + ' — ' + (r.verdict || 'unknown') + ' (' + Number(r.score || 0).toFixed(1) + '/10)',
+    }));
+  },
   get noAttachments() {
     if (!this.detailScan || !this.detailScan.Attachments || this.detailScan.Attachments === 'null') return true;
     try { return JSON.parse(this.detailScan.Attachments || '[]').length === 0; } catch { return true; }

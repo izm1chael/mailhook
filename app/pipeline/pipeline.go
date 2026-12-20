@@ -3,8 +3,10 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	netmail "net/mail"
 	"strings"
 	"sync"
@@ -14,6 +16,7 @@ import (
 	"github.com/izm1chael/mailhook/connectors"
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/metrics"
+	enterprisePolicy "github.com/izm1chael/mailhook/policy"
 	"github.com/izm1chael/mailhook/storage"
 	"gorm.io/datatypes"
 	"gorm.io/gorm"
@@ -37,6 +40,34 @@ var stageTimeouts = map[string]time.Duration{
 	"hiddentextdetect": 500 * time.Millisecond,
 	"malwarebazaar":    500 * time.Millisecond,
 	"onnx":             5 * time.Second,
+	"identityrisk":     500 * time.Millisecond,
+	"authanalysis":     5 * time.Second,
+	"archiveinspect":   2 * time.Second,
+	"oleinspect":       2 * time.Second,
+	"pdfinspect":       1 * time.Second,
+	"pdfqr":            5 * time.Second,
+	"domainrep":        3 * time.Second,
+	"safebrowsing":     3 * time.Second,
+}
+
+// scanUpsertColumns lists the mutable scan columns refreshed when the same
+// message is rescanned. It must cover every scanner-derived column so a rescan
+// cannot leave stale data from the previous run; the immutable origin_*
+// identity columns are deliberately excluded.
+var scanUpsertColumns = []string{
+	"verdict", "verdict_reason", "confidence",
+	"rspamd_score", "rspamd_action", "rspamd_symbols",
+	"spf_result", "dkim_result", "dmarc_result",
+	"clam_av_status", "url_hits", "resolved_url_hits", "nrd_hits",
+	// GORM maps Scan.YARAMatches to the physical column "ya_ramatches".
+	"ya_ramatches", "attachments", "attachment_count",
+	"vt_results", "mb_results",
+	"html_smuggling_hits", "hidden_text_hits", "ip_reputation", "sending_ip",
+	"attachment_findings", "pdf_findings", "pdfqr_hits",
+	"scanned_urls", "source",
+	"status", "eml_path", "risk_score", "detection_signals",
+	"policy_set_id", "policy_version", "policy_mode", "policy_decision", "policy_matches",
+	"updated_at",
 }
 
 // Scanner is the interface all scan engines implement.
@@ -70,6 +101,7 @@ type Pipeline struct {
 	cfg       *config.Config
 	log       *slog.Logger
 	semaphore chan struct{} // bounds concurrent scans
+	sandbox   SandboxEnqueuer
 }
 
 // New creates a Pipeline. sem is the global concurrency semaphore shared across all
@@ -188,9 +220,8 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 					"uid", uid, "account", accountName, "err", imapErr)
 				p.gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
 					tx.Model(rec).Update("status", db.StatusInbox)
-					tx.Create(&db.AuditLog{ScanID: rec.ID, Action: "PROVIDER_FAIL", Actor: "auto",
+					return db.AppendAuditTx(tx, &db.AuditLog{OrganizationID: rec.OrganizationID, ScanID: rec.ID, Action: "PROVIDER_FAIL", Actor: "auto",
 						Note: fmt.Sprintf("panic-recovery quarantine failed: %v", imapErr)})
-					return nil
 				})
 			} else {
 				p.auditQuarantineDesync(rec, p.log, p.updateMessageRef(rec, updatedRef))
@@ -249,14 +280,17 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 		if isBackfill {
 			return
 		}
-		updatedRef, imapErr := p.takeMessageAction(ctx, "quarantine", ref)
+		// Use a fresh context: the caller's ctx may already be expired (shutdown,
+		// upstream timeout) even though the message still needs quarantining.
+		quarantineCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		updatedRef, imapErr := p.takeMessageAction(quarantineCtx, "quarantine", ref)
 		if imapErr != nil {
 			log.Error("parse-failure provider quarantine failed", "err", imapErr)
 			p.gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
 				tx.Model(rec).Update("status", db.StatusInbox)
-				tx.Create(&db.AuditLog{ScanID: rec.ID, Action: "PROVIDER_FAIL", Actor: "auto",
+				return db.AppendAuditTx(tx, &db.AuditLog{OrganizationID: rec.OrganizationID, ScanID: rec.ID, Action: "PROVIDER_FAIL", Actor: "auto",
 					Note: fmt.Sprintf("parse-failure quarantine failed: %v", imapErr)})
-				return nil
 			})
 		} else {
 			p.auditQuarantineDesync(rec, log, p.updateMessageRef(rec, updatedRef))
@@ -279,27 +313,31 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 			log.Error("blocklist scan record create failed — skipping provider action", "err", err)
 			return
 		}
+		actionSucceeded := true
 		if !isBackfill {
 			updatedRef, imapErr := p.takeMessageAction(ctx, "quarantine", ref)
 			if imapErr != nil {
+				actionSucceeded = false
 				log.Error("provider action failed after retries — reverting scan status", "decision", "quarantine", "err", imapErr)
 				p.gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
 					tx.Model(rec).Update("status", db.StatusInbox)
-					tx.Create(&db.AuditLog{
-						ScanID: rec.ID,
-						Action: "PROVIDER_FAIL",
-						Actor:  "auto",
-						Note:   fmt.Sprintf("provider quarantine failed: %v", imapErr),
+					return db.AppendAuditTx(tx, &db.AuditLog{
+						OrganizationID: rec.OrganizationID,
+						ScanID:         rec.ID,
+						Action:         "PROVIDER_FAIL",
+						Actor:          "auto",
+						Note:           fmt.Sprintf("provider quarantine failed: %v", imapErr),
 					})
-					return nil
 				})
 			} else {
-				p.updateMessageRef(rec, updatedRef)
+				p.auditQuarantineDesync(rec, log, p.updateMessageRef(rec, updatedRef))
 			}
 		}
-		metrics.ScansTotal.WithLabelValues("SPAM").Inc()
-		metrics.PipelineDuration.Observe(time.Since(start).Seconds())
-		p.incrementDailyStat("SPAM")
+		if actionSucceeded {
+			metrics.ScansTotal.WithLabelValues("SPAM").Inc()
+			metrics.PipelineDuration.Observe(time.Since(start).Seconds())
+			p.incrementDailyStat("SPAM")
+		}
 		log.Info("blocklisted", "entry", maskEntry(bl.Entry))
 		return
 	}
@@ -316,7 +354,35 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 				emlPath = ""
 			}
 			rec := p.buildScanRecord(email, vd, emlPath)
-			p.gdb.Write(func(tx *gorm.DB) error { return tx.Create(rec).Error }) //nolint:errcheck
+			rec.Source = source
+			if isBackfill {
+				rec.Status = db.StatusInbox
+			}
+			if err := p.gdb.Write(func(tx *gorm.DB) error { return tx.Create(rec).Error }); err != nil {
+				log.Error("whitelist bypass scan record create failed", "err", err)
+				return
+			}
+			if p.hub != nil {
+				if data, err := json.Marshal(rec); err == nil {
+					p.hub.Broadcast(data)
+				}
+			}
+			action := verdictToAction(vd)
+			if isBackfill {
+				action = db.ActionBackfill
+			}
+			if err := p.gdb.Write(func(tx *gorm.DB) error {
+				return db.AppendAuditTx(tx, &db.AuditLog{
+					OrganizationID: rec.OrganizationID,
+					ScanID:         rec.ID,
+					Action:         action,
+					Actor:          "auto",
+					Note:           vd.Reason,
+					CreatedAt:      time.Now(),
+				})
+			}); err != nil {
+				log.Error("audit log write failed", "scan_id", rec.ID, "err", err)
+			}
 			metrics.ScansTotal.WithLabelValues("CLEAN").Inc()
 			metrics.PipelineDuration.Observe(time.Since(start).Seconds())
 			p.incrementDailyStat("CLEAN")
@@ -388,11 +454,48 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 		RejectScore: p.cfg.GetRejectScore(),
 	}
 	vd := Decide(thresholds, email, results)
+	findings := make([]enterprisePolicy.Finding, 0, len(results))
+	for _, result := range results {
+		findings = append(findings, enterprisePolicy.Finding{
+			Scanner: result.Scanner,
+			Verdict: result.Verdict,
+			// The policy engine interprets Score as 0-100 risk; scanners emit
+			// mixed units (see ScanResult.Score), so normalise here.
+			Score:       findingRiskScoreForResult(result),
+			Detail:      result.Detail,
+			SignalTypes: enterprisePolicy.ParseSignalTypes(result.Matches),
+		})
+	}
+	extensions := make([]string, 0, len(email.Attachments))
+	for _, attachment := range email.Attachments {
+		extensions = append(extensions, attachment.Extension)
+	}
+	policyEval, policyErr := enterprisePolicy.Evaluate(p.gdb, enterprisePolicy.Input{
+		OrganizationID: email.Ref.OrganizationID, ConnectorID: email.Ref.ConnectorID, MailboxID: email.Ref.MailboxID,
+		Provider: email.Ref.Provider, MailboxAddress: email.Ref.MailboxAddress, Sender: email.From,
+		SPF: email.SPFResult, DKIM: email.DKIMResult, DMARC: email.DMARCResult,
+		HasExecutable: email.HasExecutable, HasQRCode: len(email.QRURLs) > 0, Extensions: extensions,
+		BaseAction: vd.Decision, BaseVerdict: vd.Verdict, BaseReason: vd.Reason, Findings: findings,
+	})
+	if policyErr != nil {
+		log.Error("enterprise policy evaluation failed; retaining base verdict", "err", policyErr)
+	} else {
+		vd.Decision, vd.Verdict, vd.Reason = policyEval.Action, policyEval.Verdict, policyEval.Reason
+		vd.RiskScore, vd.PolicySetID, vd.PolicyVersion, vd.PolicyMode = policyEval.RiskScore, policyEval.PolicySetID, policyEval.PolicyVersion, policyEval.PolicyMode
+		vd.PolicySignals, _ = json.Marshal(policyEval.Signals)
+		vd.PolicyMatches, _ = json.Marshal(policyEval.Matches)
+	}
 
-	// Whitelist scan-then-release override: scanner ran, but force INBOX
+	// Whitelist scan-then-release override: scanners ran, but force INBOX.
+	// Only for an authenticated sender and a non-malicious verdict — an
+	// allowlisted address must never release active malware or phishing.
 	if email.WhitelistEntry != "" {
-		vd.Decision = "pass"
-		vd.Reason = "whitelisted (scan-and-release): " + maskEntry(email.WhitelistEntry)
+		if applyWhitelistOverride(email, &vd) {
+			log.Info("whitelisted (scan-and-release)", "entry", maskEntry(email.WhitelistEntry))
+		} else {
+			log.Warn("whitelist scan-and-release skipped", "entry", maskEntry(email.WhitelistEntry),
+				"verdict", vd.Verdict, "auth_aligned", senderAuthAligned(email))
+		}
 	}
 
 	// EML clean-retain: delete EML for CLEAN mail if not configured to keep it
@@ -412,53 +515,56 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 	}
 	if err := p.gdb.Write(func(tx *gorm.DB) error {
 		return tx.Clauses(clause.OnConflict{
-			Columns: []clause.Column{{Name: "account_uid"}, {Name: "imap_uid"}},
-			DoUpdates: clause.AssignmentColumns([]string{
-				"verdict", "verdict_reason", "confidence",
-				"rspamd_score", "rspamd_action", "rspamd_symbols",
-				"spf_result", "dkim_result", "dmarc_result",
-				"clam_av_status", "url_hits", "resolved_url_hits", "nrd_hits",
-				"status", "eml_path", "updated_at",
-			}),
+			Columns:   []clause.Column{{Name: "account_uid"}, {Name: "imap_uid"}},
+			DoUpdates: clause.AssignmentColumns(scanUpsertColumns),
 		}).Create(scanRecord).Error
 	}); err != nil {
 		log.Error("scan record upsert failed — skipping provider action", "err", err)
 		return
 	}
 
+	// actionSucceeded gates verdict reporting: if the provider action failed the
+	// message is still in the inbox, so metrics, daily stats and notifications
+	// must not claim the original verdict.
+	actionSucceeded := true
 	if !isBackfill {
 		// Take provider action; revert DB status if action fails after retries.
 		// On successful quarantine, persist the new UID assigned in the destination
 		// folder (F-056) so Release/Delete operate on the correct UID.
 		updatedRef, imapErr := p.takeMessageAction(ctx, vd.Decision, ref)
 		if imapErr != nil {
+			actionSucceeded = false
 			log.Error("provider action failed after retries — reverting scan status",
 				"decision", vd.Decision, "err", imapErr)
 			p.gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
 				tx.Model(scanRecord).Update("status", db.StatusInbox)
-				tx.Create(&db.AuditLog{
-					ScanID: scanRecord.ID,
-					Action: "PROVIDER_FAIL",
-					Actor:  "auto",
-					Note:   fmt.Sprintf("provider %s failed: %v", vd.Decision, imapErr),
+				return db.AppendAuditTx(tx, &db.AuditLog{
+					OrganizationID: scanRecord.OrganizationID,
+					ScanID:         scanRecord.ID,
+					Action:         "PROVIDER_FAIL",
+					Actor:          "auto",
+					Note:           fmt.Sprintf("provider %s failed: %v", vd.Decision, imapErr),
 				})
-				return nil
 			})
+			// Keep the in-memory record (SSE) consistent with the reverted row.
+			scanRecord.Status = db.StatusInbox
 		} else if vd.Decision == "quarantine" {
 			p.auditQuarantineDesync(scanRecord, log, p.updateMessageRef(scanRecord, updatedRef))
 		}
 	}
 
-	// Notifications (fire-and-forget)
-	if p.notifier != nil {
-		if isBackfill {
-			if vd.Verdict != db.VerdictClean {
-				backfillVD := vd
-				backfillVD.Reason = "[Historical scan] " + vd.Reason
-				p.notifier.Send(ctx, email, backfillVD)
+	if actionSucceeded {
+		// Notifications (fire-and-forget)
+		if p.notifier != nil {
+			if isBackfill {
+				if vd.Verdict != db.VerdictClean {
+					backfillVD := vd
+					backfillVD.Reason = "[Historical scan] " + vd.Reason
+					p.notifier.Send(ctx, email, backfillVD)
+				}
+			} else if vd.Decision != "pass" {
+				p.notifier.Send(ctx, email, vd)
 			}
-		} else if vd.Decision != "pass" {
-			p.notifier.Send(ctx, email, vd)
 		}
 	}
 
@@ -469,29 +575,41 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 		}
 	}
 
-	// Audit log
-	action := verdictToAction(vd)
-	if isBackfill {
-		action = db.ActionBackfill
-	}
-	if err := p.gdb.Write(func(tx *gorm.DB) error {
-		return tx.Create(&db.AuditLog{
-			ScanID:    scanRecord.ID,
-			Action:    action,
-			Actor:     "auto",
-			Note:      vd.Reason,
-			CreatedAt: time.Now(),
-		}).Error
-	}); err != nil {
-		log.Error("audit log write failed", "scan_id", scanRecord.ID, "err", err)
+	// Audit log. A failed provider action is already recorded as PROVIDER_FAIL,
+	// so do not additionally claim the verdict action succeeded.
+	if actionSucceeded {
+		action := verdictToAction(vd)
+		if isBackfill {
+			action = db.ActionBackfill
+		}
+		if err := p.gdb.Write(func(tx *gorm.DB) error {
+			return db.AppendAuditTx(tx, &db.AuditLog{
+				OrganizationID: scanRecord.OrganizationID,
+				ScanID:         scanRecord.ID,
+				Action:         action,
+				Actor:          "auto",
+				Note:           vd.Reason,
+				CreatedAt:      time.Now(),
+			})
+		}); err != nil {
+			log.Error("audit log write failed", "scan_id", scanRecord.ID, "err", err)
+		}
 	}
 
-	// Metrics (spec §17 names)
-	metrics.ScansTotal.WithLabelValues(vd.Verdict).Inc()
-	metrics.PipelineDuration.Observe(time.Since(start).Seconds())
+	if actionSucceeded {
+		// Metrics (spec §17 names)
+		metrics.ScansTotal.WithLabelValues(vd.Verdict).Inc()
+		metrics.PipelineDuration.Observe(time.Since(start).Seconds())
 
-	// Daily stat aggregation
-	p.incrementDailyStat(vd.Verdict)
+		// Daily stat aggregation
+		p.incrementDailyStat(vd.Verdict)
+	}
+
+	// Queue risky attachments for asynchronous detonation. Backfill is
+	// deliberately excluded: it must not produce live alerts for old mail.
+	if !isBackfill {
+		p.enqueueSandboxJobs(ctx, scanRecord, email, results, log)
+	}
 
 	log.Info("processed",
 		"verdict", vd.Verdict,
@@ -501,18 +619,45 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 	)
 }
 
+// providerRetryDelays is the backoff schedule for provider actions. Only
+// failures classified as transient (see isTransientProviderError) are retried.
+var providerRetryDelays = []time.Duration{0, time.Second, 2 * time.Second, 4 * time.Second}
+
+// isTransientProviderError reports whether a provider action failure is safe to
+// retry. Provider actions are not idempotent: a timeout or connection reset can
+// arrive after the provider applied the move but before the response reached
+// us, so retrying could move the message twice or revert the DB while the
+// message really moved. Only failures that clearly happened before a request
+// could have been applied (DNS resolution, dial) are retried.
+func isTransientProviderError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return opErr.Op == "dial"
+	}
+	return false
+}
+
 // takeMessageAction executes the provider side-effect for a verdict decision.
 // A move can change both the provider message ID and folder ID, so the updated
 // reference is returned and persisted.
 func (p *Pipeline) takeMessageAction(ctx context.Context, decision string, ref connectors.MessageRef) (connectors.MessageRef, error) {
-	delays := []time.Duration{0, time.Second, 2 * time.Second, 4 * time.Second}
 	if p.actions == nil && decision != "pass" {
 		return ref, fmt.Errorf("no provider action handler is configured")
 	}
 	var err error
 	switch decision {
 	case "delete":
-		for _, d := range delays {
+		for _, d := range providerRetryDelays {
 			if d > 0 {
 				select {
 				case <-ctx.Done():
@@ -523,12 +668,15 @@ func (p *Pipeline) takeMessageAction(ctx context.Context, decision string, ref c
 			if err = p.actions.DeleteMessage(ctx, ref); err == nil {
 				return ref, nil
 			}
+			if !isTransientProviderError(err) {
+				return ref, err
+			}
 			p.log.Warn("provider action attempt failed", "decision", decision, "message", ref.SafeLogID(), "err", err)
 		}
 		return ref, err
 	case "quarantine":
 		var updated connectors.MessageRef
-		for _, d := range delays {
+		for _, d := range providerRetryDelays {
 			if d > 0 {
 				select {
 				case <-ctx.Done():
@@ -540,11 +688,14 @@ func (p *Pipeline) takeMessageAction(ctx context.Context, decision string, ref c
 			if err == nil {
 				return updated, nil
 			}
+			if !isTransientProviderError(err) {
+				return ref, err
+			}
 			p.log.Warn("provider action attempt failed", "decision", decision, "message", ref.SafeLogID(), "err", err)
 		}
 		return ref, err
 	case "flag":
-		for _, d := range delays {
+		for _, d := range providerRetryDelays {
 			if d > 0 {
 				select {
 				case <-ctx.Done():
@@ -554,6 +705,9 @@ func (p *Pipeline) takeMessageAction(ctx context.Context, decision string, ref c
 			}
 			if err = p.actions.FlagMessage(ctx, ref); err == nil {
 				return ref, nil
+			}
+			if !isTransientProviderError(err) {
+				return ref, err
 			}
 			p.log.Warn("provider action attempt failed", "decision", decision, "message", ref.SafeLogID(), "err", err)
 		}
@@ -597,12 +751,13 @@ func (p *Pipeline) auditQuarantineDesync(scanRecord *db.Scan, log *slog.Logger, 
 	log.Error("quarantine identity persist failed — release/delete will target stale UID",
 		"scan_id", scanRecord.ID, "err", err)
 	p.gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
-		return tx.Create(&db.AuditLog{
-			ScanID: scanRecord.ID,
-			Action: "QUAR_DESYNC",
-			Actor:  "auto",
-			Note:   fmt.Sprintf("quarantine identity persist failed: %v", err),
-		}).Error
+		return db.AppendAuditTx(tx, &db.AuditLog{
+			OrganizationID: scanRecord.OrganizationID,
+			ScanID:         scanRecord.ID,
+			Action:         "QUAR_DESYNC",
+			Actor:          "auto",
+			Note:           fmt.Sprintf("quarantine identity persist failed: %v", err),
+		})
 	})
 }
 
@@ -644,17 +799,32 @@ func (p *Pipeline) matchBlocklist(email *Email) *db.Blocklist {
 	return &entries[0]
 }
 
-// listCandidates returns the values to check against allow/block lists:
-// the full sender address and the @domain prefix (spec §4 EntryType).
-// senderAuthAligned returns true when at least one of SPF, DKIM, or DMARC passes.
-// Used to gate whitelist bypass_scan: a passing auth result means the From address
-// is not trivially spoofable. Requires SPF pass AND (DKIM pass OR DMARC pass) for
-// maximum confidence.
+// senderAuthAligned returns true when SPF passed AND at least one of DKIM or
+// DMARC passed. Used to gate whitelist bypass_scan: a passing auth result means
+// the From address is not trivially spoofable. SPF alone is not enough because
+// it authenticates the envelope sender, not the visible From header.
 func senderAuthAligned(email *Email) bool {
 	return email.SPFResult == "pass" &&
 		(email.DKIMResult == "pass" || email.DMARCResult == "pass")
 }
 
+// applyWhitelistOverride forces a whitelisted scan-and-release message back to
+// INBOX, but only when the sender is authenticated and the verdict is not
+// malicious. It reports whether the override was applied.
+func applyWhitelistOverride(email *Email, vd *VerdictDecision) bool {
+	if email.WhitelistEntry == "" || !senderAuthAligned(email) {
+		return false
+	}
+	if vd.Verdict == "MALWARE" || vd.Verdict == "PHISH" {
+		return false
+	}
+	vd.Decision = "pass"
+	vd.Reason = "whitelisted (scan-and-release): " + maskEntry(email.WhitelistEntry)
+	return true
+}
+
+// listCandidates returns the values to check against allow/block lists:
+// the full sender address and the @domain prefix (spec §4 EntryType).
 func listCandidates(email *Email) []string {
 	bare := email.From
 	if addr, err := netmail.ParseAddress(email.From); err == nil {
@@ -727,6 +897,13 @@ func (p *Pipeline) buildScanRecord(email *Email, vd VerdictDecision, emlPath str
 		Verdict:           vd.Verdict,
 		VerdictReason:     vd.Reason,
 		Confidence:        vd.Confidence,
+		RiskScore:         vd.RiskScore,
+		PolicySetID:       vd.PolicySetID,
+		PolicyVersion:     vd.PolicyVersion,
+		PolicyMode:        vd.PolicyMode,
+		PolicyDecision:    vd.Decision,
+		DetectionSignals:  datatypes.JSON(vd.PolicySignals),
+		PolicyMatches:     datatypes.JSON(vd.PolicyMatches),
 		ActionedBy:        "auto",
 		CreatedAt:         time.Now(),
 	}
@@ -786,6 +963,18 @@ func (p *Pipeline) buildScanRecord(email *Email, vd VerdictDecision, emlPath str
 			if len(r.Matches) > 0 {
 				s.HiddenTextHits = datatypes.JSON(r.Matches)
 			}
+		case "oleinspect":
+			if len(r.Matches) > 0 {
+				s.AttachmentFindings = datatypes.JSON(r.Matches)
+			}
+		case "pdfinspect":
+			if len(r.Matches) > 0 {
+				s.PDFFindings = datatypes.JSON(r.Matches)
+			}
+		case "pdfqr":
+			if len(r.Matches) > 0 {
+				s.PDFQRHits = datatypes.JSON(r.Matches)
+			}
 		case "ipreputation":
 			if len(r.Matches) > 0 {
 				s.IPReputation = datatypes.JSON(r.Matches)
@@ -838,12 +1027,16 @@ func (p *Pipeline) buildScanRecord(email *Email, vd VerdictDecision, emlPath str
 				Extension:   a.Extension,
 				IsDangerous: a.IsDangerous,
 			}
-			if vt, ok := vtBySHA[a.SHA256]; ok {
-				ai.VTPositives = vt.Positives
-				ai.VTTotal = vt.Total
-			}
-			if mb, ok := mbBySHA[a.SHA256]; ok {
-				ai.MBSignature = mb.Signature
+			// Truncated attachments carry no SHA256; never match them against
+			// an empty-keyed scanner result.
+			if a.SHA256 != "" {
+				if vt, ok := vtBySHA[a.SHA256]; ok {
+					ai.VTPositives = vt.Positives
+					ai.VTTotal = vt.Total
+				}
+				if mb, ok := mbBySHA[a.SHA256]; ok {
+					ai.MBSignature = mb.Signature
+				}
 			}
 			attInfos[i] = ai
 		}
@@ -866,10 +1059,9 @@ func (p *Pipeline) buildScanRecord(email *Email, vd VerdictDecision, emlPath str
 // Intended for the /api/scan bench endpoint and integration testing.
 func RunScan(ctx context.Context, sc []Scanner, cfg *config.Config, raw []byte) (VerdictDecision, []ScanResult, time.Duration, error) {
 	start := time.Now()
+	// MaxEmailSizeMB == 0 means unlimited, matching ParseMessage's contract in
+	// the live pipeline (do not substitute a 100 MB default here).
 	limit := int64(cfg.MaxEmailSizeMB) * 1024 * 1024
-	if limit == 0 {
-		limit = 100 * 1024 * 1024
-	}
 	email, err := Parse(raw, "scan", 0, "INBOX", limit, cfg.TrustedAuthservID)
 	if err != nil {
 		return VerdictDecision{}, nil, 0, err
@@ -880,6 +1072,13 @@ func RunScan(ctx context.Context, sc []Scanner, cfg *config.Config, raw []byte) 
 		wg.Add(1)
 		go func(s Scanner) {
 			defer wg.Done()
+			// A panic in one scanner must not take down the bench endpoint or
+			// suppress the other scanners' results.
+			defer func() {
+				if rec := recover(); rec != nil {
+					resultCh <- ScanResult{Scanner: s.Name(), Verdict: "error", Detail: "panic recovered"}
+				}
+			}()
 			timeout := stageTimeouts[s.Name()]
 			if timeout == 0 {
 				timeout = cfg.ScanTimeout

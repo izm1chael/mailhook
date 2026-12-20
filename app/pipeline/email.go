@@ -17,6 +17,7 @@ import (
 	"net/url"
 
 	"github.com/PuerkitoBio/goquery"
+	"github.com/emersion/go-message"
 	"github.com/emersion/go-message/mail"
 	"github.com/izm1chael/mailhook/connectors"
 	"github.com/izm1chael/mailhook/util"
@@ -28,15 +29,23 @@ import (
 type Attachment struct {
 	Filename    string
 	ContentType string
+	// SHA256 is the hash of the complete attachment. It is empty when
+	// Truncated is true: hashing only the prefix would present a truncated
+	// digest as the real file hash and silently break hash-based detection.
 	SHA256      string
 	Extension   string
 	SizeBytes   int64
 	IsDangerous bool
-	Raw         []byte
+	// Truncated is true when the attachment was cut off at the configured
+	// size cap, so scanners only saw a prefix of the file.
+	Truncated bool
+	Raw       []byte
 }
 
 // Email is the in-flight representation of a message as it moves through the pipeline.
-// It is constructed once by Parse and is read-only during the scanner fan-out phase.
+// It is constructed once by Parse and is read-only during the scanner fan-out phase,
+// with one exception: the authanalysis scanner is the sole writer of the Verified*
+// authentication fields, which are consumed after the fan-out completes.
 type Email struct {
 	// Provider-neutral source identity. Legacy IMAP fields below remain
 	// populated so existing scanners, templates and reports stay compatible.
@@ -48,23 +57,52 @@ type Email struct {
 	IMAPMailbox string
 
 	// Identity
-	Raw       []byte
-	MessageID string
-	Subject   string
-	From      string
-	To        string
-	Date      time.Time
-	SizeBytes int64
+	Raw             []byte
+	MessageID       string
+	Subject         string
+	From            string
+	FromAddress     string
+	FromDisplayName string
+	ReplyTo         string
+	InReplyTo       string
+	References      string
+	To              string
+	Date            time.Time
+	SizeBytes       int64
 
 	// Authentication headers (raw values from the message headers)
 	SPFResult   string
 	DKIMResult  string
 	DMARCResult string
 
+	// Header-derived authentication values. Only the FIRST
+	// Authentication-Results header is parsed (RFC 8601 §5 requires it to be
+	// the only one, and ingress must remove duplicates). These values are
+	// attacker-controlled unless AuthResultsTrusted is true.
+	HeaderSPF          string
+	HeaderDKIM         string
+	HeaderDMARC        string
+	AuthResultsTrusted bool
+
+	// Native verification results, filled by the authanalysis scanner when
+	// the raw message and a sending IP are available. Verified* hold
+	// pass/fail/softfail/neutral/none/temperror/permerror, DMARCPolicy the
+	// published policy (none/quarantine/reject) and ARCPass whether a
+	// structurally valid ARC chain is present (seals are not cryptographically
+	// verified - see scanners/authverify_arc.go).
+	VerifiedSPF   string
+	VerifiedDKIM  string
+	VerifiedDMARC string
+	DMARCPolicy   string
+	ARCPass       bool
+	SPFDomain     string // domain SPF was evaluated for
+	DKIMDomain    string // domain of the first valid DKIM signature
+
 	// Extracted content
 	TextBody    string
 	HTMLBody    string
 	URLs        []string // deduplicated, normalized
+	QRURLs      []string // URLs decoded specifically from image attachments
 	Attachments []Attachment
 	SenderIPs   []net.IP // public IP from the newest trustworthy Received boundary
 
@@ -98,25 +136,33 @@ func ParseMessage(raw []byte, ref connectors.MessageRef, maxAttachmentBytes int6
 		return nil, err
 	}
 	mr, err := mail.CreateReader(bytes.NewReader(raw))
-	if err != nil {
+	if err != nil && !message.IsUnknownCharset(err) && !message.IsUnknownEncoding(err) {
 		return nil, err
 	}
 
 	h := mr.Header
 	email := &Email{
-		Ref:         ref,
-		Raw:         raw,
-		AccountName: ref.AccountName,
-		IMAPUID:     ref.LegacyUID,
-		IMAPMailbox: ref.FolderID,
-		SizeBytes:   int64(len(raw)),
+		Ref:           ref,
+		Raw:           raw,
+		AccountName:   ref.AccountName,
+		IMAPUID:       ref.LegacyUID,
+		IMAPMailbox:   ref.FolderID,
+		SizeBytes:     int64(len(raw)),
+		HadMIMEErrors: err != nil,
 	}
 
 	email.MessageID, _ = h.MessageID()
 	email.Subject, _ = h.Subject()
 	if from, err := h.AddressList("From"); err == nil && len(from) > 0 {
 		email.From = from[0].String()
+		email.FromAddress = strings.ToLower(strings.TrimSpace(from[0].Address))
+		email.FromDisplayName = strings.TrimSpace(from[0].Name)
 	}
+	if replyTo, err := h.AddressList("Reply-To"); err == nil && len(replyTo) > 0 {
+		email.ReplyTo = strings.ToLower(strings.TrimSpace(replyTo[0].Address))
+	}
+	email.InReplyTo = firstHeaderValue(h, "In-Reply-To")
+	email.References = firstHeaderValue(h, "References")
 	if to, err := h.AddressList("To"); err == nil {
 		addrs := make([]string, len(to))
 		for i, a := range to {
@@ -128,9 +174,17 @@ func ParseMessage(raw []byte, ref connectors.MessageRef, maxAttachmentBytes int6
 		email.Date = date
 	}
 
-	email.SPFResult = extractAuthResult(h, "spf", trustedAuthservID)
-	email.DKIMResult = extractAuthResult(h, "dkim", trustedAuthservID)
-	email.DMARCResult = extractAuthResult(h, "dmarc", trustedAuthservID)
+	email.HeaderSPF, email.HeaderDKIM, email.HeaderDMARC, email.AuthResultsTrusted =
+		extractAuthResults(h, trustedAuthservID)
+	// SPFResult/DKIMResult/DMARCResult are the values the rest of the system
+	// treats as authentication. They are only populated from a header whose
+	// authserv-id we trust; otherwise they stay "none" until native
+	// verification (authanalysis) fills Verified*.
+	if email.AuthResultsTrusted {
+		email.SPFResult, email.DKIMResult, email.DMARCResult = email.HeaderSPF, email.HeaderDKIM, email.HeaderDMARC
+	} else {
+		email.SPFResult, email.DKIMResult, email.DMARCResult = "none", "none", "none"
+	}
 
 	// Extract the first public hop from newest Received headers to avoid trusting forged older headers
 	var receivedHeaders []string
@@ -152,9 +206,17 @@ func ParseMessage(raw []byte, ref connectors.MessageRef, maxAttachmentBytes int6
 			break
 		}
 		if err != nil {
-			slog.Debug("MIME part error — skipping part", "message", ref.SafeLogID(), "err", err)
 			email.HadMIMEErrors = true
-			continue
+			if part == nil {
+				// go-message keeps the failed multipart reader in place, so
+				// retrying the same reader would loop forever on truncated or
+				// malformed MIME input. Treat the error as terminal.
+				slog.Debug("MIME part error — stopping parse", "message", ref.SafeLogID(), "err", err)
+				break
+			}
+			// Unknown charset/encoding: go-message returns a usable part
+			// alongside the error, so read its body instead of dropping it.
+			slog.Debug("MIME part error — reading usable part", "message", ref.SafeLogID(), "err", err)
 		}
 
 		switch ph := part.Header.(type) {
@@ -200,6 +262,7 @@ func ParseMessage(raw []byte, ref connectors.MessageRef, maxAttachmentBytes int6
 
 	email.URLs = extractURLs(email.TextBody, email.HTMLBody)
 	if qrURLs := extractQRURLs(email.Attachments); len(qrURLs) > 0 {
+		email.QRURLs = append(email.QRURLs, qrURLs...)
 		seen := make(map[string]bool, len(email.URLs))
 		for _, u := range email.URLs {
 			seen[u] = true
@@ -214,6 +277,14 @@ func ParseMessage(raw []byte, ref connectors.MessageRef, maxAttachmentBytes int6
 	return email, nil
 }
 
+func firstHeaderValue(h mail.Header, key string) string {
+	fields := h.FieldsByKey(key)
+	if fields.Next() {
+		return strings.TrimSpace(fields.Value())
+	}
+	return ""
+}
+
 func buildAttachment(h *mail.AttachmentHeader, body io.Reader, maxBytes int64) *Attachment {
 	filename, _ := h.Filename()
 	if filename == "" {
@@ -224,7 +295,7 @@ func buildAttachment(h *mail.AttachmentHeader, body io.Reader, maxBytes int64) *
 		}
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(body, maxBytes))
+	raw, truncated, err := readAttachmentBody(body, maxBytes)
 	if err != nil {
 		return nil
 	}
@@ -237,16 +308,52 @@ func buildAttachment(h *mail.AttachmentHeader, body io.Reader, maxBytes int64) *
 		ContentType: util.SafeContentType(ct),
 		Extension:   ext,
 		SizeBytes:   int64(len(raw)),
-		SHA256:      util.SHA256Hex(raw),
 		IsDangerous: util.DangerousExtension(filename) || util.IsExecutable(ct),
+		Truncated:   truncated,
 		Raw:         raw,
+	}
+	if !truncated {
+		att.SHA256 = util.SHA256Hex(raw)
 	}
 	return att
 }
 
+// readAttachmentBody reads at most maxBytes from r. A non-zero maxBytes caps
+// the read; it returns truncated=true when the body is longer than the budget
+// (detected by reading one byte past it). maxBytes <= 0 means unlimited.
+func readAttachmentBody(r io.Reader, maxBytes int64) (data []byte, truncated bool, err error) {
+	if maxBytes <= 0 {
+		data, err = io.ReadAll(r)
+		return data, false, err
+	}
+	data, err = io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(data)) > maxBytes {
+		return data[:maxBytes], true, nil
+	}
+	return data, false, nil
+}
+
 const maxURLsPerEmail = 100
 
-var urlRegex = regexp.MustCompile(`https?://[^\s"'<>()\[\]]+`)
+// urlRegex matches absolute http(s) URLs. The scheme is matched
+// case-insensitively because "HTTPS://" is a common extractor evasion.
+var urlRegex = regexp.MustCompile(`(?i)https?://[^\s"'<>()\[\]]+`)
+
+// protocolRelativeRegex matches "//host.tld/..." references in plain text. The
+// authority must look like a host so ordinary "//" separators are not treated
+// as URLs.
+var protocolRelativeRegex = regexp.MustCompile(`//[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?\.[a-zA-Z]{2,}(?::\d+)?(?:[/?#][^\s"'<>()\[\]]*)?`)
+
+// cssURLRegex matches url(...) references in inline styles and <style> blocks.
+var cssURLRegex = regexp.MustCompile(`(?i)url\(\s*(?:'([^']*)'|"([^"]*)"|([^'"()\s]+))\s*\)`)
+
+// htmlURIAttributes are the attributes that carry a single URL.
+var htmlURIAttributes = []string{
+	"href", "src", "action", "formaction", "poster", "background", "data",
+}
 
 func extractURLs(text, htmlBody string) []string {
 	seen := make(map[string]bool)
@@ -276,36 +383,159 @@ func extractURLs(text, htmlBody string) []string {
 		return true
 	}
 
-	// Plain text URLs
-	for _, u := range urlRegex.FindAllString(text, -1) {
-		if !addURL(u) {
-			slog.Debug("URL cap reached in plain text", "cap", maxURLsPerEmail)
+	// Plain text URLs. Iterate one match at a time so a hostile body with
+	// millions of matches is never materialised into a single slice.
+	eachRegexMatch(urlRegex, text, addURL)
+
+	// Protocol-relative references in plain text default to https. Skip the
+	// "//" that belongs to an already-matched absolute scheme.
+	consumed := 0
+	remaining := text
+	for len(remaining) > 0 {
+		loc := protocolRelativeRegex.FindStringIndex(remaining)
+		if loc == nil {
 			break
 		}
+		start := consumed + loc[0]
+		if start == 0 || text[start-1] != ':' {
+			if !addURL("https:" + remaining[loc[0]:loc[1]]) {
+				break
+			}
+		}
+		consumed += loc[1]
+		remaining = remaining[loc[1]:]
 	}
 
-	// HTML href/src attributes
+	// HTML attributes, srcset candidates and CSS url() references.
+	// Protocol-relative references inherit the document's scheme.
 	if len(urls) < maxURLsPerEmail {
 		if doc, err := goquery.NewDocumentFromReader(strings.NewReader(htmlBody)); err == nil {
+			scheme := htmlBaseScheme(doc)
+			addResolved := func(raw string) bool {
+				return addURL(resolveURLReference(raw, scheme))
+			}
 			capped := false
-			doc.Find("[href],[src],[action]").Each(func(_ int, s *goquery.Selection) {
+			doc.Find("[href],[src],[action],[formaction],[poster],[background],[data],[srcset],[style]").Each(func(_ int, s *goquery.Selection) {
 				if capped {
 					return
 				}
-				for _, attr := range []string{"href", "src", "action"} {
-					if val, exists := s.Attr(attr); exists && strings.HasPrefix(val, "http") {
-						if !addURL(val) {
-							slog.Debug("URL cap reached in HTML body", "cap", maxURLsPerEmail)
+				for _, attr := range htmlURIAttributes {
+					if val, exists := s.Attr(attr); exists {
+						if !addResolved(val) {
 							capped = true
 							return
 						}
 					}
 				}
+				if val, exists := s.Attr("srcset"); exists {
+					if !addSrcsetURLs(val, addResolved) {
+						capped = true
+						return
+					}
+				}
+				if val, exists := s.Attr("style"); exists {
+					if !addCSSURLs(val, addResolved) {
+						capped = true
+						return
+					}
+				}
 			})
+			doc.Find("style").Each(func(_ int, s *goquery.Selection) {
+				if capped {
+					return
+				}
+				if !addCSSURLs(s.Text(), addResolved) {
+					capped = true
+				}
+			})
+			if capped {
+				slog.Debug("URL cap reached in HTML body", "cap", maxURLsPerEmail)
+			}
 		}
 	}
 
 	return urls
+}
+
+// eachRegexMatch calls fn for each match in s without materialising the full
+// match slice. It stops as soon as fn returns false.
+func eachRegexMatch(re *regexp.Regexp, s string, fn func(string) bool) {
+	for len(s) > 0 {
+		loc := re.FindStringIndex(s)
+		if loc == nil {
+			return
+		}
+		if !fn(s[loc[0]:loc[1]]) {
+			return
+		}
+		s = s[loc[1]:]
+	}
+}
+
+// resolveURLReference returns an absolute http(s) URL for raw, or "" when raw
+// is a relative reference that cannot be attributed to a host. Protocol-
+// relative references ("//host/path") are resolved against scheme.
+func resolveURLReference(raw, scheme string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if strings.HasPrefix(raw, "//") {
+		if scheme == "" {
+			scheme = "https"
+		}
+		return scheme + ":" + raw
+	}
+	if strings.Contains(raw, "://") {
+		return raw
+	}
+	return ""
+}
+
+// htmlBaseScheme returns the scheme protocol-relative references should use:
+// the first <base href> scheme when present, otherwise https.
+func htmlBaseScheme(doc *goquery.Document) string {
+	if href, ok := doc.Find("base[href]").First().Attr("href"); ok {
+		if u, err := url.Parse(strings.TrimSpace(href)); err == nil && u.Scheme != "" {
+			return strings.ToLower(u.Scheme)
+		}
+	}
+	return "https"
+}
+
+// addSrcsetURLs extracts each candidate URL from a srcset attribute
+// ("a.png 1x, b.png 2x"); descriptors are discarded.
+func addSrcsetURLs(srcset string, add func(string) bool) bool {
+	for _, candidate := range strings.Split(srcset, ",") {
+		fields := strings.Fields(candidate)
+		if len(fields) == 0 {
+			continue
+		}
+		if !add(fields[0]) {
+			return false
+		}
+	}
+	return true
+}
+
+// addCSSURLs extracts url(...) references from a CSS snippet.
+func addCSSURLs(css string, add func(string) bool) bool {
+	ok := true
+	eachRegexMatch(cssURLRegex, css, func(match string) bool {
+		sub := cssURLRegex.FindStringSubmatch(match)
+		for i := 1; i < len(sub); i++ {
+			if sub[i] == "" {
+				continue
+			}
+			if !add(sub[i]) {
+				ok = false
+				return false
+			}
+			break
+		}
+		return true
+	})
+	return ok
 }
 
 const qrMaxImageBytes = 2 * 1024 * 1024 // 2 MB
@@ -423,40 +653,49 @@ func normalizeURL(rawURL string) string {
 	return base + "?" + strings.Join(parts, "&")
 }
 
-// extractAuthResult finds the result keyword for the given mechanism (spf/dkim/dmarc)
-// from an Authentication-Results header. If trustedAuthservID is non-empty, only
-// headers whose authserv-id matches are considered; others are ignored to prevent
-// clients from injecting forged authentication results.
-func extractAuthResult(h mail.Header, mechanism, trustedAuthservID string) string {
+// extractAuthResults parses the FIRST Authentication-Results header (RFC 8601
+// §5: a receiver must remove existing copies before adding its own, so only
+// the first can be authoritative). The results are trusted only when the
+// header's authserv-id matches trustedAuthservID; with no configured id every
+// header is untrusted, because anyone can forge one.
+func extractAuthResults(h mail.Header, trustedAuthservID string) (spf, dkim, dmarc string, trusted bool) {
 	fields := h.FieldsByKey("Authentication-Results")
-	for fields.Next() {
-		ar := fields.Value()
-		if ar == "" {
+	if !fields.Next() {
+		return "none", "none", "none", false
+	}
+	ar := fields.Value()
+	trusted = trustedAuthservID != "" && strings.EqualFold(authservID(ar), trustedAuthservID)
+	return authResultValue(ar, "spf"), authResultValue(ar, "dkim"), authResultValue(ar, "dmarc"), trusted
+}
+
+// authservID returns the authentication service identifier: the first token of
+// the header, before any version number, whitespace or semicolon.
+func authservID(header string) string {
+	header = strings.TrimSpace(header)
+	if i := strings.IndexAny(header, " \t;"); i >= 0 {
+		return header[:i]
+	}
+	return header
+}
+
+// authResultValue returns the result keyword for mechanism (spf/dkim/dmarc)
+// from one Authentication-Results header, or "none" when it is absent. Only
+// clauses beginning with "mechanism=" are considered so properties such as
+// "smtp.mailfrom=" or "header.d=" cannot be mistaken for a mechanism.
+func authResultValue(header, mechanism string) string {
+	for _, clause := range strings.Split(header, ";") {
+		clause = strings.TrimSpace(clause)
+		if len(clause) < len(mechanism)+1 || !strings.EqualFold(clause[:len(mechanism)], mechanism) || clause[len(mechanism)] != '=' {
 			continue
 		}
-		// Check authserv-id: it is the first token before whitespace or semicolon.
-		if trustedAuthservID != "" {
-			firstToken := strings.FieldsFunc(ar, func(r rune) bool {
-				return r == ' ' || r == '\t' || r == ';'
-			})
-			if len(firstToken) == 0 {
-				continue
-			}
-			if !strings.EqualFold(firstToken[0], trustedAuthservID) {
-				continue
-			}
+		value := strings.TrimSpace(clause[len(mechanism)+1:])
+		if i := strings.IndexAny(value, " \t\r\n("); i >= 0 {
+			value = value[:i]
 		}
-		lower := strings.ToLower(ar)
-		idx := strings.Index(lower, mechanism+"=")
-		if idx < 0 {
-			continue
+		if value == "" {
+			return "none"
 		}
-		rest := ar[idx+len(mechanism)+1:]
-		end := strings.IndexAny(rest, " \t\r\n;")
-		if end < 0 {
-			return strings.ToLower(strings.TrimSpace(rest))
-		}
-		return strings.ToLower(strings.TrimSpace(rest[:end]))
+		return strings.ToLower(value)
 	}
 	return "none"
 }
