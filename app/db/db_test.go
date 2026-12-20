@@ -590,6 +590,7 @@ func TestDB_ScanSearchIndexes(t *testing.T) {
 		{"idx_scans_from", []string{"from"}},
 		{"idx_scans_to", []string{"to"}},
 		{"idx_scans_origin_account_uid", []string{"origin_account_uid"}},
+		{"idx_scan_org_message", []string{"organization_id", "message_id"}},
 		{"idx_scan_verdict_created", []string{"verdict", "created_at"}},
 	}
 	for _, want := range wants {

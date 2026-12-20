@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapclient"
 	"github.com/izm1chael/mailhook/config"
 )
@@ -26,12 +27,19 @@ import (
 //   - auth: xoauth2 (Exchange Online/Microsoft 365, Gmail) using a static
 //     access token or a token command.
 func dialAccount(ctx context.Context, account config.AccountConfig, opts *imapclient.Options) (*imapclient.Client, error) {
+	c, _, err := dialAccountConn(ctx, account, opts)
+	return c, err
+}
+
+// dialAccountConn is dialAccount but also returns the underlying net.Conn, so
+// pooled connections can set and clear per-command deadlines.
+func dialAccountConn(ctx context.Context, account config.AccountConfig, opts *imapclient.Options) (*imapclient.Client, net.Conn, error) {
 	if opts == nil {
 		opts = &imapclient.Options{}
 	}
 	tlsCfg, err := accountTLSConfig(account)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	opts.TLSConfig = tlsCfg
 
@@ -39,7 +47,7 @@ func dialAccount(ctx context.Context, account config.AccountConfig, opts *imapcl
 	dialer := &net.Dialer{}
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return nil, fmt.Errorf("dial %s: %w", addr, err)
+		return nil, nil, fmt.Errorf("dial %s: %w", addr, err)
 	}
 	// Propagate the caller's deadline to every read/write on the connection
 	// (dial, TLS handshake, authentication and later commands).
@@ -52,22 +60,41 @@ func dialAccount(ctx context.Context, account config.AccountConfig, opts *imapcl
 		c, err = imapclient.NewStartTLS(conn, opts)
 		if err != nil {
 			conn.Close() //nolint:errcheck
-			return nil, fmt.Errorf("starttls %s: %w", addr, err)
+			return nil, nil, fmt.Errorf("starttls %s: %w", addr, err)
 		}
 	} else {
 		tlsConn := tls.Client(conn, tlsCfg)
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			conn.Close() //nolint:errcheck
-			return nil, fmt.Errorf("tls handshake %s: %w", addr, err)
+			return nil, nil, fmt.Errorf("tls handshake %s: %w", addr, err)
 		}
 		c = imapclient.New(tlsConn, opts)
 	}
 
 	if err := loginAccount(ctx, c, account); err != nil {
 		c.Close() //nolint:errcheck
-		return nil, err
+		return nil, nil, err
 	}
-	return c, nil
+	identifyClient(c)
+	return c, conn, nil
+}
+
+// identifyClient announces MailHook to the server (RFC 2971 ID) and enables
+// UTF-8 mailbox names (RFC 6855) when advertised. Both are best-effort: if the
+// server rejects them the connection keeps working, with go-imap falling back
+// to mUTF-7 mailbox names.
+func identifyClient(c *imapclient.Client) {
+	if c.Caps().Has(imap.CapID) {
+		// Gmail recommends ID and uses it to label sessions; a rejection is
+		// never a reason to drop an otherwise healthy connection.
+		_, _ = c.ID(&imap.IDData{Name: "MailHook", Vendor: "MailHook"}).Wait()
+	}
+	if c.Caps().Has(imap.CapUTF8Accept) && (c.Caps().Has(imap.CapEnable) || c.Caps().Has(imap.CapIMAP4rev2)) {
+		// ENABLE is only attempted when the server advertises it; without it
+		// mailbox names stay mUTF-7 encoded, which every IMAP4rev1 server
+		// understands.
+		_, _ = c.Enable(imap.CapUTF8Accept).Wait()
+	}
 }
 
 // accountTLSConfig builds the TLS configuration for an account, including an

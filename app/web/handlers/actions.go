@@ -29,14 +29,30 @@ const (
 	AuditActionLearnHam   = db.StatusLearnedHam
 	AuditActionLearnSpam  = db.StatusLearnedSpam
 	AuditActionRescan     = db.ActionRescan
+
+	// Actions written by the pipeline, sandbox and raw-EML handlers. They have
+	// no shared constant of their own outside their packages.
+	AuditActionSandboxReplay    = "SANDBOX_REPLAY"     // mirrors sandbox.AuditActionReplay
+	AuditActionSandboxQuarant   = "SANDBOX_QUARANTINE" // mirrors sandbox.AuditActionQuarantine
+	AuditActionProviderFail     = "PROVIDER_FAIL"
+	AuditActionQuarantineDesync = "QUAR_DESYNC"
+	AuditActionPass             = "PASS"
 )
 
-// auditActionOptions lists every action the audit page can filter on.
+// auditActionOptions lists every action the audit page can filter on. The
+// vocabulary spans the scan lifecycle status aliases, pipeline decisions,
+// sandbox escalation, allowlist changes and raw-content access.
 func auditActionOptions() []string {
 	return []string{
 		AuditActionQuarantine, AuditActionRelease, AuditActionDelete,
 		AuditActionLearnHam, AuditActionLearnSpam, AuditActionRescan,
 		AuditActionEMLDownload, AuditActionEMLPreview,
+		AuditActionSandboxReplay, AuditActionSandboxQuarant, AuditActionProviderFail,
+		AuditActionQuarantineDesync, AuditActionPass,
+		db.ActionQuarantine, db.ActionBackfill, db.ActionRelease,
+		db.ActionDelete, db.ActionLearnHam, db.ActionLearnSpam,
+		db.ActionWhitelist, db.ActionBlocklist, db.ActionRetroQuarantine,
+		db.ActionSandboxMalicious,
 	}
 }
 

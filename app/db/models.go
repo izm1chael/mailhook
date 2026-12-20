@@ -17,7 +17,7 @@ type Scan struct {
 
 	// Provider-neutral ownership and identity. The legacy IMAP fields remain
 	// populated for existing deployments and compatibility with older reports.
-	OrganizationID    uint   `gorm:"index"`
+	OrganizationID    uint   `gorm:"index;index:idx_scan_org_message,priority:1"`
 	ConnectorID       uint   `gorm:"index"`
 	MailboxID         uint   `gorm:"index"`
 	Provider          string `gorm:"index;not null;default:imap"`
@@ -42,7 +42,7 @@ type Scan struct {
 	OriginProviderMessageID string
 
 	// Message identity
-	MessageID string `gorm:"index"`
+	MessageID string `gorm:"index;index:idx_scan_org_message,priority:2"`
 	Subject   string `gorm:"index"`
 	From      string `gorm:"index"`
 	To        string `gorm:"index"` // comma-separated if multiple
@@ -121,6 +121,10 @@ type Scan struct {
 	PolicyMode       string
 	PolicyDecision   string
 	PolicyMatches    datatypes.JSON // []PolicyMatch
+
+	// DMARCReportCount is the number of DMARC aggregate reports ingested from
+	// this message's attachments. It is independent of the message verdict.
+	DMARCReportCount int
 
 	// Lifecycle
 	Status     string `gorm:"index"` // INBOX | QUARANTINED | RELEASED | DELETED | LEARNED_HAM | LEARNED_SPAM
@@ -340,38 +344,49 @@ type AuditLog struct {
 
 // Whitelist entries cause matching emails to bypass or scan-and-release.
 // Entry is a full address (user@domain.com) or domain prefix (@domain.com).
+// Entries belong to one organization; the same entry may exist in another
+// organization with a different policy. OrganizationID 0 is the legacy
+// single-tenant owner used by pre-enterprise rows and deployments without an
+// organization.
 type Whitelist struct {
-	ID          uint   `gorm:"primaryKey"`
-	Entry       string `gorm:"uniqueIndex;not null"`
-	EntryType   string `gorm:"not null"` // "address" | "domain"
-	BypassScan  bool   // true = skip all scanning; false = scan but force INBOX
-	AddedAt     time.Time
-	AddedReason string
+	ID             uint   `gorm:"primaryKey"`
+	OrganizationID uint   `gorm:"uniqueIndex:idx_org_whitelist_entry,priority:1;index;not null;default:0"`
+	Entry          string `gorm:"uniqueIndex:idx_org_whitelist_entry,priority:2;not null"`
+	EntryType      string `gorm:"not null"` // "address" | "domain"
+	BypassScan     bool   // true = skip all scanning; false = scan but force INBOX
+	AddedAt        time.Time
+	AddedReason    string
 }
 
 // Blocklist entries trigger immediate quarantine without scanning.
-// Entry is a full address or domain prefix.
+// Entry is a full address or domain prefix. Like Whitelist, entries are owned
+// by one organization (0 = legacy single-tenant).
 type Blocklist struct {
-	ID          uint   `gorm:"primaryKey"`
-	Entry       string `gorm:"uniqueIndex;not null"`
-	EntryType   string `gorm:"not null"` // "address" | "domain"
-	AddedAt     time.Time
-	AddedReason string
+	ID             uint   `gorm:"primaryKey"`
+	OrganizationID uint   `gorm:"uniqueIndex:idx_org_blocklist_entry,priority:1;index;not null;default:0"`
+	Entry          string `gorm:"uniqueIndex:idx_org_blocklist_entry,priority:2;not null"`
+	EntryType      string `gorm:"not null"` // "address" | "domain"
+	AddedAt        time.Time
+	AddedReason    string
 }
 
-// DailyStat aggregates per-day verdict counts for the stats page and health endpoint.
+// DailyStat aggregates per-day verdict counts per organization for the stats
+// page and health endpoint. The composite primary key (organization_id, date)
+// gives each organization its own row per day; the key's leading column also
+// serves organization-scoped lookups.
 type DailyStat struct {
-	Date        string `gorm:"primaryKey"` // YYYY-MM-DD
-	Total       int
-	Clean       int
-	Spam        int
-	Phish       int
-	Malware     int
-	Suspicious  int
-	Released    int
-	Deleted     int
-	LearnedHam  int
-	LearnedSpam int
+	OrganizationID uint   `gorm:"primaryKey;autoIncrement:false"`
+	Date           string `gorm:"primaryKey"` // YYYY-MM-DD
+	Total          int
+	Clean          int
+	Spam           int
+	Phish          int
+	Malware        int
+	Suspicious     int
+	Released       int
+	Deleted        int
+	LearnedHam     int
+	LearnedSpam    int
 }
 
 // Account stores IMAP account configuration. Accounts from config.yaml are upserted
@@ -591,7 +606,9 @@ type User struct {
 }
 
 // EnterpriseAuditLog records administrative and connector operations that are
-// not tied to one scan. Details must contain redacted JSON only.
+// not tied to one scan. Details must contain redacted JSON only. Like AuditLog
+// it is append-only (SQLite triggers) and hash-chained per organization:
+// EntryHash = HMAC-SHA256(canonical row fields || PrevHash).
 type EnterpriseAuditLog struct {
 	ID             uint   `gorm:"primaryKey"`
 	OrganizationID uint   `gorm:"index"`
@@ -603,6 +620,8 @@ type EnterpriseAuditLog struct {
 	IPAddress      string
 	UserAgent      string
 	Details        datatypes.JSON
+	PrevHash       string    `gorm:"not null;default:''"`
+	EntryHash      string    `gorm:"index;not null;default:''"`
 	CreatedAt      time.Time `gorm:"index"`
 }
 
@@ -734,3 +753,53 @@ const (
 	StatusLearnedHam  = "LEARNED_HAM"
 	StatusLearnedSpam = "LEARNED_SPAM"
 )
+
+// DMARCAggregateReport is one DMARC aggregate (RUA) report parsed from an
+// email attachment. The unique identity includes the receiving organization
+// so two tenants that receive the same report both keep a copy, while a
+// re-delivered report is stored once. Records holds the per-source-IP rows.
+type DMARCAggregateReport struct {
+	ID        uint `gorm:"primaryKey"`
+	CreatedAt time.Time
+	UpdatedAt time.Time
+
+	OrganizationID uint      `gorm:"uniqueIndex:idx_dmarc_report_identity,priority:1;index;not null"`
+	ReportID       string    `gorm:"uniqueIndex:idx_dmarc_report_identity,priority:2;not null"`
+	OrgName        string    `gorm:"index"`
+	Domain         string    `gorm:"uniqueIndex:idx_dmarc_report_identity,priority:3;index:idx_dmarc_report_domain_date,priority:1;not null"`
+	DateBegin      time.Time `gorm:"uniqueIndex:idx_dmarc_report_identity,priority:4;index:idx_dmarc_report_domain_date,priority:2;index"`
+	DateEnd        time.Time
+
+	// Published policy (policy_published).
+	Policy          string // p
+	SubdomainPolicy string // sp
+	NP              string // np
+	ADKIM           string
+	ASPF            string
+	FO              string
+	Pct             int
+
+	// Source is where the report was ingested from (attachment filename);
+	// ReporterEmail is report_metadata/email.
+	Source        string
+	ReporterEmail string
+
+	Records []DMARCRecord `gorm:"foreignKey:ReportID;constraint:OnDelete:CASCADE"`
+}
+
+// DMARCRecord is one <record> row of a DMARCAggregateReport: the messages seen
+// from one source IP with their DMARC-evaluated results.
+type DMARCRecord struct {
+	ID       uint `gorm:"primaryKey"`
+	ReportID uint `gorm:"index;not null"` // FK to dmarc_aggregate_reports.id
+
+	SourceIP      string `gorm:"index;not null"`
+	Count         int64  `gorm:"not null"`
+	Disposition   string // none | quarantine | reject
+	DKIMResult    string // policy_evaluated/dkim
+	SPFResult     string // policy_evaluated/spf
+	HeaderFrom    string `gorm:"index"`
+	EnvelopeFrom  string
+	ReasonType    string
+	ReasonComment string
+}

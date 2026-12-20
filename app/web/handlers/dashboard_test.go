@@ -34,6 +34,28 @@ func TestAuditActionVocabularyCoversScanLifecycle(t *testing.T) {
 	}
 }
 
+func TestAuditActionOptionsCoverEveryAuditAction(t *testing.T) {
+	want := []string{
+		AuditActionEMLDownload, AuditActionEMLPreview, AuditActionSandboxReplay,
+		AuditActionProviderFail, AuditActionQuarantineDesync, AuditActionPass,
+		db.ActionQuarantine, db.ActionBackfill, db.ActionRelease, db.ActionDelete,
+		db.ActionLearnHam, db.ActionLearnSpam, db.ActionWhitelist,
+		db.ActionBlocklist, db.ActionRetroQuarantine, db.ActionSandboxMalicious,
+	}
+	options := map[string]bool{}
+	for _, action := range auditActionOptions() {
+		if options[action] {
+			t.Errorf("duplicate audit action option %q", action)
+		}
+		options[action] = true
+	}
+	for _, action := range want {
+		if !options[action] {
+			t.Errorf("audit action %q is missing from the filter options", action)
+		}
+	}
+}
+
 func TestGetAuditLogFiltersAndLinksScan(t *testing.T) {
 	if err := web.InitTemplates(); err != nil {
 		t.Fatalf("init templates: %v", err)

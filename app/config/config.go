@@ -97,6 +97,14 @@ type Config struct {
 	// abuse.ch has required an Auth-Key for all exports since 21 Oct 2026.
 	AbuseCHAuthKey string
 
+	// MISPFeeds is the raw MAILHOOK_MISP_FEEDS specification:
+	// "name|url[|format[|valueColumn[|commentColumn]]]" entries separated by
+	// newlines or ';'. It is parsed in main so a malformed entry can be logged
+	// and skipped without failing startup. MISPAPIKey is sent verbatim in the
+	// Authorization header of every MISP feed request.
+	MISPFeeds  string
+	MISPAPIKey string
+
 	// Verdict thresholds
 	SpamScore   float64
 	RejectScore float64
@@ -147,6 +155,11 @@ type Config struct {
 	// Limits
 	MaxEmailSizeMB int // total attachment bytes per email before truncation (0 = unlimited)
 
+	// DMARC aggregate-report (RUA) ingestion. Reports arrive as XML, gzip or
+	// zip attachments; MaxReportBytes caps the decompressed report size.
+	DMARCIngestEnabled  bool
+	DMARCMaxReportBytes int64
+
 	// Logging
 	LogLevel  string
 	LogFormat string
@@ -174,6 +187,12 @@ type Config struct {
 
 	// Hidden Text / ZeroFont Detection
 	HiddenTextEnabled bool
+
+	// URL lexical heuristics and header anomaly analysis (both local-only,
+	// no network I/O). Disabling them removes the urllexical and
+	// headeranomaly scanners' signals from the verdict.
+	URLHeuristicsEnabled bool
+	HeaderAnomalyEnabled bool
 
 	// ONNX AI scanner (only active with -tags ai)
 	ONNXModelsDir     string
@@ -211,6 +230,14 @@ type Config struct {
 	// Enterprise identity and detection tuning.
 	ProtectedDomains []string // domains attackers may impersonate
 	VIPIdentities    []string // "Display Name <address>" or "Display Name=@domain"
+
+	// Business email compromise (BEC) detection. BECThreadLookup enables
+	// bounded local-history lookups for thread relationship checks;
+	// BECScoreThreshold is the body/thread score at which the scanner reports
+	// suspicious instead of clean.
+	BECEnabled        bool
+	BECThreadLookup   bool
+	BECScoreThreshold float64
 
 	// Email authentication
 	// TrustedAuthservID is the authserv-id whose Authentication-Results headers
@@ -356,6 +383,15 @@ func Load() (*Config, error) {
 	if cfg.RejectScore, parseErr = getEnvFloat("MAILHOOK_REJECT_SCORE", 15.0); parseErr != nil {
 		return nil, parseErr
 	}
+	if cfg.BECEnabled, parseErr = getEnvBool("MAILHOOK_BEC_ENABLED", true); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.BECThreadLookup, parseErr = getEnvBool("MAILHOOK_BEC_THREAD_LOOKUP", true); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.BECScoreThreshold, parseErr = getEnvFloat("MAILHOOK_BEC_SCORE_THRESHOLD", 20); parseErr != nil {
+		return nil, parseErr
+	}
 	if cfg.RetentionDays, parseErr = getEnvInt("MAILHOOK_RETENTION_DAYS", 30); parseErr != nil {
 		return nil, parseErr
 	}
@@ -391,6 +427,12 @@ func Load() (*Config, error) {
 		return nil, parseErr
 	}
 	if cfg.MaxEmailSizeMB, parseErr = getEnvInt("MAILHOOK_MAX_EMAIL_SIZE_MB", 100); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.DMARCIngestEnabled, parseErr = getEnvBool("MAILHOOK_DMARC_INGEST_ENABLED", true); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.DMARCMaxReportBytes, parseErr = getEnvInt64("MAILHOOK_DMARC_MAX_REPORT_BYTES", 10<<20); parseErr != nil {
 		return nil, parseErr
 	}
 	if cfg.InsecureCookies, parseErr = getEnvBool("MAILHOOK_INSECURE_COOKIES", false); parseErr != nil {
@@ -460,6 +502,12 @@ func Load() (*Config, error) {
 	if cfg.HiddenTextEnabled, parseErr = getEnvBool("MAILHOOK_HIDDEN_TEXT_ENABLED", true); parseErr != nil {
 		return nil, parseErr
 	}
+	if cfg.URLHeuristicsEnabled, parseErr = getEnvBool("MAILHOOK_URL_HEURISTICS_ENABLED", true); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.HeaderAnomalyEnabled, parseErr = getEnvBool("MAILHOOK_HEADER_ANOMALY_ENABLED", true); parseErr != nil {
+		return nil, parseErr
+	}
 
 	// DNSBL zones are opt-in: the free Spamhaus/SURBL tiers are non-commercial,
 	// so enabling them by default would silently put commercial deployments in
@@ -480,6 +528,10 @@ func Load() (*Config, error) {
 	if cfg.SafeBrowsingTimeout, parseErr = getEnvDuration("MAILHOOK_SAFEBROWSING_TIMEOUT", 5*time.Second); parseErr != nil {
 		return nil, parseErr
 	}
+	// Optional MISP/CSV feeds. Parsing happens in main so an invalid spec is a
+	// warning that skips the feeds, never a startup failure.
+	cfg.MISPFeeds = getEnv("MAILHOOK_MISP_FEEDS", "")
+	cfg.MISPAPIKey = getEnv("MAILHOOK_MISP_API_KEY", "")
 
 	cfg.SandboxURL = strings.TrimRight(strings.TrimSpace(getEnv("MAILHOOK_SANDBOX_URL", "")), "/")
 	cfg.SandboxAPIKey = getEnv("MAILHOOK_SANDBOX_API_KEY", "")
@@ -688,6 +740,9 @@ func (c *Config) validate() error {
 		return fmt.Errorf("MAILHOOK_SPAM_SCORE (%.1f) must be less than MAILHOOK_REJECT_SCORE (%.1f)",
 			c.SpamScore, c.RejectScore)
 	}
+	if c.BECScoreThreshold <= 0 || c.BECScoreThreshold > 100 {
+		return fmt.Errorf("MAILHOOK_BEC_SCORE_THRESHOLD must be greater than zero and at most 100")
+	}
 
 	// A negative retention turns the purge cutoff into the future, which would
 	// delete every stored EML (including quarantined evidence) on the next run.
@@ -705,6 +760,12 @@ func (c *Config) validate() error {
 	}
 	if c.MaxConcurrentNotifications < 1 {
 		return fmt.Errorf("MAILHOOK_MAX_CONCURRENT_NOTIFICATIONS must be at least 1")
+	}
+
+	// DMARC ingestion is validated even when disabled so a bad size fails at
+	// startup instead of at the first report.
+	if c.DMARCMaxReportBytes <= 0 {
+		return fmt.Errorf("MAILHOOK_DMARC_MAX_REPORT_BYTES must be greater than zero")
 	}
 
 	if c.DNSBLTimeout <= 0 {

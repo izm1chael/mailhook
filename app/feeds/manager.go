@@ -45,6 +45,7 @@ type Manager struct {
 	maxStaleness   time.Duration
 	cacheDir       string
 	feeds          []feed
+	extraFeeds     []feed // generic MISP/CSV feeds added with SetExtraFeeds
 	hashFeeds      []hashFeed
 	gdb            *db.DB
 	log            *slog.Logger
@@ -117,6 +118,33 @@ func (m *Manager) SetAbuseCHAuthKey(key string) {
 	m.mu.Unlock()
 }
 
+// SetExtraFeeds replaces the additional generic (MISP/CSV) feeds fetched on
+// each refresh. Definitions with an empty name or URL, a duplicate name, or a
+// name that collides with an existing feed are ignored. It is safe to call
+// while a refresh is running.
+func (m *Manager) SetExtraFeeds(defs []FeedDefinition) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	taken := make(map[string]struct{}, len(m.feeds)+len(defs))
+	for _, f := range m.feeds {
+		taken[f.Name()] = struct{}{}
+	}
+	extra := make([]feed, 0, len(defs))
+	for _, def := range defs {
+		def.Name = strings.TrimSpace(def.Name)
+		if def.Name == "" || strings.TrimSpace(def.URL) == "" {
+			continue
+		}
+		if _, ok := taken[def.Name]; ok {
+			continue
+		}
+		taken[def.Name] = struct{}{}
+		extra = append(extra, mispFeed{def: def})
+	}
+	m.extraFeeds = extra
+}
+
 // SetMaxStaleness configures how old a feed's last successful refresh may be
 // before Refresh logs a staleness warning. Non-positive values restore the default.
 func (m *Manager) SetMaxStaleness(d time.Duration) {
@@ -152,9 +180,12 @@ func (m *Manager) Refresh(ctx context.Context) {
 	m.mu.RLock()
 	prevFeedURLs := m.feedURLs
 	prevFeedPrefixes := m.feedPrefixes
+	feeds := make([]feed, 0, len(m.feeds)+len(m.extraFeeds))
+	feeds = append(feeds, m.feeds...)
+	feeds = append(feeds, m.extraFeeds...)
 	m.mu.RUnlock()
 
-	for _, f := range m.feeds {
+	for _, f := range feeds {
 		urls, err := f.Fetch(ctx, m.cacheDir)
 		if err != nil {
 			m.recordFeedError(f.Name(), err)
@@ -397,7 +428,11 @@ func (m *Manager) LookupURLExact(rawURL string) (feed, threatType string, ok boo
 	}
 	for feedName, urls := range m.feedURLs {
 		if _, matched := urls[key]; matched {
-			return feedName, feedTypes[feedName], true
+			threatType := feedTypes[feedName]
+			if threatType == "" {
+				threatType = "malware" // generic feeds (MISP/CSV) have no built-in type
+			}
+			return feedName, threatType, true
 		}
 	}
 	return "", "", false
@@ -424,17 +459,21 @@ func (m *Manager) LookupURL(rawURL string) (feed, threatType string, ok bool) {
 		"threatfox": "malware",
 	}
 	for feedName, urls := range m.feedURLs {
+		threatType := feedTypes[feedName]
+		if threatType == "" {
+			threatType = "malware" // generic feeds (MISP/CSV) have no built-in type
+		}
 		if _, matched := urls[key]; matched {
-			return feedName, feedTypes[feedName], true
+			return feedName, threatType, true
 		}
 		if prefix != "" {
 			if _, matched := m.feedPrefixes[feedName][prefix]; matched {
-				return feedName, feedTypes[feedName], true
+				return feedName, threatType, true
 			}
 		}
 		if host != "" {
 			if _, matched := urls[host]; matched {
-				return feedName, feedTypes[feedName], true
+				return feedName, threatType, true
 			}
 		}
 	}

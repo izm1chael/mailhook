@@ -6,6 +6,7 @@ import (
 	netmail "net/mail"
 	"strings"
 
+	enterprisePolicy "github.com/izm1chael/mailhook/policy"
 	"golang.org/x/net/publicsuffix"
 )
 
@@ -18,11 +19,14 @@ import (
 //   - ipreputation:     AbuseIPDB confidence, 0-100
 //   - identityrisk:     risk points, 0-100
 //   - authanalysis:     risk points, 0-100
+//   - bec:              risk points, 0-100
 //   - archiveinspect:   risk points, 0-100
 //   - onnx:             model probability, 0.0-1.0
 //   - htmlsmuggling:    heuristic weight, 0.0-1.0
 //   - hiddentextdetect: heuristic weight, 0.0-1.0
 //   - nrdcheck:         heuristic weight, 0.0-1.0
+//   - urllexical:       risk points, 0-100
+//   - headeranomaly:    risk points, 0-100
 //   - malwarebazaar:    1.0 on a match
 //
 // The enterprise policy engine consumes Finding.Score as 0-100 risk, so
@@ -88,6 +92,9 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 		identityRiskHit     bool
 		identityRiskScore   float64
 		identityRiskDetail  string
+		becHit              bool
+		becDetail           string
+		becSignals          []string
 		archiveRiskHit      bool
 		archiveRiskDetail   string
 		oleHit              bool
@@ -102,6 +109,12 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 		domainRepDetail     string
 		safeBrowsingHit     bool
 		safeBrowsingDetail  string
+		headerAnomalyHit    bool
+		headerAnomalyDetail string
+		headerAnomalyTokens []string
+		urlLexicalHit       bool
+		urlLexicalDetail    string
+		urlLexicalTokens    []string
 	)
 
 	for _, r := range results {
@@ -167,6 +180,12 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 				identityRiskScore = r.Score
 				identityRiskDetail = r.Detail
 			}
+		case "bec":
+			if r.Verdict == "suspicious" || r.Verdict == "malicious" {
+				becHit = true
+				becDetail = r.Detail
+				becSignals = enterprisePolicy.ParseSignalTypes(r.Matches)
+			}
 		case "archiveinspect":
 			if r.Verdict == "suspicious" || r.Verdict == "malicious" {
 				archiveRiskHit = true
@@ -198,6 +217,18 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 			if r.Verdict == "malicious" {
 				safeBrowsingHit = true
 				safeBrowsingDetail = r.Detail
+			}
+		case "headeranomaly":
+			if r.Verdict == "suspicious" || r.Verdict == "malicious" {
+				headerAnomalyHit = true
+				headerAnomalyDetail = r.Detail
+				headerAnomalyTokens = enterprisePolicy.ParseSignalTypes(r.Matches)
+			}
+		case "urllexical":
+			if r.Verdict == "suspicious" || r.Verdict == "malicious" {
+				urlLexicalHit = true
+				urlLexicalDetail = r.Detail
+				urlLexicalTokens = enterprisePolicy.ParseSignalTypes(r.Matches)
 			}
 		case "onnx":
 			if r.Verdict == "malicious" {
@@ -325,6 +356,9 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 	if authFailures > 0 {
 		suspiciousReasons = append(suspiciousReasons, fmt.Sprintf("sender authentication failed (%d/3)", authFailures))
 	}
+	if becHit {
+		suspiciousReasons = append(suspiciousReasons, "BEC: "+becDetail)
+	}
 	if domainRepHit {
 		suspiciousReasons = append(suspiciousReasons, fmt.Sprintf("domain blocklist: %s", domainRepDetail))
 	}
@@ -346,11 +380,28 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 	if hiddenTextHit {
 		suspiciousReasons = append(suspiciousReasons, fmt.Sprintf("hidden text/zero-font: %s", hiddenTextDetail))
 	}
+	if headerAnomalyHit {
+		suspiciousReasons = append(suspiciousReasons, "header anomaly: "+headerAnomalyDetail)
+	}
+	if urlLexicalHit {
+		suspiciousReasons = append(suspiciousReasons, "URL heuristics: "+urlLexicalDetail)
+	}
 	if pdfQRHit {
 		suspiciousReasons = append(suspiciousReasons, "QR code in PDF: "+pdfQRDetail)
 	}
 	if len(suspiciousReasons) >= 2 {
 		return decided("quarantine", "SUSPICIOUS", strings.Join(suspiciousReasons, "; "), 0.60, results)
+	}
+
+	// A single header/URL anomaly is never decisive on its own: it stays a
+	// flag below. Several independent anomalies from one heuristic scanner,
+	// or one anomaly plus an authentication failure, quarantine instead.
+	// Neither rule can ever delete.
+	if headerAnomalyHit && (authFailures > 0 || len(headerAnomalyTokens) >= 2) {
+		return decided("quarantine", "SUSPICIOUS", "header anomalies: "+headerAnomalyDetail, 0.62, results)
+	}
+	if urlLexicalHit && (authFailures > 0 || len(urlLexicalTokens) >= 2) {
+		return decided("quarantine", "SUSPICIOUS", "URL heuristics: "+urlLexicalDetail, 0.60, results)
 	}
 
 	// ── Fail-closed: critical scanner unavailable, errored, or timed out ────────
@@ -365,6 +416,16 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 				fmt.Sprintf("%s scan failed or timed out — manual review required", r.Scanner),
 				0.5, results)
 		}
+	}
+
+	// BEC: one weak indicator only flags the message. Two indicators, an
+	// authentication failure, or a payment-change request raise it to
+	// quarantine; a BEC signal alone never deletes.
+	if becHit {
+		if len(becSignals) >= 2 || authFailures > 0 || containsSignal(becSignals, "bec_payment_change") {
+			return decided("quarantine", "SUSPICIOUS", "BEC: "+becDetail, 0.65, results)
+		}
+		return decided("flag", "SUSPICIOUS", "BEC: "+becDetail, 0.40, results)
 	}
 
 	if len(suspiciousReasons) == 1 {
@@ -395,6 +456,16 @@ func explicitAuthFailure(result string) bool {
 	default:
 		return false
 	}
+}
+
+// containsSignal reports whether a canonical signal token is present.
+func containsSignal(signals []string, want string) bool {
+	for _, signal := range signals {
+		if signal == want {
+			return true
+		}
+	}
+	return false
 }
 
 // effectiveAuthValue prefers a native verification result over a header value.

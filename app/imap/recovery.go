@@ -2,6 +2,7 @@ package imap
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -16,21 +17,26 @@ import (
 // the listener was offline or between IDLE reconnects, and dispatches any that
 // were not already processed.
 type Recovery struct {
-	account     config.AccountConfig
-	gdb         *db.DB
-	onEmail     OnEmailFn
-	log         *slog.Logger
-	dispatchSem chan struct{}
+	account         config.AccountConfig
+	gdb             *db.DB
+	onEmail         OnEmailFn
+	log             *slog.Logger
+	dispatchSem     chan struct{}
+	maxMessageBytes int64
+	budget          *byteBudget
 }
 
 // NewRecovery creates a Recovery for the given account.
-func NewRecovery(account config.AccountConfig, gdb *db.DB, onEmail OnEmailFn, log *slog.Logger) *Recovery {
+func NewRecovery(account config.AccountConfig, gdb *db.DB, onEmail OnEmailFn, log *slog.Logger, opts ...Option) *Recovery {
+	o := applyOptions(opts)
 	return &Recovery{
-		account:     account,
-		gdb:         gdb,
-		onEmail:     onEmail,
-		log:         log,
-		dispatchSem: make(chan struct{}, 50),
+		account:         account,
+		gdb:             gdb,
+		onEmail:         onEmail,
+		log:             log,
+		dispatchSem:     make(chan struct{}, 50),
+		maxMessageBytes: o.maxMessage(),
+		budget:          newByteBudget(o.maxInFlight()),
 	}
 }
 
@@ -120,41 +126,77 @@ func (r *Recovery) scan(ctx context.Context) error {
 	var dispatchedUIDs []imap.UID
 
 	// Fetch full RFC822 for unknown messages only, in UID-set chunks so no
-	// command line exceeds the server limit.
+	// command line exceeds the server limit, streaming one body at a time.
 	// Peek: true — do NOT auto-mark \Seen on FETCH; we mark explicitly below.
 	for _, chunk := range uidSetChunks(unknownUIDs) {
-		fullMessages, err := c.Fetch(chunk, &imap.FetchOptions{
-			UID:         true,
-			BodySection: []*imap.FetchItemBodySection{{Peek: true}},
-		}).Collect()
+		// Size pre-check: never transfer a body that cannot be processed whole.
+		sizes, err := fetchMessageSizes(c, chunk)
 		if err != nil {
 			wg.Wait()
-			return fmt.Errorf("fetch messages: %w", err)
+			return fmt.Errorf("fetch sizes: %w", err)
+		}
+		chunkUIDs, _ := chunk.Nums()
+		allowed := make([]imap.UID, 0, len(chunkUIDs))
+		for _, uid := range chunkUIDs {
+			if size, known := sizes[uid]; known && r.maxMessageBytes > 0 && size > r.maxMessageBytes {
+				r.log.Warn("recovery: message exceeds size limit; skipping",
+					"account", r.account.Name, "uid", uid, "size", size, "limit", r.maxMessageBytes)
+				continue
+			}
+			allowed = append(allowed, uid)
+		}
+		if len(allowed) == 0 {
+			continue
 		}
 
-		for _, msg := range fullMessages {
-			uid := uint32(msg.UID)
-			var raw []byte
-			for _, section := range msg.BodySection {
-				raw = section.Bytes
+		fetchCmd := c.Fetch(imap.UIDSetNum(allowed...), &imap.FetchOptions{
+			UID:         true,
+			BodySection: []*imap.FetchItemBodySection{{Peek: true}},
+		})
+		for {
+			data := fetchCmd.Next()
+			if data == nil {
 				break
 			}
-			if len(raw) == 0 {
+			uid, raw, held, err := readFetchedMessage(ctx, data, r.budget, r.maxMessageBytes)
+			if err != nil {
+				r.budget.release(held)
+				if errors.Is(err, errMessageTooLarge) {
+					r.log.Warn("recovery: message body exceeds size limit; skipping",
+						"account", r.account.Name, "uid", uid, "limit", r.maxMessageBytes)
+					continue
+				}
+				fetchCmd.Close() //nolint:errcheck
+				wg.Wait()
+				if ctx.Err() != nil {
+					return nil
+				}
+				return fmt.Errorf("fetch messages: %w", err)
+			}
+			if uid == 0 || len(raw) == 0 {
+				r.budget.release(held)
 				continue
 			}
 			select {
 			case r.dispatchSem <- struct{}{}:
 			case <-ctx.Done():
+				r.budget.release(held)
+				fetchCmd.Close() //nolint:errcheck
 				wg.Wait()
 				return nil
 			}
 			wg.Add(1)
 			dispatchedUIDs = append(dispatchedUIDs, imap.UID(uid))
-			go func(raw []byte, uid uint32) {
+			go func(raw []byte, uid uint32, held int64) {
 				defer wg.Done()
 				defer func() { <-r.dispatchSem }()
+				defer r.budget.release(held)
 				r.onEmail(ctx, r.account.Name, raw, uid, r.account.Mailbox)
-			}(raw, uid)
+			}(raw, uid, held)
+		}
+		if err := fetchCmd.Close(); err != nil {
+			wg.Wait()
+			return fmt.Errorf("fetch messages: %w", err)
 		}
 	}
 

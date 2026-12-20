@@ -179,6 +179,45 @@ func (h *DashboardHandler) GetBackfill(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// GetMail renders the All mail view: every scan in the caller's organization,
+// including released and deleted messages, with the shared filters and real
+// pagination over the whole table (the dashboard only shows the latest 100).
+func (h *DashboardHandler) GetMail(w http.ResponseWriter, r *http.Request) {
+	csrfToken := csrfFromRequest(h.middleware, w, r)
+
+	page, limit := paginationParams(r, 50)
+	offset := (page - 1) * limit
+
+	baseQ, applied := buildScanFilters(r, h.gdb.Model(&db.Scan{}))
+	var total int64
+	baseQ.Count(&total)
+
+	var scans []db.Scan
+	baseQ.Order("created_at desc").Limit(limit).Offset(offset).Find(&scans)
+
+	pages := totalPages(total, limit)
+	data := map[string]interface{}{
+		"CSRFToken":       csrfToken,
+		"Scans":           scans,
+		"Total":           total,
+		"Page":            page,
+		"Limit":           limit,
+		"Pages":           pages,
+		"PageSizeOptions": []int{25, 50, 100, maxPageSize},
+		"PrevURL":         scanPageURL(r, page-1, limit),
+		"NextURL":         scanPageURL(r, page+1, limit),
+		"Nav":             "mail",
+		"Filters":         applied,
+		"VerdictOptions":  []string{"CLEAN", "SPAM", "PHISH", "MALWARE", "SUSPICIOUS"},
+		"StatusOptions":   []string{db.StatusInbox, db.StatusQuarantined, db.StatusReleased, db.StatusDeleted, db.StatusLearnedHam, db.StatusLearnedSpam},
+		"SourceOptions":   []string{db.SourceBackfill},
+	}
+	if page >= pages {
+		data["NextURL"] = ""
+	}
+	web.Render(w, r, "mail.html", data)
+}
+
 // GetAuditLog renders the audit log viewer.
 func (h *DashboardHandler) GetAuditLog(w http.ResponseWriter, r *http.Request) {
 	csrfToken := csrfFromRequest(h.middleware, w, r)
@@ -237,45 +276,63 @@ func (h *DashboardHandler) GetAuditLog(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// GetAuditVerification handles GET /api/audit/verify. It recomputes the
-// caller's audit hash chain and compares the live head with the last external
-// anchor, so both in-place edits and truncation of the newest rows are visible.
+// GetAuditVerification handles GET /api/audit/verify. It recomputes both of the
+// caller's audit hash chains (scan actions and enterprise/admin actions) and
+// compares each live head with its last external anchor, so both in-place edits
+// and truncation of the newest rows are visible. The top-level ok/entries/...
+// fields describe the scan-action chain for backward compatibility; the nested
+// audit and enterprise objects carry the full per-chain status.
 func (h *DashboardHandler) GetAuditVerification(w http.ResponseWriter, r *http.Request) {
 	orgID := requestOrgID(r)
-	status, err := h.gdb.VerifyAuditChain(orgID)
+	verification, err := h.gdb.VerifyAuditChains(orgID)
 	if err != nil {
 		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	anchor, err := h.gdb.CompareAuditAnchor(h.dataDir, orgID)
+	var sources []db.AnchorSource
+	if strings.TrimSpace(h.dataDir) != "" {
+		sources = append(sources, db.FileAnchorSink{DataDir: h.dataDir})
+	}
+	anchor, err := h.gdb.CompareAnchor(r.Context(), orgID, db.AuditChainActions, sources...)
+	if err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	enterpriseAnchor, err := h.gdb.CompareAnchor(r.Context(), orgID, db.AuditChainEnterprise, sources...)
 	if err != nil {
 		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	respondJSON(w, http.StatusOK, map[string]any{
-		"organization_id": status.OrganizationID,
-		"entries":         status.Entries,
-		"head_hash":       status.HeadHash,
-		"ok":              status.OK,
-		"broken_at":       status.BrokenAt,
-		"reason":          status.Reason,
-		"anchor_status":   anchor.Status,
-		"anchor":          anchor.Anchor,
-		"anchor_reason":   anchor.Reason,
+		"organization_id":          orgID,
+		"ok":                       verification.OK,
+		"entries":                  verification.Audit.Entries,
+		"head_hash":                verification.Audit.HeadHash,
+		"broken_at":                verification.Audit.BrokenAt,
+		"reason":                   verification.Audit.Reason,
+		"anchor_status":            anchor.Status,
+		"anchor":                   anchor.Anchor,
+		"anchor_reason":            anchor.Reason,
+		"audit":                    verification.Audit,
+		"enterprise":               verification.Enterprise,
+		"enterprise_anchor_status": enterpriseAnchor.Status,
+		"enterprise_anchor":        enterpriseAnchor.Anchor,
+		"enterprise_anchor_reason": enterpriseAnchor.Reason,
 	})
 }
 
 // auditActionBadges maps the shared audit action vocabulary to the Tailwind
 // classes used for the action pill in audit.html.
 var auditActionBadges = map[string]string{
-	AuditActionQuarantine:  "bg-orange-100 text-orange-800",
-	AuditActionRelease:     "bg-blue-100 text-blue-800",
-	AuditActionDelete:      "bg-red-100 text-red-800",
-	AuditActionLearnHam:    "bg-teal-100 text-teal-800",
-	AuditActionLearnSpam:   "bg-amber-100 text-amber-800",
-	AuditActionRescan:      "bg-gray-100 text-gray-700",
-	AuditActionEMLDownload: "bg-gray-100 text-gray-700",
-	AuditActionEMLPreview:  "bg-gray-100 text-gray-700",
+	AuditActionQuarantine:    "bg-orange-100 text-orange-800",
+	AuditActionRelease:       "bg-blue-100 text-blue-800",
+	AuditActionDelete:        "bg-red-100 text-red-800",
+	AuditActionLearnHam:      "bg-teal-100 text-teal-800",
+	AuditActionLearnSpam:     "bg-amber-100 text-amber-800",
+	AuditActionRescan:        "bg-gray-100 text-gray-700",
+	AuditActionEMLDownload:   "bg-gray-100 text-gray-700",
+	AuditActionEMLPreview:    "bg-gray-100 text-gray-700",
+	AuditActionSandboxReplay: "bg-gray-100 text-gray-700",
 }
 
 // GetStats renders the statistics page.
@@ -308,7 +365,7 @@ func (h *DashboardHandler) GetStats(w http.ResponseWriter, r *http.Request) {
 		Scan(&topSenders)
 
 	var dailyStats []db.DailyStat
-	h.gdb.Where("date >= ?", since30d.Format("2006-01-02")).
+	h.gdb.Where("organization_id = ? AND date >= ?", orgID, since30d.Format("2006-01-02")).
 		Order("date asc").
 		Find(&dailyStats)
 
@@ -347,6 +404,10 @@ func csrfFromRequest(mw *auth.Middleware, w http.ResponseWriter, r *http.Request
 	return mw.SetCSRFCookie(w)
 }
 
+// maxPageSize bounds page_size/limit so a caller cannot ask SQLite for an
+// unbounded result set.
+const maxPageSize = 200
+
 func paginationParams(r *http.Request, defaultLimit int) (page, limit int) {
 	page = 1
 	limit = defaultLimit
@@ -355,12 +416,33 @@ func paginationParams(r *http.Request, defaultLimit int) (page, limit int) {
 			page = p
 		}
 	}
-	if v := r.URL.Query().Get("limit"); v != "" {
-		if l, err := parsePositiveInt(v); err == nil && l <= 200 {
+	// page_size is the page/API alias used by the All mail view; limit stays
+	// supported for existing API callers. page_size wins when both are present.
+	if v := r.URL.Query().Get("page_size"); v != "" {
+		if l, err := parsePositiveInt(v); err == nil {
+			limit = l
+		}
+	} else if v := r.URL.Query().Get("limit"); v != "" {
+		if l, err := parsePositiveInt(v); err == nil {
 			limit = l
 		}
 	}
+	if limit > maxPageSize {
+		limit = maxPageSize
+	}
 	return
+}
+
+// scanPageURL builds a pagination link that keeps every active filter.
+func scanPageURL(r *http.Request, page, limit int) string {
+	if page < 1 {
+		return ""
+	}
+	v := r.URL.Query()
+	v.Set("page", strconv.Itoa(page))
+	v.Del("limit")
+	v.Set("page_size", strconv.Itoa(limit))
+	return r.URL.Path + "?" + v.Encode()
 }
 
 func totalPages(total int64, limit int) int {

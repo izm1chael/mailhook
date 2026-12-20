@@ -42,12 +42,13 @@ func NewAllowlistsHandler(gdb *db.DB, middleware *auth.Middleware, log *slog.Log
 // GetAllowlists renders the allowlists management page with current entries.
 func (h *AllowlistsHandler) GetAllowlists(w http.ResponseWriter, r *http.Request) {
 	csrfToken := csrfFromRequest(h.middleware, w, r)
+	orgID := requestOrgID(r)
 
 	var whitelist []db.Whitelist
-	h.gdb.Order("added_at desc").Find(&whitelist)
+	h.gdb.Where("organization_id = ?", orgID).Order("added_at desc").Find(&whitelist)
 
 	var blocklist []db.Blocklist
-	h.gdb.Order("added_at desc").Find(&blocklist)
+	h.gdb.Where("organization_id = ?", orgID).Order("added_at desc").Find(&blocklist)
 
 	web.Render(w, r, "allowlists.html", map[string]interface{}{
 		"CSRFToken": csrfToken,
@@ -60,7 +61,7 @@ func (h *AllowlistsHandler) GetAllowlists(w http.ResponseWriter, r *http.Request
 // ListWhitelist handles GET /api/whitelist
 func (h *AllowlistsHandler) ListWhitelist(w http.ResponseWriter, r *http.Request) {
 	var entries []db.Whitelist
-	h.gdb.Order("added_at desc").Find(&entries)
+	h.gdb.Where("organization_id = ?", requestOrgID(r)).Order("added_at desc").Find(&entries)
 	respondJSON(w, http.StatusOK, entries)
 }
 
@@ -85,11 +86,12 @@ func (h *AllowlistsHandler) AddWhitelist(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	entry := db.Whitelist{
-		Entry:       req.Entry,
-		EntryType:   entryType,
-		BypassScan:  req.BypassScan,
-		AddedAt:     time.Now(),
-		AddedReason: req.Reason,
+		OrganizationID: requestOrgID(r),
+		Entry:          req.Entry,
+		EntryType:      entryType,
+		BypassScan:     req.BypassScan,
+		AddedAt:        time.Now(),
+		AddedReason:    req.Reason,
 	}
 	if err := h.gdb.Write(func(tx *gorm.DB) error { return tx.Create(&entry).Error }); err != nil {
 		respondJSON(w, http.StatusConflict, map[string]string{"error": "entry already exists or db error"})
@@ -107,7 +109,7 @@ func (h *AllowlistsHandler) DeleteWhitelist(w http.ResponseWriter, r *http.Reque
 	}
 	var result *gorm.DB
 	h.gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
-		result = tx.Delete(&db.Whitelist{}, id)
+		result = tx.Where("id = ? AND organization_id = ?", id, requestOrgID(r)).Delete(&db.Whitelist{})
 		return result.Error
 	})
 	if result == nil || result.RowsAffected == 0 {
@@ -120,7 +122,7 @@ func (h *AllowlistsHandler) DeleteWhitelist(w http.ResponseWriter, r *http.Reque
 // ListBlocklist handles GET /api/blocklist
 func (h *AllowlistsHandler) ListBlocklist(w http.ResponseWriter, r *http.Request) {
 	var entries []db.Blocklist
-	h.gdb.Order("added_at desc").Find(&entries)
+	h.gdb.Where("organization_id = ?", requestOrgID(r)).Order("added_at desc").Find(&entries)
 	respondJSON(w, http.StatusOK, entries)
 }
 
@@ -144,10 +146,11 @@ func (h *AllowlistsHandler) AddBlocklist(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	entry := db.Blocklist{
-		Entry:       req.Entry,
-		EntryType:   entryType,
-		AddedAt:     time.Now(),
-		AddedReason: req.Reason,
+		OrganizationID: requestOrgID(r),
+		Entry:          req.Entry,
+		EntryType:      entryType,
+		AddedAt:        time.Now(),
+		AddedReason:    req.Reason,
 	}
 	if err := h.gdb.Write(func(tx *gorm.DB) error { return tx.Create(&entry).Error }); err != nil {
 		respondJSON(w, http.StatusConflict, map[string]string{"error": "entry already exists or db error"})
@@ -165,7 +168,7 @@ func (h *AllowlistsHandler) DeleteBlocklist(w http.ResponseWriter, r *http.Reque
 	}
 	var result *gorm.DB
 	h.gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
-		result = tx.Delete(&db.Blocklist{}, id)
+		result = tx.Where("id = ? AND organization_id = ?", id, requestOrgID(r)).Delete(&db.Blocklist{})
 		return result.Error
 	})
 	if result == nil || result.RowsAffected == 0 {
@@ -196,6 +199,7 @@ func (h *AllowlistsHandler) BulkImport(w http.ResponseWriter, r *http.Request) {
 
 	var skipped, lineCount int
 	now := time.Now()
+	orgID := requestOrgID(r)
 	var whitelists []db.Whitelist
 	var blocklists []db.Blocklist
 
@@ -219,13 +223,15 @@ func (h *AllowlistsHandler) BulkImport(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.List == "whitelist" {
 			whitelists = append(whitelists, db.Whitelist{
-				Entry: val, EntryType: entryType,
+				OrganizationID: orgID,
+				Entry:          val, EntryType: entryType,
 				BypassScan: req.BypassScan,
 				AddedAt:    now,
 			})
 		} else {
 			blocklists = append(blocklists, db.Blocklist{
-				Entry: val, EntryType: entryType,
+				OrganizationID: orgID,
+				Entry:          val, EntryType: entryType,
 				AddedAt: now,
 			})
 		}

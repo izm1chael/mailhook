@@ -45,9 +45,18 @@ func (h *EmailsHandler) ListScans(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, map[string]interface{}{
 		"total": total,
 		"page":  page,
+		"pages": totalPages(total, limit),
 		"limit": limit,
 		"scans": scans,
 	})
+}
+
+// ListMail handles GET /api/mail, the JSON mirror of the All mail page. All
+// mail means every lifecycle status (released and deleted included), so it
+// shares ListScans' filters and pagination instead of the quarantine subset.
+// page_size is accepted as an alias for limit.
+func (h *EmailsHandler) ListMail(w http.ResponseWriter, r *http.Request) {
+	h.ListScans(w, r)
 }
 
 // GetScan handles GET /api/scans/{id}

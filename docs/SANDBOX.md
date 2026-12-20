@@ -168,6 +168,15 @@ partial sample would produce a misleading verdict.
   verdict on a message that is still `INBOX` raises the scan verdict to
   `MALWARE` (or `SUSPICIOUS` for a medium score), writes a
   `SANDBOX_MALICIOUS` audit entry, broadcasts SSE and sends a notification.
+- **Follow-through.** After escalation the worker asks a `MessageActioner`
+  (implemented in `main.go` over the same account registry the pipeline uses)
+  to move the message to quarantine. The `INBOX → QUARANTINED` transition is a
+  compare-and-set, so concurrent jobs or an analyst action never conflict and
+  already-released/deleted mail is skipped. On provider success the new
+  location is persisted and `SANDBOX_QUARANTINE` is audited atomically; on
+  failure the status is reverted (also CAS-guarded), the escalated verdict is
+  kept, and the failure is audited. Only clearly pre-mutation errors
+  (DNS/dial) are retried.
 
 The provider interface remains independent of the pipeline so it can also be
 used by CLI tools or tests.

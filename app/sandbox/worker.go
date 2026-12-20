@@ -22,7 +22,20 @@ const (
 	// maxPollBackoff caps the exponential poll delay between status checks for
 	// a single detonation.
 	maxPollBackoff = time.Minute
+	// quarantineTimeout bounds the provider move after an escalation. It is
+	// independent of the detonation timeout, which may already be exhausted
+	// when the verdict arrives, but still cancelled by worker shutdown.
+	quarantineTimeout = 2 * time.Minute
 )
+
+// MessageActioner performs the provider-side follow-through for an escalated
+// sandbox verdict. The worker claims the scan (INBOX→QUARANTINED) before
+// calling it and reverts that claim if Quarantine returns an error, so an
+// implementation must move the message and persist its new identity. A nil
+// actioner leaves the message in INBOX with the escalated verdict.
+type MessageActioner interface {
+	Quarantine(ctx context.Context, scan db.Scan, actor string) error
+}
 
 // Worker drains the durable detonation queue in the background. It claims jobs
 // with a lease, submits them to the provider, polls with backoff, stores the
@@ -33,6 +46,7 @@ type Worker struct {
 	provider     scanners.SandboxProvider
 	hub          pipeline.SSEBroadcaster
 	notifier     pipeline.Notifier
+	actioner     MessageActioner
 	log          *slog.Logger
 	timeout      time.Duration
 	pollInterval time.Duration
@@ -90,6 +104,12 @@ func (w *Worker) SetConcurrency(n int) {
 	if n > 0 {
 		w.concurrency = n
 	}
+}
+
+// SetActioner installs the provider action resolver used to quarantine an
+// escalated message. Without one the worker only escalates the verdict.
+func (w *Worker) SetActioner(a MessageActioner) {
+	w.actioner = a
 }
 
 // Run blocks until ctx is cancelled, then waits for in-flight detonations to
@@ -192,7 +212,38 @@ func (w *Worker) process(ctx context.Context, job db.SandboxJob) {
 	log.Info("sandbox verdict stored", "verdict", verdict.Verdict, "score", verdict.Score)
 	if escalation != nil {
 		w.announce(escalation)
+		w.followThrough(ctx, escalation)
 	}
+}
+
+// followThrough moves an escalated message out of INBOX through the provider
+// action resolver. The INBOX→QUARANTINED claim is a compare-and-set, so a
+// message that was already quarantined/released/deleted, or that another
+// detonation job claimed first, is skipped. A provider failure reverts the
+// claim and keeps the escalated verdict: the worker never fails the job for it.
+func (w *Worker) followThrough(ctx context.Context, escalation *Escalation) {
+	if w.actioner == nil {
+		return
+	}
+	scan, claimed, err := w.queue.ClaimQuarantine(escalation.Scan.ID)
+	if err != nil {
+		w.log.Warn("sandbox quarantine claim failed", "scan_id", escalation.Scan.ID, "err", err)
+		return
+	}
+	if !claimed {
+		w.log.Info("sandbox quarantine skipped: message already actioned", "scan_id", escalation.Scan.ID, "status", scan.Status)
+		return
+	}
+	actionCtx, cancel := context.WithTimeout(ctx, quarantineTimeout)
+	defer cancel()
+	if err := w.actioner.Quarantine(actionCtx, scan, "auto"); err != nil {
+		w.log.Warn("sandbox quarantine failed; message left in inbox", "scan_id", scan.ID, "err", err)
+		if revertErr := w.queue.AbandonQuarantine(scan.ID, err); revertErr != nil {
+			w.log.Warn("sandbox quarantine claim revert failed", "scan_id", scan.ID, "err", revertErr)
+		}
+		return
+	}
+	w.log.Info("sandbox quarantine applied", "scan_id", scan.ID)
 }
 
 // waitForVerdict polls Result until reported/failed or the job context ends.
@@ -288,6 +339,62 @@ func (w *Worker) announce(escalation *Escalation) {
 		Reason:     scan.VerdictReason,
 		Confidence: 0.9,
 	})
+}
+
+// MessageRefForScan rebuilds the provider identity of a stored scan so the
+// follow-through can resolve the same live action handler the pipeline used.
+// IMAP falls back to the legacy UID/mailbox columns; enterprise providers need
+// the managed mailbox's inbox and quarantine identities.
+func MessageRefForScan(gdb *db.DB, scan *db.Scan) (connectors.MessageRef, error) {
+	if scan == nil {
+		return connectors.MessageRef{}, fmt.Errorf("sandbox action: scan is required")
+	}
+	provider := scan.Provider
+	if provider == "" {
+		provider = connectors.ProviderIMAP
+	}
+	externalID := scan.ProviderMessageID
+	folderID := scan.ProviderFolderID
+	if provider == connectors.ProviderIMAP {
+		if externalID == "" {
+			externalID = fmt.Sprintf("%d", scan.IMAPUID)
+		}
+		if folderID == "" {
+			folderID = scan.IMAPMailbox
+		}
+		return connectors.MessageRef{
+			OrganizationID: scan.OrganizationID,
+			ConnectorID:    scan.ConnectorID,
+			MailboxID:      scan.MailboxID,
+			Provider:       provider,
+			AccountName:    scan.AccountName,
+			FolderID:       folderID,
+			ExternalID:     externalID,
+			LegacyUID:      scan.IMAPUID,
+		}, nil
+	}
+	if gdb == nil {
+		return connectors.MessageRef{}, fmt.Errorf("sandbox action: database is required")
+	}
+	if scan.MailboxID == 0 || externalID == "" {
+		return connectors.MessageRef{}, fmt.Errorf("sandbox action: stored provider identity is incomplete")
+	}
+	var mailbox db.ManagedMailbox
+	if err := gdb.First(&mailbox, scan.MailboxID).Error; err != nil {
+		return connectors.MessageRef{}, fmt.Errorf("sandbox action: load mailbox %d: %w", scan.MailboxID, err)
+	}
+	return connectors.MessageRef{
+		OrganizationID:     scan.OrganizationID,
+		ConnectorID:        scan.ConnectorID,
+		MailboxID:          scan.MailboxID,
+		Provider:           provider,
+		AccountName:        scan.AccountName,
+		MailboxAddress:     mailbox.ExternalID,
+		FolderID:           folderID,
+		InboxFolderID:      mailbox.InboxFolderID,
+		QuarantineFolderID: mailbox.QuarantineFolderID,
+		ExternalID:         externalID,
+	}, nil
 }
 
 func shortSHA(sha string) string {

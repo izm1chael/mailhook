@@ -19,12 +19,29 @@
         var res = await fetch('/api/audit/verify');
         var data = await res.json();
         if (!res.ok) throw new Error(data.error || res.statusText);
-        var anchor = data.anchor_status === 'no_anchor' ? 'no anchor yet' : 'anchor ' + data.anchor_status;
-        if (data.ok) {
-          out.textContent = 'Chain OK · ' + data.entries + ' entries · ' + anchor;
+        var ent = data.enterprise || {};
+        var auditAnchor = data.anchor_status === 'no_anchor' ? 'no anchor yet' : 'anchor ' + data.anchor_status;
+        var entAnchor = data.enterprise_anchor_status === 'no_anchor' ? 'no anchor yet' : 'anchor ' + data.enterprise_anchor_status;
+        var anchorBad = data.anchor_status === 'mismatch' || data.enterprise_anchor_status === 'mismatch';
+        if (data.ok && ent.ok && !anchorBad) {
+          out.textContent = 'Action chain OK · ' + data.entries + ' entries · ' + auditAnchor +
+            ' | Enterprise chain OK · ' + (ent.entries || 0) + ' entries · ' + entAnchor;
           out.className = 'text-sm text-green-700 dark:text-green-400';
         } else {
-          out.textContent = 'TAMPERED at #' + data.broken_at + ' · ' + (data.reason || data.anchor_reason);
+          var problems = [];
+          if (!data.ok) {
+            problems.push('Action chain TAMPERED at #' + data.broken_at + (data.reason ? ' · ' + data.reason : ''));
+          }
+          if (!ent.ok) {
+            problems.push('Enterprise chain TAMPERED at #' + (ent.broken_at || '?') + (ent.reason ? ' · ' + ent.reason : ''));
+          }
+          if (data.anchor_status === 'mismatch') {
+            problems.push('action anchor mismatch' + (data.anchor_reason ? ' · ' + data.anchor_reason : ''));
+          }
+          if (data.enterprise_anchor_status === 'mismatch') {
+            problems.push('enterprise anchor mismatch' + (data.enterprise_anchor_reason ? ' · ' + data.enterprise_anchor_reason : ''));
+          }
+          out.textContent = problems.join(' | ');
           out.className = 'text-sm text-red-700 dark:text-red-400';
         }
       } catch (err) {

@@ -190,8 +190,13 @@ func (h *HealthHandler) GetHealth(w http.ResponseWriter, r *http.Request) {
 	components.Feeds = feedsHealthComponent{Status: "healthy", Counts: feedCounts}
 
 	today := time.Now().Format("2006-01-02")
+	// Daily stats are per organization; the public health endpoint has no
+	// session, so aggregate every organization's counters for today.
 	var stat db.DailyStat
-	h.gdb.Where("date = ?", today).First(&stat)
+	h.gdb.Model(&db.DailyStat{}).
+		Select("COALESCE(SUM(total),0) AS total, COALESCE(SUM(clean),0) AS clean, COALESCE(SUM(spam),0) AS spam, COALESCE(SUM(phish),0) AS phish, COALESCE(SUM(malware),0) AS malware, COALESCE(SUM(suspicious),0) AS suspicious").
+		Where("date = ?", today).
+		Scan(&stat)
 	st := statsToday{
 		Total:      stat.Total,
 		Clean:      stat.Clean,

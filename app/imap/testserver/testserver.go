@@ -19,6 +19,8 @@ import (
 	"math/big"
 	"net"
 	netmail "net/mail"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -56,6 +58,9 @@ type Options struct {
 	// StartTLS serves plaintext IMAP that is upgraded with STARTTLS instead of
 	// implicit TLS.
 	StartTLS bool
+	// RecordCommands keeps every client command line (ID, ENABLE, ...) so
+	// tests can assert what the client sent. See Server.Commands.
+	RecordCommands bool
 }
 
 // DefaultCaps is the capability set used by New: IMAP4rev1 with IDLE and
@@ -71,18 +76,21 @@ func DefaultCaps() imap.CapSet {
 // Server is a minimal TLS IMAP server for testing.
 type Server struct {
 	mu          sync.RWMutex
-	msgs        []*Message
+	mailboxes   map[string][]*Message
 	sessions    []*session
 	notify      chan struct{} // closed + replaced each time a message is delivered
 	nextUID     imap.UID
 	fetchHits   map[imap.UID]int // per-UID FETCH count, for loop/stall assertions
+	bodyHits    map[imap.UID]int // per-UID body FETCH count (RFC822.SIZE only doesn't count)
+	commands    []string         // client command lines, when RecordCommands is set
 	uidValidity uint32
 	copyFail    bool
 	copyNoUID   bool
 
-	caps     imap.CapSet
-	onFetch  func(*Server)
-	startTLS bool
+	caps           imap.CapSet
+	onFetch        func(*Server)
+	startTLS       bool
+	recordCommands bool
 
 	srv      *imapserver.Server
 	listener net.Listener
@@ -119,27 +127,38 @@ func NewWithOptions(username, password string, opts Options) (*Server, error) {
 	}
 
 	fs := &Server{
-		notify:      make(chan struct{}),
-		nextUID:     1,
-		done:        make(chan struct{}),
-		tlsCert:     cert,
-		fetchHits:   map[imap.UID]int{},
-		uidValidity: opts.UIDValidity,
-		copyFail:    opts.CopyFail,
-		copyNoUID:   opts.CopyNoUID,
-		caps:        caps,
-		onFetch:     opts.OnFetch,
-		startTLS:    opts.StartTLS,
+		notify:         make(chan struct{}),
+		mailboxes:      map[string][]*Message{"INBOX": nil},
+		nextUID:        1,
+		done:           make(chan struct{}),
+		tlsCert:        cert,
+		fetchHits:      map[imap.UID]int{},
+		bodyHits:       map[imap.UID]int{},
+		uidValidity:    opts.UIDValidity,
+		copyFail:       opts.CopyFail,
+		copyNoUID:      opts.CopyNoUID,
+		caps:           caps,
+		onFetch:        opts.OnFetch,
+		startTLS:       opts.StartTLS,
+		recordCommands: opts.RecordCommands,
 	}
 	if fs.uidValidity == 0 {
 		fs.uidValidity = 1
 	}
 	// go-imap's server always advertises IDLE for IMAP4rev1 regardless of the
 	// configured caps, so hide it at the wire level when a test asks for a
-	// server without IDLE.
+	// server without IDLE. The same wire tap adds ID to CAPABILITY (the server
+	// has no ID support) and records client commands for assertions.
 	insecureAuth := false
-	if !caps.Has(imap.CapIdle) && !opts.StartTLS {
-		ln = &capFilterListener{Listener: ln}
+	if !opts.StartTLS && (!caps.Has(imap.CapIdle) || caps.Has(imap.CapID) || opts.RecordCommands) {
+		ln = &tapListener{
+			Listener: ln,
+			srv:      fs,
+			hideIdle: !caps.Has(imap.CapIdle),
+			hideUTF8: !caps.Has(imap.CapUTF8Accept),
+			addID:    caps.Has(imap.CapID),
+			record:   opts.RecordCommands,
+		}
 		// The wrapper hides the concrete *tls.Conn from imapserver, which then
 		// thinks the connection is cleartext. It is not: TLS is underneath, so
 		// allowing auth here is safe.
@@ -188,12 +207,39 @@ func (fs *Server) Port() int {
 	return p
 }
 
+// canonicalMailbox normalises the one mailbox name IMAP treats
+// case-insensitively. Every other name is kept verbatim: the hierarchy
+// separator differs per server, so INBOX.Quarantine and Quarantine are
+// distinct mailboxes, exactly as they are on a real server.
+func canonicalMailbox(name string) string {
+	if strings.EqualFold(name, "INBOX") {
+		return "INBOX"
+	}
+	return name
+}
+
+// mailboxLocked returns the message list of name, creating the mailbox if it
+// does not exist. Caller holds fs.mu for writing.
+func (fs *Server) mailboxLocked(name string) []*Message {
+	name = canonicalMailbox(name)
+	if _, ok := fs.mailboxes[name]; !ok {
+		fs.mailboxes[name] = nil
+	}
+	return fs.mailboxes[name]
+}
+
 // Deliver injects a raw RFC822 message into the INBOX and notifies any IDLing sessions.
-func (fs *Server) Deliver(raw []byte) {
+func (fs *Server) Deliver(raw []byte) { fs.DeliverTo("INBOX", raw) }
+
+// DeliverTo injects a raw RFC822 message into mailbox, creating it if needed,
+// and notifies any IDLing sessions.
+func (fs *Server) DeliverTo(mailbox string, raw []byte) {
 	fs.mu.Lock()
+	name := canonicalMailbox(mailbox)
 	uid := fs.nextUID
 	fs.nextUID++
-	fs.msgs = append(fs.msgs, &Message{Raw: raw, UID: uid})
+	fs.mailboxLocked(name)
+	fs.mailboxes[name] = append(fs.mailboxes[name], &Message{Raw: raw, UID: uid})
 	old := fs.notify
 	fs.notify = make(chan struct{})
 	fs.mu.Unlock()
@@ -204,13 +250,81 @@ func (fs *Server) Deliver(raw []byte) {
 // processed and must not make the client spin.
 func (fs *Server) DeliverEmpty() { fs.Deliver(nil) }
 
-// Messages returns a snapshot of all delivered messages.
-func (fs *Server) Messages() []*Message {
+// Messages returns a snapshot of the INBOX messages.
+func (fs *Server) Messages() []*Message { return fs.MessagesIn("INBOX") }
+
+// MessagesIn returns a snapshot of the messages in mailbox.
+func (fs *Server) MessagesIn(mailbox string) []*Message {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
-	out := make([]*Message, len(fs.msgs))
-	copy(out, fs.msgs)
+	msgs := fs.mailboxes[canonicalMailbox(mailbox)]
+	out := make([]*Message, len(msgs))
+	copy(out, msgs)
 	return out
+}
+
+// Mailboxes returns the names of all existing mailboxes, INBOX first.
+func (fs *Server) Mailboxes() []string {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	out := make([]string, 0, len(fs.mailboxes))
+	for name := range fs.mailboxes {
+		out = append(out, name)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i] == "INBOX" {
+			return true
+		}
+		if out[j] == "INBOX" {
+			return false
+		}
+		return out[i] < out[j]
+	})
+	return out
+}
+
+// CreateMailbox registers an empty mailbox.
+func (fs *Server) CreateMailbox(name string) {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	fs.mailboxLocked(name)
+}
+
+// Commands returns the client command lines recorded so far (without tags),
+// e.g. `ENABLE UTF8=ACCEPT`. Empty unless Options.RecordCommands is set.
+func (fs *Server) Commands() []string {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	out := make([]string, len(fs.commands))
+	copy(out, fs.commands)
+	return out
+}
+
+// CommandSent reports whether a client command whose name (first word) is
+// name was recorded, e.g. CommandSent("ID") or CommandSent("ENABLE").
+func (fs *Server) CommandSent(name string) bool {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	for _, cmd := range fs.commands {
+		if strings.EqualFold(strings.Fields(cmd + " ")[0], name) {
+			return true
+		}
+	}
+	return false
+}
+
+func (fs *Server) recordCommand(line string) {
+	_, name, args, ok := splitCommand(line)
+	if !ok {
+		return
+	}
+	cmd := name
+	if args != "" {
+		cmd += " " + args
+	}
+	fs.mu.Lock()
+	fs.commands = append(fs.commands, cmd)
+	fs.mu.Unlock()
 }
 
 // FetchCount returns how many times the given UID has been fetched. A tight
@@ -221,45 +335,68 @@ func (fs *Server) FetchCount(uid imap.UID) int {
 	return fs.fetchHits[uid]
 }
 
-// MessageSeen reports whether the message with the given UID is flagged \Seen.
-func (fs *Server) MessageSeen(uid imap.UID) bool {
+// BodyFetchCount returns how many times the given UID's body was fetched
+// (RFC822.SIZE-only fetches are not counted), for size pre-check assertions.
+func (fs *Server) BodyFetchCount(uid imap.UID) int {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
-	for _, m := range fs.msgs {
-		if m.UID == uid {
-			return m.Seen
-		}
-	}
-	return false
+	return fs.bodyHits[uid]
+}
+
+// MessageSeen reports whether the message with the given UID is flagged \Seen.
+func (fs *Server) MessageSeen(uid imap.UID) bool {
+	return fs.messageFlag(uid, func(m *Message) bool { return m.Seen })
+}
+
+// MessageSeenIn reports whether the message with the given UID in mailbox is
+// flagged \Seen.
+func (fs *Server) MessageSeenIn(mailbox string, uid imap.UID) bool {
+	return fs.messageFlagIn(mailbox, uid, func(m *Message) bool { return m.Seen })
 }
 
 // MessageDeleted reports whether the message with the given UID is flagged
 // \Deleted (and therefore still exists).
 func (fs *Server) MessageDeleted(uid imap.UID) bool {
+	return fs.messageFlag(uid, func(m *Message) bool { return m.Deleted })
+}
+
+// HasMessage reports whether a message with the given UID exists in any mailbox.
+func (fs *Server) HasMessage(uid imap.UID) bool {
+	return fs.messageFlag(uid, func(*Message) bool { return true })
+}
+
+// HasMessageIn reports whether a message with the given UID exists in mailbox.
+func (fs *Server) HasMessageIn(mailbox string, uid imap.UID) bool {
+	return fs.messageFlagIn(mailbox, uid, func(*Message) bool { return true })
+}
+
+func (fs *Server) messageFlag(uid imap.UID, flag func(*Message) bool) bool {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
-	for _, m := range fs.msgs {
-		if m.UID == uid {
-			return m.Deleted
+	for _, msgs := range fs.mailboxes {
+		for _, m := range msgs {
+			if m.UID == uid {
+				return flag(m)
+			}
 		}
 	}
 	return false
 }
 
-// HasMessage reports whether a message with the given UID still exists.
-func (fs *Server) HasMessage(uid imap.UID) bool {
+func (fs *Server) messageFlagIn(mailbox string, uid imap.UID, flag func(*Message) bool) bool {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
-	for _, m := range fs.msgs {
+	for _, m := range fs.mailboxes[canonicalMailbox(mailbox)] {
 		if m.UID == uid {
-			return true
+			return flag(m)
 		}
 	}
 	return false
 }
 
 // Connections returns how many IMAP sessions have been accepted so far. It is
-// used to assert that a missing IDLE capability does not cause reconnects.
+// used to assert that a missing IDLE capability does not cause reconnects and
+// that actions reuse a pooled connection.
 func (fs *Server) Connections() int {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
@@ -281,17 +418,20 @@ func (fs *Server) SetCopyFail(fail bool) {
 	fs.copyFail = fail
 }
 
-// Expunge removes the message with the given UID, as another client would.
+// Expunge removes the message with the given UID from every mailbox, as
+// another client would.
 func (fs *Server) Expunge(uid imap.UID) {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
-	kept := fs.msgs[:0]
-	for _, m := range fs.msgs {
-		if m.UID != uid {
-			kept = append(kept, m)
+	for name, msgs := range fs.mailboxes {
+		kept := msgs[:0]
+		for _, m := range msgs {
+			if m.UID != uid {
+				kept = append(kept, m)
+			}
 		}
+		fs.mailboxes[name] = kept
 	}
-	fs.msgs = kept
 }
 
 // Close shuts down the server.
@@ -314,35 +454,93 @@ func (fs *Server) CACertPEM() []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: fs.tlsCert.Leaf.Raw})
 }
 
-// ---- capability filtering ----
+// ---- wire tap ----
 
-// capFilterListener wraps accepted connections so CAPABILITY responses can be
-// rewritten (go-imap's server always advertises IDLE for IMAP4rev1).
-type capFilterListener struct {
+// tapListener wraps accepted connections so CAPABILITY responses can be
+// rewritten (go-imap's server always advertises IDLE for IMAP4rev1 and has no
+// ID support) and client commands can be recorded. It sits above TLS in
+// implicit-TLS mode, so it sees plaintext IMAP; it must never be used with
+// STARTTLS, where line buffering would corrupt the upgrade.
+type tapListener struct {
 	net.Listener
+	srv      *Server
+	hideIdle bool
+	hideUTF8 bool
+	addID    bool
+	record   bool
 }
 
-func (l *capFilterListener) Accept() (net.Conn, error) {
+func (l *tapListener) Accept() (net.Conn, error) {
 	c, err := l.Listener.Accept()
 	if err != nil {
 		return nil, err
 	}
-	return &capFilterConn{Conn: c, br: bufio.NewReader(c)}, nil
+	return &tapConn{
+		Conn:     c,
+		br:       bufio.NewReader(c),
+		srv:      l.srv,
+		hideIdle: l.hideIdle,
+		hideUTF8: l.hideUTF8,
+		addID:    l.addID,
+		record:   l.record,
+	}, nil
 }
 
-// capFilterConn removes IDLE from CAPABILITY lines. It sits above TLS in
-// implicit-TLS mode, so it sees plaintext IMAP.
-type capFilterConn struct {
+// tapConn rewrites server CAPABILITY lines, answers ID commands the go-imap
+// server does not implement, and records client commands.
+type tapConn struct {
 	net.Conn
-	br  *bufio.Reader
-	out bytes.Buffer
+	br       *bufio.Reader
+	out      bytes.Buffer
+	srv      *Server
+	hideIdle bool
+	hideUTF8 bool
+	addID    bool
+	record   bool
+	literal  int64 // remaining literal payload bytes to pass through untouched
+
+	writeBuf  bytes.Buffer
+	writeSkip int64
 }
 
-func (c *capFilterConn) Read(p []byte) (int, error) {
+func (c *tapConn) Read(p []byte) (int, error) {
 	for c.out.Len() == 0 {
+		if c.literal > 0 {
+			n := int64(len(p))
+			if n > c.literal {
+				n = c.literal
+			}
+			buf := make([]byte, n)
+			m, err := io.ReadFull(c.br, buf)
+			if m > 0 {
+				c.out.Write(buf[:m])
+				c.literal -= int64(m)
+			}
+			if err != nil {
+				if c.out.Len() > 0 {
+					break
+				}
+				return 0, err
+			}
+			continue
+		}
+
 		line, err := c.br.ReadString('\n')
 		if line != "" {
-			c.out.WriteString(stripIdleCap(line))
+			if c.record {
+				c.srv.recordCommand(line)
+			}
+			tag, name, _, isCmd := splitCommand(line)
+			if isCmd && name == "ID" {
+				// imapserver has no ID support (RFC 2971): answer it here so
+				// the client gets a tagged OK instead of BAD.
+				c.Conn.Write([]byte(tag + " OK ID completed\r\n")) //nolint:errcheck
+			} else {
+				c.out.WriteString(line)
+				if n, ok := literalLength(line); ok {
+					c.literal = n
+				}
+			}
 		}
 		if err != nil {
 			if c.out.Len() > 0 {
@@ -354,13 +552,121 @@ func (c *capFilterConn) Read(p []byte) (int, error) {
 	return c.out.Read(p)
 }
 
-// stripIdleCap removes the IDLE token from a CAPABILITY response line.
-func stripIdleCap(line string) string {
+// Write rewrites CAPABILITY lines in server responses before they reach the
+// client (go-imap always advertises IDLE/UTF8=ACCEPT and never ID). Literal
+// payloads are forwarded untouched.
+func (c *tapConn) Write(p []byte) (int, error) {
+	total := len(p)
+	c.writeBuf.Write(p)
+	for {
+		if c.writeSkip > 0 {
+			buffered := c.writeBuf.Bytes()
+			if len(buffered) == 0 {
+				break
+			}
+			n := int64(len(buffered))
+			if n > c.writeSkip {
+				n = c.writeSkip
+			}
+			if _, err := c.Conn.Write(buffered[:n]); err != nil {
+				return 0, err
+			}
+			c.writeBuf.Next(int(n))
+			c.writeSkip -= n
+			continue
+		}
+		line, err := c.writeBuf.ReadString('\n')
+		if err != nil {
+			c.writeBuf.WriteString(line) // incomplete line: keep for the next call
+			break
+		}
+		line = rewriteCapabilities(line, c.hideIdle, c.hideUTF8, c.addID)
+		if _, err := c.Conn.Write([]byte(line)); err != nil {
+			return 0, err
+		}
+		if n, ok := literalLength(line); ok {
+			c.writeSkip = n
+		}
+	}
+	return total, nil
+}
+
+// splitCommand splits an IMAP command line into tag, upper-case command name
+// and arguments.
+func splitCommand(line string) (tag, name, args string, ok bool) {
+	parts := strings.SplitN(strings.TrimRight(line, "\r\n"), " ", 3)
+	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", "", false
+	}
+	if len(parts) == 3 {
+		args = parts[2]
+	}
+	return parts[0], strings.ToUpper(parts[1]), args, true
+}
+
+// literalLength returns the size of a trailing IMAP literal ({N} or {N+}).
+func literalLength(line string) (int64, bool) {
 	body := strings.TrimRight(line, "\r\n")
-	if !strings.HasPrefix(body, "* CAPABILITY") && !strings.HasPrefix(body, "* OK [CAPABILITY") {
+	if !strings.HasSuffix(body, "}") {
+		return 0, false
+	}
+	open := strings.LastIndexByte(body, '{')
+	if open < 0 {
+		return 0, false
+	}
+	spec := strings.TrimSuffix(body[open+1:len(body)-1], "+")
+	n, err := strconv.ParseInt(spec, 10, 64)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+// rewriteCapabilities removes IDLE/UTF8=ACCEPT and/or adds ID to a CAPABILITY
+// response line (untagged or in a status response code).
+func rewriteCapabilities(line string, hideIdle, hideUTF8, addID bool) string {
+	if !hideIdle && !hideUTF8 && !addID {
 		return line
 	}
-	return strings.ReplaceAll(body, " IDLE", "") + line[len(body):]
+	body := strings.TrimRight(line, "\r\n")
+	suffix := line[len(body):]
+
+	var prefix, rest string
+	var tokens []string
+	if start := strings.Index(body, "[CAPABILITY "); start >= 0 {
+		end := strings.Index(body[start:], "]")
+		if end < 0 {
+			return line
+		}
+		end += start
+		prefix = body[:start+len("[CAPABILITY")]
+		tokens = strings.Fields(body[start+len("[CAPABILITY") : end])
+		rest = body[end:]
+	} else if strings.HasPrefix(body, "* CAPABILITY") {
+		prefix = "* CAPABILITY"
+		tokens = strings.Fields(body[len(prefix):])
+	} else {
+		return line
+	}
+
+	kept := tokens[:0]
+	for _, tok := range tokens {
+		if hideIdle && strings.EqualFold(tok, "IDLE") {
+			continue
+		}
+		if hideUTF8 && strings.EqualFold(tok, "UTF8=ACCEPT") {
+			continue
+		}
+		kept = append(kept, tok)
+	}
+	if addID {
+		kept = append(kept, "ID")
+	}
+	out := prefix
+	if len(kept) > 0 {
+		out += " " + strings.Join(kept, " ")
+	}
+	return out + rest + suffix
 }
 
 // ---- session ----
@@ -369,7 +675,7 @@ type session struct {
 	server   *Server
 	username string
 	password string
-	selected bool // INBOX selected
+	selected string // currently selected mailbox, "" when none
 }
 
 func (s *session) Close() error { return nil }
@@ -413,12 +719,15 @@ func (x *xoauth2Server) Next(response []byte) ([]byte, bool, error) {
 }
 
 func (s *session) Select(mailbox string, _ *imap.SelectOptions) (*imap.SelectData, error) {
-	s.selected = true
-	s.server.mu.RLock()
-	n := uint32(len(s.server.msgs))
+	name := canonicalMailbox(mailbox)
+	s.server.mu.Lock()
+	// SELECT on a missing mailbox creates it, like the single-mailbox server
+	// this fake replaces did implicitly.
+	n := uint32(len(s.server.mailboxLocked(name)))
 	uidValidity := s.server.uidValidity
 	uidNext := s.server.nextUID
-	s.server.mu.RUnlock()
+	s.server.mu.Unlock()
+	s.selected = name
 	return &imap.SelectData{
 		Flags:          []imap.Flag{imap.FlagSeen, imap.FlagAnswered, imap.FlagFlagged, imap.FlagDeleted},
 		PermanentFlags: []imap.Flag{imap.FlagSeen},
@@ -428,19 +737,73 @@ func (s *session) Select(mailbox string, _ *imap.SelectOptions) (*imap.SelectDat
 	}, nil
 }
 
-func (s *session) Create(_ string, _ *imap.CreateOptions) error    { return nil }
-func (s *session) Delete(_ string) error                           { return nil }
-func (s *session) Rename(_, _ string, _ *imap.RenameOptions) error { return nil }
-func (s *session) Subscribe(_ string) error                        { return nil }
-func (s *session) Unsubscribe(_ string) error                      { return nil }
+func (s *session) Create(mailbox string, _ *imap.CreateOptions) error {
+	s.server.mu.Lock()
+	defer s.server.mu.Unlock()
+	s.server.mailboxLocked(mailbox)
+	return nil
+}
+
+func (s *session) Delete(mailbox string) error {
+	s.server.mu.Lock()
+	defer s.server.mu.Unlock()
+	delete(s.server.mailboxes, canonicalMailbox(mailbox))
+	return nil
+}
+
+func (s *session) Rename(mailbox, newName string, _ *imap.RenameOptions) error {
+	s.server.mu.Lock()
+	defer s.server.mu.Unlock()
+	old := canonicalMailbox(mailbox)
+	s.server.mailboxes[canonicalMailbox(newName)] = s.server.mailboxes[old]
+	delete(s.server.mailboxes, old)
+	return nil
+}
+
+func (s *session) Subscribe(_ string) error   { return nil }
+func (s *session) Unsubscribe(_ string) error { return nil }
 
 func (s *session) List(w *imapserver.ListWriter, _ string, patterns []string, _ *imap.ListOptions) error {
-	return w.WriteList(&imap.ListData{Mailbox: "INBOX", Delim: '/'})
+	s.server.mu.RLock()
+	names := make([]string, 0, len(s.server.mailboxes))
+	for name := range s.server.mailboxes {
+		names = append(names, name)
+	}
+	s.server.mu.RUnlock()
+	sort.Strings(names)
+
+	if len(patterns) == 0 {
+		patterns = []string{"*"}
+	}
+	for _, name := range names {
+		for _, pattern := range patterns {
+			if matchListPattern(pattern, name) {
+				if err := w.WriteList(&imap.ListData{Mailbox: name, Delim: '/'}); err != nil {
+					return err
+				}
+				break
+			}
+		}
+	}
+	return nil
+}
+
+// matchListPattern is a minimal LIST wildcard matcher: '%' and '*' both match
+// anything, exact patterns are compared case-insensitively (the fake server is
+// deliberately lenient; the real mailbox map stays case-sensitive).
+func matchListPattern(pattern, name string) bool {
+	if pattern == "" || pattern == "*" || pattern == "%" {
+		return true
+	}
+	if strings.HasSuffix(pattern, "*") || strings.HasSuffix(pattern, "%") {
+		return strings.HasPrefix(strings.ToLower(name), strings.ToLower(pattern[:len(pattern)-1]))
+	}
+	return strings.EqualFold(pattern, name)
 }
 
 func (s *session) Status(mailbox string, opts *imap.StatusOptions) (*imap.StatusData, error) {
 	s.server.mu.RLock()
-	n := uint32(len(s.server.msgs))
+	n := uint32(len(s.server.mailboxes[canonicalMailbox(mailbox)]))
 	uidValidity := s.server.uidValidity
 	uidNext := s.server.nextUID
 	s.server.mu.RUnlock()
@@ -457,14 +820,15 @@ func (s *session) Status(mailbox string, opts *imap.StatusOptions) (*imap.Status
 	return d, nil
 }
 
-func (s *session) Append(_ string, r imap.LiteralReader, _ *imap.AppendOptions) (*imap.AppendData, error) {
+func (s *session) Append(mailbox string, r imap.LiteralReader, _ *imap.AppendOptions) (*imap.AppendData, error) {
 	raw, err := io.ReadAll(r)
 	if err != nil {
 		return nil, err
 	}
-	s.server.Deliver(raw)
+	s.server.DeliverTo(mailbox, raw)
 	s.server.mu.RLock()
-	uid := s.server.msgs[len(s.server.msgs)-1].UID
+	msgs := s.server.mailboxes[canonicalMailbox(mailbox)]
+	uid := msgs[len(msgs)-1].UID
 	uidValidity := s.server.uidValidity
 	s.server.mu.RUnlock()
 	return &imap.AppendData{UID: uid, UIDValidity: uidValidity}, nil
@@ -472,7 +836,7 @@ func (s *session) Append(_ string, r imap.LiteralReader, _ *imap.AppendOptions) 
 
 func (s *session) Poll(w *imapserver.UpdateWriter, _ bool) error {
 	s.server.mu.RLock()
-	n := uint32(len(s.server.msgs))
+	n := uint32(len(s.server.mailboxes[s.selected]))
 	s.server.mu.RUnlock()
 	return w.WriteNumMessages(n)
 }
@@ -488,7 +852,7 @@ func (s *session) Idle(w *imapserver.UpdateWriter, stop <-chan struct{}) error {
 			return nil
 		case <-notifyCh:
 			s.server.mu.RLock()
-			n := uint32(len(s.server.msgs))
+			n := uint32(len(s.server.mailboxes[s.selected]))
 			s.server.mu.RUnlock()
 			if err := w.WriteNumMessages(n); err != nil {
 				return err
@@ -497,14 +861,15 @@ func (s *session) Idle(w *imapserver.UpdateWriter, stop <-chan struct{}) error {
 	}
 }
 
-func (s *session) Unselect() error { s.selected = false; return nil }
+func (s *session) Unselect() error { s.selected = ""; return nil }
 
 func (s *session) Expunge(_ *imapserver.ExpungeWriter, uidSet *imap.UIDSet) error {
 	s.server.mu.Lock()
 	defer s.server.mu.Unlock()
 
-	kept := s.server.msgs[:0]
-	for _, m := range s.server.msgs {
+	msgs := s.server.mailboxes[s.selected]
+	kept := msgs[:0]
+	for _, m := range msgs {
 		if !m.Deleted {
 			kept = append(kept, m)
 			continue
@@ -514,13 +879,13 @@ func (s *session) Expunge(_ *imapserver.ExpungeWriter, uidSet *imap.UIDSet) erro
 			kept = append(kept, m)
 		}
 	}
-	s.server.msgs = kept
+	s.server.mailboxes[s.selected] = kept
 	return nil
 }
 
 func (s *session) Search(numKind imapserver.NumKind, criteria *imap.SearchCriteria, _ *imap.SearchOptions) (*imap.SearchData, error) {
 	s.server.mu.RLock()
-	msgs := append([]*Message(nil), s.server.msgs...)
+	msgs := append([]*Message(nil), s.server.mailboxes[s.selected]...)
 	s.server.mu.RUnlock()
 
 	wantUnseen := false
@@ -573,7 +938,7 @@ func (s *session) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, options *
 		s.server.onFetch(s.server)
 	}
 	s.server.mu.RLock()
-	msgs := append([]*Message(nil), s.server.msgs...)
+	msgs := append([]*Message(nil), s.server.mailboxes[s.selected]...)
 	s.server.mu.RUnlock()
 
 	for i, m := range msgs {
@@ -583,10 +948,16 @@ func (s *session) Fetch(w *imapserver.FetchWriter, numSet imap.NumSet, options *
 		}
 		s.server.mu.Lock()
 		s.server.fetchHits[m.UID]++
+		if len(options.BodySection) > 0 {
+			s.server.bodyHits[m.UID]++
+		}
 		s.server.mu.Unlock()
 		rw := w.CreateMessage(seqNum)
 		if options.UID {
 			rw.WriteUID(m.UID)
+		}
+		if options.RFC822Size {
+			rw.WriteRFC822Size(int64(len(m.Raw)))
 		}
 		if options.Envelope {
 			rw.WriteEnvelope(&imap.Envelope{MessageID: messageHeader(m.Raw, "Message-Id")})
@@ -622,7 +993,7 @@ func (s *session) Store(w *imapserver.FetchWriter, numSet imap.NumSet, flags *im
 		}
 	}
 
-	for i, m := range s.server.msgs {
+	for i, m := range s.server.mailboxes[s.selected] {
 		if numSetContains(numSet, m.UID, uint32(i+1)) {
 			applyFlags(m)
 		}
@@ -630,7 +1001,7 @@ func (s *session) Store(w *imapserver.FetchWriter, numSet imap.NumSet, flags *im
 	return nil
 }
 
-func (s *session) Copy(numSet imap.NumSet, _ string) (*imap.CopyData, error) {
+func (s *session) Copy(numSet imap.NumSet, dest string) (*imap.CopyData, error) {
 	s.server.mu.Lock()
 	defer s.server.mu.Unlock()
 	if s.server.copyFail {
@@ -639,53 +1010,61 @@ func (s *session) Copy(numSet imap.NumSet, _ string) (*imap.CopyData, error) {
 	if s.server.copyNoUID {
 		return nil, nil
 	}
-	// Assign a new UID to the copy so callers can capture the destination UID
-	// from CopyData.DestUIDs (needed by MoveToQuarantine's UID capture logic).
-	newUID := s.server.nextUID
-	s.server.nextUID++
+	return s.server.copyLocked(s.server.mailboxes[s.selected], numSet, dest), nil
+}
 
-	srcUIDs := numSetUIDs(numSet, s.server.msgs)
-	if len(srcUIDs) == 0 {
-		// Both SourceUIDs and DestUIDs must be non-empty for the COPYUID
-		// response code to encode correctly.
-		srcUIDs = imap.UIDSetNum(newUID - 1)
+// copyLocked copies the messages addressed by numSet from src into dest,
+// assigning new UIDs. It returns COPYUID data, or nil when nothing matched so
+// the server sends a plain OK (an empty sequence set cannot be encoded).
+// Caller holds fs.mu.
+func (fs *Server) copyLocked(src []*Message, numSet imap.NumSet, dest string) *imap.CopyData {
+	var srcUIDs, destUIDs imap.UIDSet
+	var copied []*Message
+	for i, m := range src {
+		if !numSetContains(numSet, m.UID, uint32(i+1)) {
+			continue
+		}
+		newUID := fs.nextUID
+		fs.nextUID++
+		srcUIDs.AddNum(m.UID)
+		destUIDs.AddNum(newUID)
+		copied = append(copied, &Message{
+			Raw:  append([]byte(nil), m.Raw...),
+			UID:  newUID,
+			Seen: m.Seen,
+		})
 	}
-
+	if len(copied) == 0 {
+		return nil
+	}
+	name := canonicalMailbox(dest)
+	fs.mailboxes[name] = append(fs.mailboxes[name], copied...)
 	return &imap.CopyData{
-		UIDValidity: s.server.uidValidity,
+		UIDValidity: fs.uidValidity,
 		SourceUIDs:  srcUIDs,
-		DestUIDs:    imap.UIDSetNum(newUID),
-	}, nil
+		DestUIDs:    destUIDs,
+	}
 }
 
 // Move implements imapserver.SessionMove for tests that advertise MOVE.
-func (s *session) Move(w *imapserver.MoveWriter, numSet imap.NumSet, _ string) error {
+func (s *session) Move(w *imapserver.MoveWriter, numSet imap.NumSet, dest string) error {
 	s.server.mu.Lock()
 	if s.server.copyFail {
 		s.server.mu.Unlock()
 		return fmt.Errorf("testserver: MOVE failed (injected)")
 	}
-	newUID := s.server.nextUID
-	s.server.nextUID++
-	srcUIDs := numSetUIDs(numSet, s.server.msgs)
-	if len(srcUIDs) == 0 {
-		srcUIDs = imap.UIDSetNum(newUID - 1)
-	}
-	data := &imap.CopyData{
-		UIDValidity: s.server.uidValidity,
-		SourceUIDs:  srcUIDs,
-		DestUIDs:    imap.UIDSetNum(newUID),
-	}
+	src := s.server.mailboxes[s.selected]
+	data := s.server.copyLocked(src, numSet, dest)
 	var expunged []uint32
-	kept := s.server.msgs[:0]
-	for i, m := range s.server.msgs {
+	kept := src[:0]
+	for i, m := range src {
 		if numSetContains(numSet, m.UID, uint32(i+1)) {
 			expunged = append(expunged, uint32(i+1))
 			continue
 		}
 		kept = append(kept, m)
 	}
-	s.server.msgs = kept
+	s.server.mailboxes[s.selected] = kept
 	s.server.mu.Unlock()
 
 	if err := w.WriteCopyData(data); err != nil {
@@ -711,17 +1090,6 @@ func numSetContains(set imap.NumSet, uid imap.UID, seqNum uint32) bool {
 		return s.Contains(seqNum)
 	}
 	return false
-}
-
-// numSetUIDs resolves a NumSet to the UIDs of the matching messages.
-func numSetUIDs(set imap.NumSet, msgs []*Message) imap.UIDSet {
-	var uids imap.UIDSet
-	for i, m := range msgs {
-		if numSetContains(set, m.UID, uint32(i+1)) {
-			uids.AddNum(m.UID)
-		}
-	}
-	return uids
 }
 
 // messageHeader returns a header value of a raw message, or "" when it cannot

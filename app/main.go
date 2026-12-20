@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -188,6 +189,18 @@ func main() {
 	}
 	feedManager := feeds.New(cfg.FeedsCacheDir, gdb, log)
 	feedManager.SetPhishTankKey(cfg.PhishTankKey)
+	// Generic MISP/CSV feeds are optional: a malformed spec is logged and
+	// skipped so a typo can never stop mail processing.
+	if defs, err := feeds.ParseFeedDefinitions(cfg.MISPFeeds); err != nil {
+		log.Warn("ignoring invalid MAILHOOK_MISP_FEEDS", "err", err)
+	} else if len(defs) > 0 {
+		if cfg.MISPAPIKey != "" {
+			for i := range defs {
+				defs[i].Auth = feeds.FeedAuth{Header: "Authorization", Key: cfg.MISPAPIKey}
+			}
+		}
+		feedManager.SetExtraFeeds(defs)
+	}
 	urlCheck := scanners.NewURLCheck(feedManager, log)
 	urlUnshorten := scanners.NewURLUnshorten(feedManager, cfg, log)
 	nrdCheck := scanners.NewNRDCheck(gdb, cfg, log)
@@ -200,8 +213,11 @@ func main() {
 
 	htmlSmuggling := scanners.NewHTMLSmuggling(cfg, log)
 	hiddenText := scanners.NewHiddenTextDetect(cfg, log)
+	urlLexical := scanners.NewURLLexical(cfg)
+	headerAnomaly := scanners.NewHeaderAnomaly(cfg)
 	identityRisk := scanners.NewIdentityRisk(cfg.ProtectedDomains, cfg.VIPIdentities)
 	authAnalysis := scanners.NewAuthAnalysis()
+	becScanner := scanners.NewBEC(cfg)
 	archiveInspect := scanners.NewArchiveInspect()
 	oleInspect := scanners.NewOLEInspect()
 	pdfInspect := scanners.NewPDFInspect()
@@ -216,7 +232,7 @@ func main() {
 	}
 	defer onnxScanner.Close()
 
-	allScanners := []pipeline.Scanner{rspamd, clamav, yaraScanner, urlCheck, urlUnshorten, nrdCheck, ipRep, vt, htmlSmuggling, hiddenText, identityRisk, authAnalysis, archiveInspect, oleInspect, pdfInspect, pdfQR, domainRep, safeBrowsing, mbScanner, onnxScanner}
+	allScanners := []pipeline.Scanner{rspamd, clamav, yaraScanner, urlCheck, urlUnshorten, urlLexical, headerAnomaly, nrdCheck, ipRep, vt, htmlSmuggling, hiddenText, identityRisk, authAnalysis, becScanner, archiveInspect, oleInspect, pdfInspect, pdfQR, domainRep, safeBrowsing, mbScanner, onnxScanner}
 
 	// Apply persisted scanner enabled states
 	for _, sc := range allScanners {
@@ -230,7 +246,7 @@ func main() {
 		}
 	}
 
-	settingsScanners := []handlers.ScannerEnabler{rspamd, clamav, yaraScanner, urlCheck, urlUnshorten, nrdCheck, ipRep, vt, htmlSmuggling, hiddenText, identityRisk, authAnalysis, archiveInspect, oleInspect, pdfInspect, pdfQR, domainRep, safeBrowsing, mbScanner, onnxScanner}
+	settingsScanners := []handlers.ScannerEnabler{rspamd, clamav, yaraScanner, urlCheck, urlUnshorten, urlLexical, headerAnomaly, nrdCheck, ipRep, vt, htmlSmuggling, hiddenText, identityRisk, authAnalysis, becScanner, archiveInspect, oleInspect, pdfInspect, pdfQR, domainRep, safeBrowsing, mbScanner, onnxScanner}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -316,6 +332,12 @@ func main() {
 	// race-free, and newly created accounts are immediately available for actions.
 	registry := handlers.NewAccountRegistry()
 
+	// The sandbox worker escalates asynchronously and has no per-account
+	// actions of its own: resolve them through the same live registry the
+	// pipeline and the HTTP action handlers use (IMAP accounts, Microsoft 365
+	// and Google Workspace connectors).
+	sandboxWorker.SetActioner(&sandboxActioner{gdb: gdb, registry: registry, log: log})
+
 	enterpriseMgr := enterprise.NewManager(gdb, log, enterprise.ManagerConfig{
 		PublicBaseURL: cfg.PublicBaseURL,
 		SyncInterval:  cfg.EnterpriseSyncInterval,
@@ -328,7 +350,10 @@ func main() {
 		Unregister: registry.Remove,
 	})
 
-	accountMgr := imaplib.NewManager(ctx, gdb, log)
+	// Bound IMAP fetch memory by the same per-email size the pipeline accepts.
+	// MaxEmailSizeMB == 0 yields zero Limits, i.e. no explicit budget.
+	imapLimits := imaplib.Limits{MaxMessageBytes: int64(cfg.MaxEmailSizeMB) << 20}
+	accountMgr := imaplib.NewManager(ctx, gdb, log, imaplib.WithLimits(imapLimits))
 
 	makeOnEmail := func(account config.AccountConfig) imaplib.OnEmailFn {
 		if err := enterprise.EnsureIMAPAccount(gdb, account); err != nil {
@@ -382,7 +407,7 @@ func main() {
 					p.ProcessMessageBackfill(ctx, connectors.InboundMessage{Ref: ref, Raw: raw, Source: db.SourceBackfill})
 				}
 			}
-			bf := imaplib.NewBackfillScanner(acfg, gdb, makeBackfillEmail(acfg), log)
+			bf := imaplib.NewBackfillScanner(acfg, gdb, makeBackfillEmail(acfg), log, imaplib.WithLimits(imapLimits))
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -485,6 +510,7 @@ func main() {
 	microsoftWebhook := enterprise.NewMicrosoftWebhookHandler(gdb, log, enterpriseMgr.Wake)
 	googleWebhook := enterprise.NewGoogleWebhookHandler(gdb, log, enterpriseMgr.Wake)
 	connectorStatusHandler := handlers.NewConnectorStatusHandler(gdb)
+	dmarcHandler := handlers.NewDMARCHandler(gdb)
 	enterpriseAdmin := handlers.NewEnterpriseAdminHandler(gdb, authMiddleware, sessions, enterpriseMgr.Wake, enterpriseMgr.Reconfigure, log)
 	allowlistsHandler := handlers.NewAllowlistsHandler(gdb, authMiddleware, log)
 	settingsHandler := handlers.NewSettingsHandler(gdb, cfg, feedManager, feedManager, yaraScanner, notifier, vt, ipRep, settingsScanners, rspamd, clamav, accountMgr, makeOnEmail, registry, sessions, authMiddleware, log)
@@ -519,6 +545,7 @@ func main() {
 	// Protected pages
 	mux.HandleFunc("GET /", authMiddleware.Require(dashHandler.GetDashboard))
 	mux.HandleFunc("GET /quarantine", authMiddleware.Require(dashHandler.GetQuarantine))
+	mux.HandleFunc("GET /mail", authMiddleware.Require(dashHandler.GetMail))
 	mux.HandleFunc("GET /backfill", authMiddleware.Require(dashHandler.GetBackfill))
 	mux.HandleFunc("GET /stats", authMiddleware.Require(dashHandler.GetStats))
 	mux.HandleFunc("GET /allowlists", authMiddleware.Require(allowlistsHandler.GetAllowlists))
@@ -528,11 +555,13 @@ func main() {
 	mux.HandleFunc("GET /enterprise", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(enterpriseAdmin.GetOperations))
 	mux.HandleFunc("GET /enterprise/users", authMiddleware.RequireRole(db.RoleAdmin)(enterpriseAdmin.GetUsers))
 	mux.HandleFunc("GET /enterprise/policies", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(enterpriseAdmin.GetPolicies))
+	mux.HandleFunc("GET /enterprise/sandbox", authMiddleware.RequireRole(db.RoleAdmin)(enterpriseAdmin.GetSandbox))
 
 	// API — read-only
 	mux.HandleFunc("POST /api/scan", authMiddleware.Require(scanHandler.PostScan))
 	mux.HandleFunc("GET /api/events", authMiddleware.Require(sseHandler.GetEvents))
 	mux.HandleFunc("GET /api/scans", authMiddleware.Require(emailsHandler.ListScans))
+	mux.HandleFunc("GET /api/mail", authMiddleware.Require(emailsHandler.ListMail))
 	mux.HandleFunc("GET /api/scans/", authMiddleware.Require(emailsHandler.GetScan))
 	mux.HandleFunc("GET /api/eml/", authMiddleware.Require(emailsHandler.DownloadEML))
 	mux.HandleFunc("GET /api/preview/", authMiddleware.Require(emailsHandler.PreviewHTML))
@@ -541,6 +570,7 @@ func main() {
 	mux.HandleFunc("GET /api/blocklist", authMiddleware.Require(allowlistsHandler.ListBlocklist))
 	mux.HandleFunc("GET /api/export", authMiddleware.Require(emailsHandler.Export))
 	mux.HandleFunc("GET /api/connectors", authMiddleware.Require(connectorStatusHandler.List))
+	mux.HandleFunc("GET /api/dmarc/summary", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(dmarcHandler.GetSummary))
 
 	// API — mutating (CSRF required)
 	csrf := authMiddleware.CSRF
@@ -599,6 +629,7 @@ func main() {
 	mux.HandleFunc("POST /api/enterprise/policies/simulate", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(enterpriseAdmin.SimulatePolicy)))
 	mux.HandleFunc("POST /api/enterprise/feedback", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(enterpriseAdmin.Feedback)))
 	mux.HandleFunc("POST /api/enterprise/events/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(enterpriseAdmin.ReplayEvent)))
+	mux.HandleFunc("POST /api/enterprise/sandbox/replay", authMiddleware.RequireRole(db.RoleAdmin)(csrf(enterpriseAdmin.ReplaySandbox)))
 	mux.HandleFunc("POST /api/enterprise/connectors", authMiddleware.RequireRole(db.RoleAdmin)(csrf(enterpriseAdmin.CreateConnector)))
 	mux.HandleFunc("POST /api/enterprise/notifications", authMiddleware.RequireRole(db.RoleAdmin)(csrf(enterpriseAdmin.CreateNotification)))
 
@@ -681,6 +712,146 @@ func main() {
 	case <-time.After(30 * time.Second):
 		log.Warn("MailHook shutdown timed out — forcing exit")
 	}
+}
+
+// sandboxActioner implements sandbox.MessageActioner. The detonation worker
+// runs outside any one account's pipeline, so the live connector registry is
+// consulted per message: IMAP accounts are keyed by account name and
+// enterprise connectors by provider:connectorID, exactly as the pipeline and
+// the HTTP action handlers resolve them.
+type sandboxActioner struct {
+	gdb      *db.DB
+	registry *handlers.AccountRegistry
+	log      *slog.Logger
+}
+
+// providerActionRetryDelays mirrors the pipeline's action backoff. Only
+// failures classified as transient are retried: a provider move is not
+// idempotent, so an ambiguous timeout must not be attempted twice.
+var providerActionRetryDelays = []time.Duration{0, time.Second, 2 * time.Second, 4 * time.Second}
+
+// Quarantine moves an escalated message to its provider's quarantine folder.
+// The worker already claimed the scan (INBOX→QUARANTINED); this method only
+// performs the provider side and persists the resulting identity. It returns
+// an error only when the message was not moved, so the worker can revert the
+// claim and leave the escalated verdict in place.
+func (a *sandboxActioner) Quarantine(ctx context.Context, scan db.Scan, actor string) error {
+	if actor == "" {
+		actor = "auto"
+	}
+	ref, err := sandbox.MessageRefForScan(a.gdb, &scan)
+	if err != nil {
+		return err
+	}
+	if a.registry == nil {
+		return fmt.Errorf("no provider action registry is configured")
+	}
+	act, ok := a.registry.GetActions(ref.RegistryKey())
+	if !ok {
+		return fmt.Errorf("no provider action handler for %q", ref.RegistryKey())
+	}
+	moved := ref
+	var moveErr error
+	for _, delay := range providerActionRetryDelays {
+		if delay > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+		moved, moveErr = act.MoveToQuarantine(ctx, ref)
+		if moveErr == nil {
+			break
+		}
+		if !isTransientActionError(moveErr) {
+			return moveErr
+		}
+		a.log.Warn("sandbox provider action attempt failed",
+			"scan_id", scan.ID, "message", ref.SafeLogID(), "err", moveErr)
+	}
+	if moveErr != nil {
+		return moveErr
+	}
+	if err := a.recordQuarantine(&scan, moved, actor); err != nil {
+		// The message did move: keep the claimed status and surface the
+		// identity divergence instead of reporting failure (which would put
+		// the scan back to INBOX while the mail is quarantined).
+		a.log.Error("sandbox quarantine identity persist failed", "scan_id", scan.ID, "err", err)
+		a.auditDesync(&scan, err)
+	}
+	return nil
+}
+
+// recordQuarantine persists the provider identity returned by the move and
+// appends the SANDBOX_QUARANTINE audit entry in one transaction.
+func (a *sandboxActioner) recordQuarantine(scan *db.Scan, ref connectors.MessageRef, actor string) error {
+	now := time.Now()
+	return a.gdb.Write(func(tx *gorm.DB) error {
+		updates := map[string]any{
+			"provider_message_id": ref.ExternalID,
+			"provider_folder_id":  ref.FolderID,
+			"account_uid":         ref.DedupKey(),
+			"actioned_by":         actor,
+			"actioned_at":         now,
+			"updated_at":          now,
+		}
+		if ref.Provider == connectors.ProviderIMAP {
+			updates["imap_mailbox"] = ref.FolderID
+			if ref.LegacyUID > 0 {
+				updates["imap_uid"] = ref.LegacyUID
+			}
+		}
+		if err := tx.Model(scan).Updates(updates).Error; err != nil {
+			return err
+		}
+		return db.AppendAuditTx(tx, &db.AuditLog{
+			OrganizationID: scan.OrganizationID,
+			ScanID:         scan.ID,
+			Action:         sandbox.AuditActionQuarantine,
+			Actor:          actor,
+			Note:           fmt.Sprintf("sandbox escalation quarantined message in %q", ref.FolderID),
+			CreatedAt:      now,
+		})
+	})
+}
+
+// auditDesync records a provider/DB divergence after a successful move whose
+// new identity could not be persisted.
+func (a *sandboxActioner) auditDesync(scan *db.Scan, cause error) {
+	if err := a.gdb.Write(func(tx *gorm.DB) error {
+		return db.AppendAuditTx(tx, &db.AuditLog{
+			OrganizationID: scan.OrganizationID,
+			ScanID:         scan.ID,
+			Action:         "QUAR_DESYNC",
+			Actor:          "auto",
+			Note:           fmt.Sprintf("sandbox quarantine identity persist failed: %v", cause),
+			CreatedAt:      time.Now(),
+		})
+	}); err != nil {
+		a.log.Error("sandbox quarantine desync audit failed", "scan_id", scan.ID, "err", err)
+	}
+}
+
+// isTransientActionError reports whether a provider action failure clearly
+// happened before the request could be applied (DNS resolution, dial). This
+// mirrors the pipeline's classification so both paths retry the same cases.
+func isTransientActionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return opErr.Op == "dial"
+	}
+	return false
 }
 
 // durationUntilHour returns the time until the next occurrence of hour:00 local time.

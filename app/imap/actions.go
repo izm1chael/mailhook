@@ -13,17 +13,39 @@ import (
 	"github.com/izm1chael/mailhook/connectors"
 )
 
+// actionTimeout bounds a single IMAP action attempt (dial, SELECT and the
+// mutation). It is a variable so tests can shorten it.
+var actionTimeout = 60 * time.Second
+
 // Actions performs IMAP mutations (move, delete, flag) on messages.
-// Each method opens a dedicated TLS connection so the IDLE listener connection
-// is never interrupted.
+// Authenticated connections are reused through a small per-account pool, so
+// the IDLE listener connection is never interrupted and each action does not
+// pay for a fresh TLS handshake and LOGIN.
 type Actions struct {
 	account config.AccountConfig
 	log     *slog.Logger
+	opts    options
 }
 
 // NewActions returns an Actions bound to the given account.
-func NewActions(account config.AccountConfig, log *slog.Logger) *Actions {
-	return &Actions{account: account, log: log}
+func NewActions(account config.AccountConfig, log *slog.Logger, opts ...Option) *Actions {
+	return &Actions{account: account, log: log, opts: applyOptions(opts)}
+}
+
+// pool returns the connection pool shared by all Actions of this account.
+func (a *Actions) pool() *connPool { return actionPoolFor(a.account, a.opts) }
+
+// Close closes the account's pooled action connections. A later Actions call
+// for the same account gets a fresh pool.
+func (a *Actions) Close() {
+	key := actionPoolKey(a.account)
+	actionPools.Lock()
+	p := actionPools.m[key]
+	delete(actionPools.m, key)
+	actionPools.Unlock()
+	if p != nil {
+		p.close()
+	}
 }
 
 func imapUID(ref connectors.MessageRef) (uint32, error) {
@@ -133,12 +155,6 @@ func (a *Actions) BulkDeleteMessages(ctx context.Context, refs []connectors.Mess
 		uids = append(uids, uid)
 	}
 	return a.bulkDeleteMessages(ctx, mailbox, uids)
-}
-
-// freshClient dials a new authenticated IMAP connection for the account.
-// It honors ctx for both the TCP dial and subsequent command deadlines.
-func (a *Actions) freshClient(ctx context.Context) (*imapclient.Client, error) {
-	return dialAccount(ctx, a.account, nil)
 }
 
 // MoveToQuarantine moves uid from mailbox to the configured quarantine folder.
@@ -431,24 +447,33 @@ func (a *Actions) expungeUIDs(c *imapclient.Client, uids []imap.UID) error {
 
 // EnsureFolderExists creates the quarantine folder if it does not exist.
 func (a *Actions) EnsureFolderExists(ctx context.Context) error {
-	c, err := a.freshClient(ctx)
+	ctx, cancel := context.WithTimeout(ctx, actionTimeout)
+	defer cancel()
+
+	pc, err := a.pool().acquire(ctx)
 	if err != nil {
 		return err
 	}
-	defer c.Logout()
+	reusable := false
+	defer func() { a.pool().release(pc, reusable) }()
 
-	listData, err := c.List("", a.account.Quarantine, nil).Collect()
+	listData, err := pc.client.List("", a.account.Quarantine, nil).Collect()
 	if err != nil {
 		return fmt.Errorf("list folders: %w", err)
 	}
 	for _, mb := range listData {
 		if mb.Mailbox == a.account.Quarantine {
+			reusable = true
 			return nil // already exists
 		}
 	}
 
 	a.log.Info("creating quarantine folder", "account", a.account.Name, "folder", a.account.Quarantine)
-	return c.Create(a.account.Quarantine, nil).Wait()
+	if err := pc.client.Create(a.account.Quarantine, nil).Wait(); err != nil {
+		return err
+	}
+	reusable = true
+	return nil
 }
 
 // withRetry calls fn up to attempts times, waiting delay*2^i between failures.
@@ -470,15 +495,20 @@ func withRetry(ctx context.Context, attempts int, delay time.Duration, fn func()
 	return err
 }
 
-// withSelectedMailbox opens a fresh connection, selects mailbox, runs fn, then logs out.
+// withSelectedMailbox borrows a pooled connection, selects mailbox, runs fn,
+// then returns the connection for reuse (or closes it when the attempt failed).
 func (a *Actions) withSelectedMailbox(ctx context.Context, mailbox string, fn func(*imapclient.Client) error) error {
-	c, err := a.freshClient(ctx)
+	ctx, cancel := context.WithTimeout(ctx, actionTimeout)
+	defer cancel()
+
+	pc, err := a.pool().acquire(ctx)
 	if err != nil {
 		return err
 	}
-	defer c.Logout()
+	reusable := false
+	defer func() { a.pool().release(pc, reusable) }()
 
-	selectData, err := c.Select(mailbox, nil).Wait()
+	selectData, err := pc.client.Select(mailbox, nil).Wait()
 	if err != nil {
 		return fmt.Errorf("select %s: %w", mailbox, err)
 	}
@@ -491,5 +521,9 @@ func (a *Actions) withSelectedMailbox(ctx context.Context, mailbox string, fn fu
 			"account", a.account.Name, "mailbox", mailbox, "previous", previous, "current", selectData.UIDValidity)
 		return fmt.Errorf("uidvalidity for %q changed (%d -> %d); refusing UID-based action", mailbox, previous, selectData.UIDValidity)
 	}
-	return fn(c)
+	if err := fn(pc.client); err != nil {
+		return err
+	}
+	reusable = true
+	return nil
 }

@@ -16,6 +16,11 @@ scanning and versioned policy pipeline before MailHook applies the selected prov
 The web dashboard supports review, release, named operators, MFA/RBAC, audit, connector
 health, policy simulation, dead-letter replay, notifications, and allow/block-list management.
 
+> **MailHook is a mailbox client, not an SMTP MTA.** It does not listen for, accept or relay
+> inbound SMTP mail. It reads mail from mailboxes it is configured to monitor (IMAP IDLE or
+> provider APIs) and acts on it through the same provider. If you need an SMTP front door,
+> put your existing mail server or relay in front of the mailboxes MailHook watches.
+
 MailHook ships as a single Go binary (CGO is used for YARA) and runs alongside Rspamd and
 ClamAV. This README is the full documentation: it covers features, architecture, every
 supported installation and deployment method, configuration, operations, and development.

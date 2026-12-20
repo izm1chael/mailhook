@@ -18,15 +18,18 @@ type Manager struct {
 	parentCtx context.Context
 	gdb       *db.DB
 	log       *slog.Logger
+	opts      []Option
 }
 
 // NewManager returns a Manager whose per-account goroutines are children of parentCtx.
-func NewManager(parentCtx context.Context, gdb *db.DB, log *slog.Logger) *Manager {
+// Options are forwarded to every Listener the Manager starts (e.g. WithLimits).
+func NewManager(parentCtx context.Context, gdb *db.DB, log *slog.Logger, opts ...Option) *Manager {
 	return &Manager{
 		cancels:   make(map[string]context.CancelFunc),
 		parentCtx: parentCtx,
 		gdb:       gdb,
 		log:       log,
+		opts:      opts,
 	}
 }
 
@@ -48,11 +51,11 @@ func (m *Manager) Start(account config.AccountConfig, onEmail OnEmailFn) error {
 	m.workers.Add(2)
 	go func() {
 		defer m.workers.Done()
-		NewListener(account, m.gdb, onEmail, m.log).Run(ctx)
+		NewListener(account, m.gdb, onEmail, m.log, m.opts...).Run(ctx)
 	}()
 	go func() {
 		defer m.workers.Done()
-		NewRecovery(account, m.gdb, onEmail, m.log).Run(ctx)
+		NewRecovery(account, m.gdb, onEmail, m.log, m.opts...).Run(ctx)
 	}()
 	return nil
 }

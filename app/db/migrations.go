@@ -33,6 +33,9 @@ var migrations = []versionedMigration{
 	{12, "add immutable scan origin identity and search indexes", migrateV12OriginIdentity},
 	{13, "add audit hash chain, backfill existing entries and install append-only guards", migrateV13AuditChain},
 	{14, "add durable sandbox detonation queue and scans.sandbox_results", nil},
+	{15, "add DMARC aggregate report tables, scans.dmarc_report_count and indexes", nil},
+	{16, "add enterprise audit hash chain and backfill existing entries", migrateV16EnterpriseAuditChain},
+	{17, "scope allowlists and daily stats to organizations", migrateV17OrganizationScope},
 }
 
 // migrateV10EnterpriseSuite revokes pre-enterprise sessions. AutoMigrate runs
@@ -183,6 +186,119 @@ func migrateV13AuditChain(tx *gorm.DB) error {
 	return nil
 }
 
+// migrateV16EnterpriseAuditChain seals every existing enterprise audit row into
+// its per-organization hash chain, mirroring migrateV13AuditChain. It is
+// idempotent: hashes are recomputed purely from stored row fields, and the
+// canonical encoder normalizes NULL Details to {}, so a retry after a crash
+// yields the same chain. The append-only triggers (which would reject these
+// backfill updates) are dropped here and reinstalled by installAuditGuards
+// after all migrations have run.
+func migrateV16EnterpriseAuditChain(tx *gorm.DB) error {
+	if err := dropAuditGuards(tx); err != nil {
+		return err
+	}
+	var rows []EnterpriseAuditLog
+	if err := tx.Order("id ASC").Find(&rows).Error; err != nil {
+		return fmt.Errorf("load enterprise audit rows: %w", err)
+	}
+	heads := make(map[uint]string)
+	for i := range rows {
+		row := &rows[i]
+		prev := heads[row.OrganizationID]
+		hash, err := ComputeEnterpriseAuditEntryHash(row, prev)
+		if err != nil {
+			return err
+		}
+		if err := tx.Model(&EnterpriseAuditLog{}).Where("id = ?", row.ID).
+			Updates(map[string]any{"prev_hash": prev, "entry_hash": hash}).Error; err != nil {
+			return fmt.Errorf("seal enterprise audit row %d: %w", row.ID, err)
+		}
+		heads[row.OrganizationID] = hash
+	}
+	return nil
+}
+
+// migrateV17OrganizationScope assigns the previously global allow/block lists
+// and daily statistics to an organization. Pre-enterprise rows belong to the
+// first organization; a deployment with no organization yet keeps them in
+// organization 0, the legacy single-tenant owner.
+//
+// daily_stats used date as its primary key, so AutoMigrate can only add the
+// organization_id column; the table is rebuilt here with (organization_id, date)
+// as the primary key so every organization keeps its own row per day.
+func migrateV17OrganizationScope(tx *gorm.DB) error {
+	var orgID uint
+	if err := tx.Model(&Organization{}).Order("id ASC").Limit(1).Pluck("id", &orgID).Error; err != nil {
+		return fmt.Errorf("find first organization: %w", err)
+	}
+
+	if err := rebuildDailyStatsForOrganization(tx, orgID); err != nil {
+		return err
+	}
+
+	// AutoMigrate creates the new composite unique indexes but never drops the
+	// old global ones, which would still forbid the same entry in two orgs.
+	for _, index := range []string{"idx_whitelists_entry", "idx_blocklists_entry"} {
+		if err := tx.Exec("DROP INDEX IF EXISTS " + index).Error; err != nil {
+			return fmt.Errorf("drop legacy index %s: %w", index, err)
+		}
+	}
+	for _, stmt := range []string{
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_org_whitelist_entry ON whitelists(organization_id, entry)",
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_org_blocklist_entry ON blocklists(organization_id, entry)",
+	} {
+		if err := tx.Exec(stmt).Error; err != nil {
+			return fmt.Errorf("create organization unique index: %w", err)
+		}
+	}
+
+	for _, model := range []interface{}{&Whitelist{}, &Blocklist{}} {
+		if err := tx.Model(model).
+			Where("organization_id IS NULL OR organization_id = 0").
+			Update("organization_id", orgID).Error; err != nil {
+			return fmt.Errorf("backfill %T organization: %w", model, err)
+		}
+	}
+	return nil
+}
+
+// rebuildDailyStatsForOrganization recreates daily_stats with the composite
+// (organization_id, date) primary key. SQLite cannot alter a primary key, and
+// the old date-only key can hold just one row per day across all organizations.
+func rebuildDailyStatsForOrganization(tx *gorm.DB, orgID uint) error {
+	const legacy = "daily_stats_legacy"
+	if tx.Migrator().HasTable(legacy) {
+		if err := tx.Migrator().DropTable(legacy); err != nil {
+			return fmt.Errorf("drop stale %s: %w", legacy, err)
+		}
+	}
+	if err := tx.Migrator().RenameTable("daily_stats", legacy); err != nil {
+		return fmt.Errorf("rename daily_stats: %w", err)
+	}
+	// AutoMigrate already created this index on the old table before versioned
+	// migrations ran. Index names are global in SQLite, so it must be dropped
+	// before the recreated table can have its own.
+	if err := tx.Exec("DROP INDEX IF EXISTS idx_daily_stats_organization_id").Error; err != nil {
+		return fmt.Errorf("drop daily stats organization index: %w", err)
+	}
+	if err := tx.AutoMigrate(&DailyStat{}); err != nil {
+		return fmt.Errorf("recreate daily_stats: %w", err)
+	}
+	// Preserve an organization already assigned (e.g. a rerun after a manual
+	// repair); everything else falls into the backfilled organization.
+	if err := tx.Exec(`INSERT INTO daily_stats
+		(organization_id, date, total, clean, spam, phish, malware, suspicious, released, deleted, learned_ham, learned_spam)
+		SELECT CASE WHEN organization_id <> 0 THEN organization_id ELSE ? END,
+			date, total, clean, spam, phish, malware, suspicious, released, deleted, learned_ham, learned_spam
+		FROM daily_stats_legacy`, orgID).Error; err != nil {
+		return fmt.Errorf("copy daily stats: %w", err)
+	}
+	if err := tx.Migrator().DropTable(legacy); err != nil {
+		return fmt.Errorf("drop %s: %w", legacy, err)
+	}
+	return nil
+}
+
 // auditGuards makes the audit tables append-only at the storage layer, so even
 // a compromised application process (or a direct sqlite3 edit) cannot rewrite
 // history without dropping a trigger first. Tests that intentionally tamper
@@ -255,6 +371,8 @@ func (d *DB) Migrate() error {
 		&CustomFeedEntry{},
 		&NRDCache{},
 		&MalwareBazaarHash{},
+		&DMARCAggregateReport{},
+		&DMARCRecord{},
 	}
 	for _, m := range models {
 		if err := d.AutoMigrate(m); err != nil {

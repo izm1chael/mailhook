@@ -378,3 +378,152 @@ func (d *DB) UpsertNotificationChannel(channel *NotificationChannel) error {
 		}).Create(channel).Error
 	})
 }
+
+// PriorCorrespondence summarizes what the local scan history knows about a
+// sender and the Message-IDs referenced by a reply. It backs thread-aware BEC
+// analysis: callers combine it with the message's From/Reply-To/subject to
+// decide whether a thread is plausible. Lookups are organization-scoped,
+// bounded, and read-only; a caller that gets an error should skip thread
+// signals rather than assume first contact.
+type PriorCorrespondence struct {
+	SenderSeen      bool
+	DomainSeen      bool
+	KnownMessageIDs []string
+	ThreadSenders   []string
+}
+
+const (
+	priorCorrespondenceDefaultLimit = 25
+	priorCorrespondenceMaxLimit     = 100
+	priorCorrespondenceMaxIDs       = 25
+)
+
+// PriorCorrespondence looks up fromAddress and up to 25 of messageIDs in the
+// scans table for one organization. messageIDs are normalized Message-IDs
+// (angle brackets optional). limit bounds the number of referenced messages
+// inspected; a non-positive limit defaults to 25 and is capped at 100.
+func (d *DB) PriorCorrespondence(orgID uint, fromAddress string, messageIDs []string, limit int) (PriorCorrespondence, error) {
+	var prior PriorCorrespondence
+	if d == nil || d.DB == nil {
+		return prior, errors.New("database unavailable")
+	}
+	if orgID == 0 {
+		return prior, errors.New("organization is required")
+	}
+	if limit <= 0 {
+		limit = priorCorrespondenceDefaultLimit
+	} else if limit > priorCorrespondenceMaxLimit {
+		limit = priorCorrespondenceMaxLimit
+	}
+
+	sender := normalizeCorrespondenceAddress(fromAddress)
+	if sender != "" {
+		var id uint
+		if err := d.Model(&Scan{}).Select("id").
+			Where(`organization_id = ? AND ("from" = ? OR "from" LIKE ? ESCAPE '\')`, orgID, sender, "%<"+escapeLike(sender)+">%").
+			Limit(1).Scan(&id).Error; err != nil {
+			return prior, err
+		}
+		prior.SenderSeen = id != 0
+	}
+	if domain := correspondenceDomain(sender); domain != "" {
+		var id uint
+		if err := d.Model(&Scan{}).Select("id").
+			Where(`organization_id = ? AND ("from" LIKE ? ESCAPE '\' OR "from" LIKE ? ESCAPE '\')`, orgID, "%@"+escapeLike(domain)+"%", "%."+escapeLike(domain)+"%").
+			Limit(1).Scan(&id).Error; err != nil {
+			return prior, err
+		}
+		prior.DomainSeen = id != 0
+	}
+
+	ids := normalizeCorrespondenceIDs(messageIDs)
+	if len(ids) == 0 {
+		return prior, nil
+	}
+	variants := make([]string, 0, len(ids)*2)
+	for _, id := range ids {
+		variants = append(variants, id, "<"+id+">")
+	}
+	var rows []struct {
+		MessageID string
+		From      string
+	}
+	if err := d.Model(&Scan{}).Select(`message_id, "from"`).
+		Where("organization_id = ? AND message_id IN ?", orgID, variants).
+		Order("id DESC").Limit(limit).Find(&rows).Error; err != nil {
+		return prior, err
+	}
+	known := make(map[string]bool, len(rows))
+	seenSenders := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		if id := normalizeCorrespondenceID(row.MessageID); id != "" {
+			known[id] = true
+		}
+		// ThreadSenders is a sender set, not a message list: one address per
+		// participant keeps the signal payload bounded.
+		if sender := normalizeCorrespondenceAddress(row.From); sender != "" && !seenSenders[sender] {
+			seenSenders[sender] = true
+			prior.ThreadSenders = append(prior.ThreadSenders, sender)
+		}
+	}
+	for _, id := range ids {
+		if known[id] {
+			prior.KnownMessageIDs = append(prior.KnownMessageIDs, id)
+		}
+	}
+	return prior, nil
+}
+
+func normalizeCorrespondenceAddress(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	if open := strings.LastIndexByte(value, '<'); open >= 0 {
+		if close := strings.IndexByte(value[open:], '>'); close > 0 {
+			value = value[open+1 : open+close]
+		}
+	}
+	return strings.TrimSpace(value)
+}
+
+// escapeLike neutralises LIKE wildcards in a value that is embedded in a
+// pattern; the queries using it declare ESCAPE '\'.
+func escapeLike(value string) string {
+	value = strings.ReplaceAll(value, `\`, `\\`)
+	value = strings.ReplaceAll(value, "%", `\%`)
+	return strings.ReplaceAll(value, "_", `\_`)
+}
+
+func correspondenceDomain(address string) string {
+	if at := strings.LastIndexByte(address, '@'); at >= 0 {
+		return strings.Trim(address[at+1:], ".")
+	}
+	return ""
+}
+
+// normalizeCorrespondenceIDs lowercases, strips brackets and de-duplicates
+// Message-IDs, keeping at most priorCorrespondenceMaxIDs entries so a hostile
+// References header cannot turn one lookup into an unbounded query.
+func normalizeCorrespondenceIDs(ids []string) []string {
+	out := make([]string, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, raw := range ids {
+		id := normalizeCorrespondenceID(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+		if len(out) == priorCorrespondenceMaxIDs {
+			break
+		}
+	}
+	return out
+}
+
+func normalizeCorrespondenceID(raw string) string {
+	id := strings.ToLower(strings.TrimSpace(raw))
+	id = strings.Trim(id, "<> \t\r\n")
+	if id == "" || len(id) > 320 || !strings.Contains(id, "@") {
+		return ""
+	}
+	return id
+}

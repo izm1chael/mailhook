@@ -2,6 +2,7 @@ package imap
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -17,21 +18,26 @@ import (
 // skips any already recorded in the DB, and dispatches each unknown message
 // through the backfill pipeline (no IMAP actions, observe-only).
 type BackfillScanner struct {
-	account     config.AccountConfig
-	gdb         *db.DB
-	onEmail     OnEmailFn
-	log         *slog.Logger
-	dispatchSem chan struct{}
+	account         config.AccountConfig
+	gdb             *db.DB
+	onEmail         OnEmailFn
+	log             *slog.Logger
+	dispatchSem     chan struct{}
+	maxMessageBytes int64
+	budget          *byteBudget
 }
 
 // NewBackfillScanner creates a BackfillScanner for the given account.
-func NewBackfillScanner(account config.AccountConfig, gdb *db.DB, onEmail OnEmailFn, log *slog.Logger) *BackfillScanner {
+func NewBackfillScanner(account config.AccountConfig, gdb *db.DB, onEmail OnEmailFn, log *slog.Logger, opts ...Option) *BackfillScanner {
+	o := applyOptions(opts)
 	return &BackfillScanner{
-		account:     account,
-		gdb:         gdb,
-		onEmail:     onEmail,
-		log:         log,
-		dispatchSem: make(chan struct{}, 50),
+		account:         account,
+		gdb:             gdb,
+		onEmail:         onEmail,
+		log:             log,
+		dispatchSem:     make(chan struct{}, 50),
+		maxMessageBytes: o.maxMessage(),
+		budget:          newByteBudget(o.maxInFlight()),
 	}
 }
 
@@ -129,12 +135,33 @@ func (b *BackfillScanner) scan(ctx context.Context) error {
 
 	// Stream message bodies one at a time with PEEK (never mutates \Seen).
 	// Streaming via Next() instead of Collect() keeps memory proportional to
-	// dispatchSem concurrency (50 bodies) rather than the full mailbox size,
-	// which matters for backfill_days: -1 on a large inbox.
+	// the byte budget rather than the full mailbox size, which matters for
+	// backfill_days: -1 on a large inbox.
 	// UID sets are chunked so no FETCH command line exceeds the server limit.
 	var wg sync.WaitGroup
 	for _, chunk := range uidSetChunks(newUIDs) {
-		fetchCmd := c.Fetch(chunk, &imap.FetchOptions{
+		// Size pre-check: skip messages that can never be processed whole
+		// instead of transferring their body first.
+		sizes, err := fetchMessageSizes(c, chunk)
+		if err != nil {
+			wg.Wait()
+			return fmt.Errorf("backfill sizes: %w", err)
+		}
+		chunkUIDs, _ := chunk.Nums()
+		allowed := make([]imap.UID, 0, len(chunkUIDs))
+		for _, uid := range chunkUIDs {
+			if size, known := sizes[uid]; known && b.maxMessageBytes > 0 && size > b.maxMessageBytes {
+				b.log.Warn("backfill: message exceeds size limit; skipping",
+					"account", b.account.Name, "uid", uid, "size", size, "limit", b.maxMessageBytes)
+				continue
+			}
+			allowed = append(allowed, uid)
+		}
+		if len(allowed) == 0 {
+			continue
+		}
+
+		fetchCmd := c.Fetch(imap.UIDSetNum(allowed...), &imap.FetchOptions{
 			UID:         true,
 			BodySection: []*imap.FetchItemBodySection{{Peek: true}},
 		})
@@ -145,19 +172,27 @@ func (b *BackfillScanner) scan(ctx context.Context) error {
 				break
 			}
 
-			buf, err := msgData.Collect()
+			uid, raw, held, err := readFetchedMessage(ctx, msgData, b.budget, b.maxMessageBytes)
 			if err != nil {
-				b.log.Warn("backfill: message collect failed", "account", b.account.Name, "err", err)
+				b.budget.release(held)
+				if errors.Is(err, errMessageTooLarge) {
+					b.log.Warn("backfill: message body exceeds size limit; skipping",
+						"account", b.account.Name, "uid", uid, "limit", b.maxMessageBytes)
+					continue
+				}
+				fetchCmd.Close() //nolint:errcheck
+				wg.Wait()
+				if ctx.Err() != nil {
+					return nil
+				}
+				return fmt.Errorf("backfill fetch: %w", err)
+			}
+			if uid == 0 {
+				b.budget.release(held)
 				continue
 			}
-
-			uid := uint32(buf.UID)
-			var raw []byte
-			for _, section := range buf.BodySection {
-				raw = section.Bytes
-				break
-			}
 			if len(raw) == 0 {
+				b.budget.release(held)
 				b.log.Warn("backfill: empty message body", "account", b.account.Name, "uid", uid)
 				continue
 			}
@@ -168,17 +203,19 @@ func (b *BackfillScanner) scan(ctx context.Context) error {
 			select {
 			case b.dispatchSem <- struct{}{}:
 			case <-ctx.Done():
+				b.budget.release(held)
 				fetchCmd.Close() //nolint:errcheck
 				wg.Wait()
 				return nil
 			}
 
 			wg.Add(1)
-			go func(raw []byte, uid uint32) {
+			go func(raw []byte, uid uint32, held int64) {
 				defer wg.Done()
 				defer func() { <-b.dispatchSem }()
+				defer b.budget.release(held)
 				b.onEmail(ctx, b.account.Name, raw, uid, b.account.Mailbox)
-			}(raw, uid)
+			}(raw, uid, held)
 		}
 		if err := fetchCmd.Close(); err != nil {
 			wg.Wait()

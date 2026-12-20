@@ -3,6 +3,7 @@ package imap
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
@@ -40,10 +41,9 @@ type Listener struct {
 	// seenCh carries UIDs that have been fully processed and should be marked
 	// \Seen on the server. Populated by dispatch goroutines after onEmail returns,
 	// drained in the main poll loop so STORE commands stay on one goroutine.
+	// A UID leaves the in-flight set only after its \Seen STORE succeeded, so a
+	// completion racing with the drain can never cause a re-dispatch.
 	seenCh chan uint32
-	// seenConfirmCh signals fetchUnseen to remove a UID from the in-flight set,
-	// preventing re-dispatch on the next SEARCH UNSEEN iteration (F-029).
-	seenConfirmCh chan uint32
 	// inFlight tracks UIDs dispatched but not yet confirmed \Seen. Scoped to the
 	// listener (not per-fetchUnseen call) so dedup persists across the connect-time
 	// fetch and subsequent IDLE-triggered fetches within the same connection (F-055).
@@ -55,6 +55,11 @@ type Listener struct {
 	skipped map[uint32]struct{}
 	// lastUIDValidity is the mailbox generation reported by the last SELECT.
 	lastUIDValidity uint32
+	// maxMessageBytes is the largest body fetched (0 = unlimited).
+	maxMessageBytes int64
+	// budget bounds the total body bytes held by dispatched messages, so
+	// backpressure is measured in memory and not only in goroutine count.
+	budget *byteBudget
 }
 
 var reconnectDelays = []time.Duration{
@@ -87,17 +92,19 @@ func (b *reconnectBackoff) reset() { b.attempts = 0 }
 // NewListener creates a Listener for the given account. gdb may be nil in
 // tests; when set it is used to verify that a message was persisted before the
 // listener acknowledges it with \Seen.
-func NewListener(account config.AccountConfig, gdb *db.DB, onEmail OnEmailFn, log *slog.Logger) *Listener {
+func NewListener(account config.AccountConfig, gdb *db.DB, onEmail OnEmailFn, log *slog.Logger, opts ...Option) *Listener {
+	o := applyOptions(opts)
 	return &Listener{
-		account:       account,
-		onEmail:       onEmail,
-		gdb:           gdb,
-		log:           log,
-		dispatchSem:   make(chan struct{}, 50),
-		seenCh:        make(chan uint32, 256),
-		seenConfirmCh: make(chan uint32, 256),
-		inFlight:      make(map[uint32]struct{}),
-		skipped:       make(map[uint32]struct{}),
+		account:         account,
+		onEmail:         onEmail,
+		gdb:             gdb,
+		log:             log,
+		dispatchSem:     make(chan struct{}, 50),
+		seenCh:          make(chan uint32, 256),
+		inFlight:        make(map[uint32]struct{}),
+		skipped:         make(map[uint32]struct{}),
+		maxMessageBytes: o.maxMessage(),
+		budget:          newByteBudget(o.maxInFlight()),
 	}
 }
 
@@ -129,9 +136,10 @@ func (l *Listener) Run(ctx context.Context) {
 }
 
 func (l *Listener) runOnce(ctx context.Context) error {
-	// Reset per-connection dedup state. Any goroutines from a previous
-	// connection that are still running may drain seenConfirmCh; deleting a
-	// key that doesn't exist is a safe no-op, so there is no race.
+	// Reset per-connection dedup state. Dispatch goroutines from a previous
+	// connection may still be finishing; they only publish to seenCh, whose
+	// marks are harmless for the same mailbox generation and are dropped when
+	// UIDVALIDITY changes.
 	l.inFlight = make(map[uint32]struct{})
 	l.skipped = make(map[uint32]struct{})
 
@@ -266,17 +274,12 @@ func (l *Listener) fetchUnseen(ctx context.Context, c *imapclient.Client) error 
 
 		// Drain \Seen completions before searching so the next SEARCH UNSEEN
 		// reflects messages that finished processing in the previous iteration.
-		l.drainSeen(c)
-		// Remove drained UIDs from the listener-scoped in-flight set.
-		for {
-			select {
-			case uid := <-l.seenConfirmCh:
-				delete(l.inFlight, uid)
-			default:
-				goto drained
-			}
+		// A UID is retired from the in-flight set only once the server has
+		// acknowledged its \Seen flag: retiring it earlier opens a window where
+		// SEARCH still returns it and it is dispatched a second time.
+		for _, uid := range l.drainSeen(c) {
+			delete(l.inFlight, uid)
 		}
-	drained:
 
 		criteria := &imap.SearchCriteria{
 			NotFlag: []imap.Flag{imap.FlagSeen},
@@ -307,7 +310,9 @@ func (l *Listener) fetchUnseen(ctx context.Context, c *imapclient.Client) error 
 			// \Seen marks are queued, then drain them now instead of leaving the
 			// messages UNSEEN until the next IDLE event.
 			l.waitDispatched(ctx)
-			l.drainSeen(c)
+			for _, uid := range l.drainSeen(c) {
+				delete(l.inFlight, uid)
+			}
 			return nil
 		}
 
@@ -321,24 +326,67 @@ func (l *Listener) fetchUnseen(ctx context.Context, c *imapclient.Client) error 
 
 		// Split the UID set so no FETCH command line exceeds the servers' limit.
 		for _, chunk := range uidSetChunks(newUIDs) {
-			messages, err := c.Fetch(chunk, fetchOptions).Collect()
+			// Size pre-check: RFC822.SIZE is cheap and lets oversized messages be
+			// skipped without ever transferring (or buffering) their body.
+			sizes, err := fetchMessageSizes(c, chunk)
 			if err != nil {
-				return fmt.Errorf("FETCH: %w", err)
+				return fmt.Errorf("FETCH sizes: %w", err)
+			}
+			chunkUIDs, _ := chunk.Nums()
+			allowed := make([]imap.UID, 0, len(chunkUIDs))
+			for _, uid := range chunkUIDs {
+				size, known := sizes[uid]
+				if known && l.maxMessageBytes > 0 && size > l.maxMessageBytes {
+					l.skipped[uint32(uid)] = struct{}{}
+					l.log.Warn("message exceeds size limit; skipping UID for this connection",
+						"account", l.account.Name, "uid", uid, "size", size, "limit", l.maxMessageBytes)
+					continue
+				}
+				allowed = append(allowed, uid)
+			}
+			if len(allowed) == 0 {
+				continue
 			}
 
-			for _, msg := range messages {
-				uid := uint32(msg.UID)
-				var raw []byte
-				for _, section := range msg.BodySection {
-					raw = section.Bytes
+			// Stream one message at a time: FetchCommand.Next hands over a
+			// message only when its body literal can be read, so bodies are
+			// never all buffered like Collect() did.
+			fetched := make(map[uint32]struct{}, len(allowed))
+			fetchCmd := c.Fetch(imap.UIDSetNum(allowed...), fetchOptions)
+			for {
+				data := fetchCmd.Next()
+				if data == nil {
 					break
 				}
+				uid, raw, held, err := readFetchedMessage(ctx, data, l.budget, l.maxMessageBytes)
+				if err != nil {
+					l.budget.release(held)
+					if errors.Is(err, errMessageTooLarge) {
+						l.skipped[uid] = struct{}{}
+						l.log.Warn("message body exceeds size limit; skipping UID for this connection",
+							"account", l.account.Name, "uid", uid, "limit", l.maxMessageBytes)
+						continue
+					}
+					fetchCmd.Close() //nolint:errcheck
+					if ctx.Err() != nil {
+						return nil
+					}
+					return fmt.Errorf("FETCH: %w", err)
+				}
+				if uid == 0 {
+					// A response without a UID cannot be addressed or deduplicated.
+					l.budget.release(held)
+					continue
+				}
+				fetched[uid] = struct{}{}
+
 				if len(raw) == 0 {
 					// A zero-length message can never be processed, and SEARCH
 					// UNSEEN keeps returning it. Remember the UID so this
 					// connection gives up on it deterministically instead of
 					// spinning in this loop forever.
 					l.skipped[uid] = struct{}{}
+					l.budget.release(held)
 					l.log.Warn("empty message body; skipping UID for this connection", "account", l.account.Name, "uid", uid)
 					continue
 				}
@@ -346,6 +394,7 @@ func (l *Listener) fetchUnseen(ctx context.Context, c *imapclient.Client) error 
 				// Secondary dedup: guard against servers that return extra UIDs in a
 				// UID FETCH response (should not happen, but defensive).
 				if _, active := l.inFlight[uid]; active {
+					l.budget.release(held)
 					continue
 				}
 				l.inFlight[uid] = struct{}{}
@@ -356,14 +405,18 @@ func (l *Listener) fetchUnseen(ctx context.Context, c *imapclient.Client) error 
 				select {
 				case l.dispatchSem <- struct{}{}:
 				case <-ctx.Done():
+					l.budget.release(held)
 					return nil
 				}
 
 				l.log.Debug("dispatching message", "account", l.account.Name, "uid", uid)
 				l.dispatchWG.Add(1)
-				go func(raw []byte, uid uint32) {
+				go func(raw []byte, uid uint32, held int64) {
 					defer l.dispatchWG.Done()
 					defer func() { <-l.dispatchSem }()
+					// The body stays referenced until processing finishes, so the
+					// budget is only returned here.
+					defer l.budget.release(held)
 					if !l.process(ctx, raw, uid) {
 						// Leave the UID UNSEEN and in-flight: it is retried after
 						// the next reconnect instead of being acknowledged.
@@ -378,12 +431,17 @@ func (l *Listener) fetchUnseen(ctx context.Context, c *imapclient.Client) error 
 						l.log.Warn("seenCh full — \\Seen mark deferred to next poll cycle",
 							"account", l.account.Name, "uid", uid)
 					}
-					// Remove from in-flight tracking (best-effort, non-blocking).
-					select {
-					case l.seenConfirmCh <- uid:
-					default:
-					}
-				}(raw, uid)
+				}(raw, uid, held)
+			}
+			if err := fetchCmd.Close(); err != nil {
+				return fmt.Errorf("FETCH: %w", err)
+			}
+			// UIDs the server did not return can never be fetched on this
+			// connection: remember them instead of re-searching forever.
+			for _, uid := range allowed {
+				if _, ok := fetched[uint32(uid)]; !ok {
+					l.skipped[uint32(uid)] = struct{}{}
+				}
 			}
 		}
 		// Loop: re-search to catch messages that arrived during the fetch.
@@ -462,7 +520,6 @@ func (l *Listener) dropPendingSeen() {
 	for {
 		select {
 		case <-l.seenCh:
-		case <-l.seenConfirmCh:
 		default:
 			return
 		}
@@ -490,21 +547,26 @@ func (l *Listener) observeUIDValidity(value uint32) {
 }
 
 // drainSeen pulls all pending UIDs from seenCh and issues a single batch
-// UID STORE +FLAGS \Seen command. Must be called from the goroutine that owns
-// the IMAP connection c.
-func (l *Listener) drainSeen(c *imapclient.Client) {
-	var uids []imap.UID
+// UID STORE +FLAGS \Seen command. It returns the UIDs the server acknowledged,
+// so the caller can retire exactly those from the in-flight set. Must be called
+// from the goroutine that owns the IMAP connection c.
+func (l *Listener) drainSeen(c *imapclient.Client) []uint32 {
+	var uids []uint32
 loop:
 	for {
 		select {
 		case uid := <-l.seenCh:
-			uids = append(uids, imap.UID(uid))
+			uids = append(uids, uid)
 		default:
 			break loop
 		}
 	}
 	if len(uids) == 0 {
-		return
+		return nil
+	}
+	uidList := make([]imap.UID, len(uids))
+	for i, uid := range uids {
+		uidList[i] = imap.UID(uid)
 	}
 	storeData := &imap.StoreFlags{
 		Op:     imap.StoreFlagsAdd,
@@ -512,12 +574,20 @@ loop:
 		Silent: true,
 	}
 	// Batch: a big UNSEEN backlog must not produce one overlong STORE line.
-	for _, chunk := range uidSetChunks(uids) {
+	var stored []uint32
+	for _, chunk := range uidSetChunks(uidList) {
 		if err := c.Store(chunk, storeData, nil).Close(); err != nil {
 			l.log.Warn("batch \\Seen store failed", "account", l.account.Name, "err", err)
-			return
+			// Keep the unacknowledged UIDs in flight: they are retried after
+			// the next reconnect rather than re-dispatched on this connection.
+			return stored
+		}
+		nums, _ := chunk.Nums()
+		for _, n := range nums {
+			stored = append(stored, uint32(n))
 		}
 	}
+	return stored
 }
 
 func (l *Listener) dial(ctx context.Context, opts *imapclient.Options) (*imapclient.Client, error) {

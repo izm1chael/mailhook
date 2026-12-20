@@ -143,6 +143,9 @@ func DefaultDocument() Document {
 	return Document{SchemaVersion: 1, Rules: []Rule{
 		{ID: "malicious-engine", Name: "Delete confirmed malware", Enabled: true, Conditions: Conditions{Scanners: []string{"clamav", "yara", "malwarebazaar"}}, Action: "delete", Verdict: "MALWARE", Reason: "confirmed malware scanner match", Stop: true},
 		{ID: "executive-impersonation", Name: "Quarantine identity impersonation", Enabled: true, Conditions: Conditions{SignalTypes: []string{"executive_impersonation", "lookalike_domain"}, MinimumRisk: 55}, Action: "quarantine", Verdict: "PHISH", Reason: "identity impersonation policy", Stop: true},
+		{ID: "homoglyph-impersonation", Name: "Quarantine Unicode impersonation", Enabled: true, Conditions: Conditions{SignalTypes: []string{"homoglyph_domain", "mixed_script_domain", "punycode_lookalike", "homoglyph_display_name"}, MinimumRisk: 55}, Action: "quarantine", Verdict: "PHISH", Reason: "Unicode identity impersonation policy", Stop: true},
+		{ID: "bec-payment-change", Name: "Quarantine BEC payment change", Enabled: true, Conditions: Conditions{SignalTypes: []string{"bec_payment_change"}, MinimumRisk: 30}, Action: "quarantine", Verdict: "SUSPICIOUS", Reason: "business email compromise payment-change indicators", Stop: true},
+		{ID: "bec-thread-anomaly", Name: "Review BEC thread anomalies", Enabled: true, Conditions: Conditions{SignalTypes: []string{"bec_thread_reply_to_mismatch", "bec_thread_fabricated_reference", "bec_thread_subject_mismatch"}, MinimumRisk: 20}, Action: "flag", Verdict: "SUSPICIOUS", Reason: "BEC thread relationship anomaly"},
 		{ID: "encrypted-archive", Name: "Review encrypted archives", Enabled: true, Conditions: Conditions{SignalTypes: []string{"encrypted_archive"}}, Action: "quarantine", Verdict: "SUSPICIOUS", Reason: "encrypted archive requires analyst review", Stop: true},
 		{ID: "qr-phishing", Name: "Review risky QR messages", Enabled: true, Conditions: Conditions{HasQRCode: &mustTrue, AuthenticationFails: 2}, Action: "quarantine", Verdict: "PHISH", Reason: "QR URL combined with failed authentication", Stop: true},
 		{ID: "high-risk", Name: "Quarantine high aggregate risk", Enabled: true, Conditions: Conditions{MinimumRisk: 70}, Action: "quarantine", Verdict: "SUSPICIOUS", Reason: "aggregate risk threshold reached", Stop: true},
@@ -500,8 +503,25 @@ func legacySignalTypes(f Finding) []string {
 		return []string{identitySignalType(f.Detail)}
 	case "archiveinspect":
 		return []string{archiveSignalType(f.Detail)}
+	case "bec":
+		return []string{becSignalType(f.Detail)}
 	default:
 		return nil
+	}
+}
+
+// becSignalType classifies a BEC finding that carries no structured tokens.
+func becSignalType(detail string) string {
+	detail = strings.ToLower(detail)
+	switch {
+	case strings.Contains(detail, "payment") || strings.Contains(detail, "bank"):
+		return "bec_payment_change"
+	case strings.Contains(detail, "credential") || strings.Contains(detail, "password"):
+		return "bec_credential_request"
+	case strings.Contains(detail, "thread"):
+		return "bec_thread_anomaly"
+	default:
+		return "bec_social_engineering"
 	}
 }
 
@@ -515,6 +535,10 @@ func canonicalSignalType(kind string) string {
 		return "executive_impersonation"
 	case "replyto_mismatch":
 		return "reply_to_mismatch"
+	case "payment_change":
+		return "bec_payment_change"
+	case "thread_first_contact", "thread_reply_to_mismatch", "thread_subject_mismatch", "thread_fabricated_reference":
+		return "bec_" + kind
 	default:
 		return kind
 	}

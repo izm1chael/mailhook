@@ -297,7 +297,7 @@ func (q *Queue) Complete(job *db.SandboxJob, verdict *scanners.SandboxVerdict) (
 		if err := tx.First(&scan, job.ScanID).Error; err != nil {
 			return fmt.Errorf("load scan %d: %w", job.ScanID, err)
 		}
-		appendResult(&scan, db.SandboxResult{
+		appended := appendResult(&scan, db.SandboxResult{
 			SHA256:      job.SHA256,
 			Filename:    job.Filename,
 			TaskID:      verdict.ID,
@@ -309,10 +309,14 @@ func (q *Queue) Complete(job *db.SandboxJob, verdict *scanners.SandboxVerdict) (
 			Detail:      verdict.Detail,
 			CompletedAt: now.UTC(),
 		})
-		var escErr error
-		escalation, escErr = escalateTx(tx, &scan, job, verdict, now)
-		if escErr != nil {
-			return escErr
+		// A retried or duplicated completion of the same task already stored
+		// this result, so it must not escalate (or act) a second time.
+		if appended {
+			var escErr error
+			escalation, escErr = escalateTx(tx, &scan, job, verdict, now)
+			if escErr != nil {
+				return escErr
+			}
 		}
 		return tx.Model(&db.Scan{}).Where("id = ?", scan.ID).Updates(map[string]any{
 			"sandbox_results": scan.SandboxResults,
@@ -332,6 +336,80 @@ func (q *Queue) Complete(job *db.SandboxJob, verdict *scanners.SandboxVerdict) (
 	job.CompletedAt = &now
 	job.LeaseUntil = nil
 	return escalation, nil
+}
+
+// ClaimQuarantine atomically claims an INBOX scan for the sandbox quarantine
+// follow-through. It returns the fresh scan and true only for the caller that
+// won the INBOX→QUARANTINED transition: a message already quarantined,
+// released, deleted or learned is left untouched, and two detonation jobs for
+// the same scan can never both act. The escalated verdict is never changed.
+func (q *Queue) ClaimQuarantine(scanID uint) (db.Scan, bool, error) {
+	var scan db.Scan
+	if scanID == 0 {
+		return scan, false, nil
+	}
+	claimed := false
+	err := q.gdb.Write(func(tx *gorm.DB) error {
+		if err := tx.First(&scan, scanID).Error; err != nil {
+			return err
+		}
+		if scan.Status != db.StatusInbox {
+			return nil
+		}
+		now := time.Now()
+		res := tx.Model(&db.Scan{}).
+			Where("id = ? AND status = ?", scanID, db.StatusInbox).
+			Updates(map[string]any{"status": db.StatusQuarantined, "updated_at": now})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return nil
+		}
+		scan.Status = db.StatusQuarantined
+		scan.UpdatedAt = now
+		claimed = true
+		return nil
+	})
+	return scan, claimed, err
+}
+
+// AbandonQuarantine reverts a quarantine claim after the provider move failed.
+// The escalated verdict is kept: only the lifecycle status returns to INBOX,
+// and only while it is still QUARANTINED, so a concurrent analyst release or
+// delete is never undone. The failure is recorded in the audit chain.
+func (q *Queue) AbandonQuarantine(scanID uint, cause error) error {
+	if scanID == 0 {
+		return nil
+	}
+	note := "sandbox quarantine failed; message left in INBOX"
+	if cause != nil {
+		note += ": " + cause.Error()
+	}
+	now := time.Now()
+	return q.gdb.Write(func(tx *gorm.DB) error {
+		var scan db.Scan
+		if err := tx.First(&scan, scanID).Error; err != nil {
+			return err
+		}
+		res := tx.Model(&db.Scan{}).
+			Where("id = ? AND status = ?", scanID, db.StatusQuarantined).
+			Updates(map[string]any{"status": db.StatusInbox, "updated_at": now})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return nil
+		}
+		return db.AppendAuditTx(tx, &db.AuditLog{
+			OrganizationID: scan.OrganizationID,
+			ScanID:         scanID,
+			Action:         AuditActionQuarantine,
+			Actor:          "auto",
+			Note:           note,
+			CreatedAt:      now,
+		})
+	})
 }
 
 // Fail records an attempt failure. Jobs retry with exponential backoff through
@@ -391,6 +469,81 @@ func (q *Queue) Release(id uint, reason string) error {
 			"attempts":    gorm.Expr("CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END"),
 			"updated_at":  time.Now(),
 		}).Error
+	})
+}
+
+// Replay errors distinguish "not yours / does not exist" (the caller must see
+// 404, never another organization's job) from "exists but is not replayable".
+var (
+	ErrJobNotFound      = errors.New("sandbox job not found")
+	ErrJobNotReplayable = errors.New("sandbox job is not dead-lettered")
+)
+
+// Audit actions recorded by the sandbox follow-through.
+const (
+	// AuditActionReplay is recorded when an operator requeues a dead-letter
+	// sandbox job.
+	AuditActionReplay = "SANDBOX_REPLAY"
+	// AuditActionQuarantine is recorded when an escalated message is moved to
+	// quarantine by the provider action registry (or when that move fails).
+	AuditActionQuarantine = "SANDBOX_QUARANTINE"
+)
+
+// ReplayJob resets a dead-letter job owned by orgID back to pending with its
+// attempt counter cleared. The organization predicate is part of the lookup and
+// the update, so a foreign job is indistinguishable from a missing one.
+func (q *Queue) ReplayJob(id, orgID uint) error {
+	return ReplaySandboxJob(q.gdb, id, orgID, "system")
+}
+
+// ReplaySandboxJob is the queue-independent form of ReplayJob used by the admin
+// UI, which supplies the authenticated operator as the audit actor.
+func ReplaySandboxJob(gdb *db.DB, id, orgID uint, actor string) error {
+	if gdb == nil {
+		return errors.New("sandbox replay: database is required")
+	}
+	if id == 0 {
+		return ErrJobNotFound
+	}
+	if actor == "" {
+		actor = "system"
+	}
+	return gdb.Write(func(tx *gorm.DB) error {
+		var job db.SandboxJob
+		if err := tx.Where("id = ? AND organization_id = ?", id, orgID).First(&job).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrJobNotFound
+			}
+			return err
+		}
+		if job.Status != db.SandboxJobDeadLetter {
+			return ErrJobNotReplayable
+		}
+		now := time.Now()
+		res := tx.Model(&db.SandboxJob{}).
+			Where("id = ? AND organization_id = ? AND status = ?", id, orgID, db.SandboxJobDeadLetter).
+			Updates(map[string]any{
+				"status":          db.SandboxJobPending,
+				"attempts":        0,
+				"lease_until":     nil,
+				"last_error":      "",
+				"sandbox_task_id": "",
+				"updated_at":      now,
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return ErrJobNotFound
+		}
+		return db.AppendAuditTx(tx, &db.AuditLog{
+			OrganizationID: orgID,
+			ScanID:         job.ScanID,
+			Action:         AuditActionReplay,
+			Actor:          actor,
+			Note:           fmt.Sprintf("sandbox job %d (%s) replayed", job.ID, job.SHA256),
+			CreatedAt:      now,
+		})
 	})
 }
 
@@ -465,15 +618,16 @@ func validSHA256(sha string) bool {
 }
 
 // appendResult appends a verdict to the scan's JSON array, skipping an
-// identical task so a retried completion cannot duplicate it.
-func appendResult(scan *db.Scan, result db.SandboxResult) {
+// identical task so a retried completion cannot duplicate it. It reports
+// whether a new result was stored.
+func appendResult(scan *db.Scan, result db.SandboxResult) bool {
 	var results []db.SandboxResult
 	if len(scan.SandboxResults) > 0 {
 		_ = json.Unmarshal(scan.SandboxResults, &results)
 	}
 	for _, existing := range results {
 		if existing.SHA256 == result.SHA256 && existing.TaskID == result.TaskID {
-			return
+			return false
 		}
 	}
 	results = append(results, result)
@@ -483,9 +637,10 @@ func appendResult(scan *db.Scan, result db.SandboxResult) {
 	}
 	data, err := json.Marshal(results)
 	if err != nil {
-		return
+		return false
 	}
 	scan.SandboxResults = datatypes.JSON(data)
+	return true
 }
 
 // escalateTx raises an INBOX scan's verdict after a malicious detonation and

@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	netmail "net/mail"
 	"regexp"
 	"strings"
 	"time"
@@ -42,6 +43,18 @@ type Attachment struct {
 	Raw       []byte
 }
 
+// ReceivedHop is one parsed Received header of the message's transit chain.
+// Hops are stored newest-first, matching the order the headers appear in the
+// message. Every field is derived from attacker-controlled input, so parsing
+// is bounded and never fails a message.
+type ReceivedHop struct {
+	Raw  string    // bounded, unfolded header value
+	From string    // host claimed by the "from" clause (HELO identity), if any
+	By   string    // host claimed by the "by" clause, if any
+	IPs  []net.IP  // IP literals found in the header, in order
+	Date time.Time // timestamp after the final ';', zero when absent or invalid
+}
+
 // Email is the in-flight representation of a message as it moves through the pipeline.
 // It is constructed once by Parse and is read-only during the scanner fan-out phase,
 // with one exception: the authanalysis scanner is the sole writer of the Verified*
@@ -66,9 +79,28 @@ type Email struct {
 	ReplyTo         string
 	InReplyTo       string
 	References      string
-	To              string
-	Date            time.Time
-	SizeBytes       int64
+	// MessageIDDomain is the domain part of Message-ID and FromDomain the
+	// domain part of the From address, both lowercased at parse time. They are
+	// read by thread-aware analysis.
+	MessageIDDomain string
+	FromDomain      string
+	// Transit-chain header fields, all bounded at parse time and read-only
+	// during the scanner fan-out. ReturnPath is the raw Return-Path value,
+	// Received the parsed chain newest-first, and AuthServIDs the distinct
+	// Authentication-Results authserv-ids seen (lowercased).
+	ReturnPath  string
+	Received    []ReceivedHop
+	AuthServIDs []string
+	To          string
+	Date        time.Time
+	SizeBytes   int64
+
+	// Thread relationship signals derived from local scan history before the
+	// scanner fan-out (see applyThreadContext). Scanners only read them.
+	ThreadFirstContact         bool
+	ThreadReplyToMismatch      bool
+	ThreadSubjectMismatch      bool
+	ThreadFabricatedReferences bool
 
 	// Authentication headers (raw values from the message headers)
 	SPFResult   string
@@ -163,6 +195,8 @@ func ParseMessage(raw []byte, ref connectors.MessageRef, maxAttachmentBytes int6
 	}
 	email.InReplyTo = firstHeaderValue(h, "In-Reply-To")
 	email.References = firstHeaderValue(h, "References")
+	email.MessageIDDomain = domainFromAddress(email.MessageID)
+	email.FromDomain = domainFromAddress(email.FromAddress)
 	if to, err := h.AddressList("To"); err == nil {
 		addrs := make([]string, len(to))
 		for i, a := range to {
@@ -186,15 +220,25 @@ func ParseMessage(raw []byte, ref connectors.MessageRef, maxAttachmentBytes int6
 		email.SPFResult, email.DKIMResult, email.DMARCResult = "none", "none", "none"
 	}
 
-	// Extract the first public hop from newest Received headers to avoid trusting forged older headers
+	// Transit-chain headers. Every value is attacker-controlled and may be
+	// arbitrarily long or numerous, so collection is bounded here and the
+	// headeranomaly scanner only sees the bounded result.
+	email.ReturnPath = boundedHeaderValue(firstHeaderValue(h, "Return-Path"))
 	var receivedHeaders []string
 	fields := h.FieldsByKey("Received")
 	for fields.Next() {
-		receivedHeaders = append(receivedHeaders, fields.Value())
+		if len(receivedHeaders) >= maxReceivedHeaders {
+			break
+		}
+		value := boundedHeaderValue(fields.Value())
+		receivedHeaders = append(receivedHeaders, value)
+		email.Received = append(email.Received, parseReceivedHop(value))
 	}
+	// Extract the first public hop from newest Received headers to avoid trusting forged older headers
 	if ip := util.ExtractSendingIP(receivedHeaders); ip != nil {
 		email.SenderIPs = []net.IP{ip}
 	}
+	email.AuthServIDs = authservIDs(h)
 
 	// Walk MIME parts
 	const maxTotalBodyBytes = 20 * 1024 * 1024 // 20 MB aggregate inline body cap
@@ -283,6 +327,129 @@ func firstHeaderValue(h mail.Header, key string) string {
 		return strings.TrimSpace(fields.Value())
 	}
 	return ""
+}
+
+// Header parsing bounds. Received chains and Authentication-Results headers
+// are attacker-controlled, so only a fixed prefix of each field and a fixed
+// number of fields are ever inspected.
+const (
+	maxReceivedHeaders  = 20
+	maxHeaderFieldBytes = 2048
+	maxAuthServIDs      = 10
+	maxReceivedIPs      = 8
+	maxReceivedIPTokens = 64
+)
+
+// boundedHeaderValue trims and truncates one header value to
+// maxHeaderFieldBytes without leaving a broken UTF-8 sequence.
+func boundedHeaderValue(v string) string {
+	v = strings.TrimSpace(v)
+	if len(v) <= maxHeaderFieldBytes {
+		return v
+	}
+	return strings.ToValidUTF8(v[:maxHeaderFieldBytes], "")
+}
+
+// receivedIPToken finds IP-shaped runs (with an optional "IPv6:" marker that
+// some MTAs put inside the brackets). Rejecting non-addresses is left to
+// net.ParseIP, so malformed input simply yields no IP.
+var receivedIPToken = regexp.MustCompile(`(?i)(?:IPv6:)?[0-9a-f:.]+`)
+
+// parseReceivedHop parses one Received header into its claimed hosts, IP
+// literals and timestamp. Any component that cannot be parsed is left zero.
+func parseReceivedHop(raw string) ReceivedHop {
+	raw = boundedHeaderValue(raw)
+	hop := ReceivedHop{Raw: raw}
+	hop.From = receivedClause(raw, "from")
+	hop.By = receivedClause(raw, "by")
+	hop.IPs = receivedIPs(raw)
+	if i := strings.LastIndexByte(raw, ';'); i >= 0 {
+		if date, err := netmail.ParseDate(strings.TrimSpace(raw[i+1:])); err == nil {
+			hop.Date = date
+		}
+	}
+	return hop
+}
+
+// receivedClause returns the token following key ("from" or "by") in a
+// Received header, or "" when absent. Matching is case-insensitive over the
+// original bytes: lowercasing a copy would shift offsets for non-ASCII input.
+func receivedClause(raw, key string) string {
+	for i := 0; i+len(key) <= len(raw); i++ {
+		if !strings.EqualFold(raw[i:i+len(key)], key) {
+			continue
+		}
+		beforeOK := i == 0 || isHeaderSpace(raw[i-1])
+		after := i + len(key)
+		afterOK := after < len(raw) && isHeaderSpace(raw[after])
+		if !beforeOK || !afterOK {
+			continue
+		}
+		pos := after
+		for pos < len(raw) && (raw[pos] == ' ' || raw[pos] == '\t') {
+			pos++
+		}
+		end := pos
+		for end < len(raw) && raw[end] != ' ' && raw[end] != '\t' &&
+			raw[end] != '(' && raw[end] != ';' && raw[end] != '\r' && raw[end] != '\n' {
+			end++
+		}
+		return raw[pos:end]
+	}
+	return ""
+}
+
+func isHeaderSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+// receivedIPs extracts at most maxReceivedIPs parsable IP literals from raw.
+func receivedIPs(raw string) []net.IP {
+	var ips []net.IP
+	for _, token := range receivedIPToken.FindAllString(raw, maxReceivedIPTokens) {
+		if len(token) >= 5 && strings.EqualFold(token[:5], "IPv6:") {
+			token = token[5:]
+		}
+		token = strings.TrimRight(token, ".,")
+		ip := net.ParseIP(token)
+		if ip == nil {
+			continue
+		}
+		ips = append(ips, ip)
+		if len(ips) >= maxReceivedIPs {
+			break
+		}
+	}
+	return ips
+}
+
+// authservIDs returns the distinct, lowercased authserv-ids of every
+// Authentication-Results header, bounded to maxAuthServIDs. More than one
+// distinct id means the header set was not normalized in transit.
+func authservIDs(h mail.Header) []string {
+	seen := make(map[string]bool)
+	var ids []string
+	fields := h.FieldsByKey("Authentication-Results")
+	for fields.Next() && len(ids) < maxAuthServIDs {
+		id := strings.ToLower(authservID(boundedHeaderValue(fields.Value())))
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// domainFromAddress returns the lowercased domain part of an address or
+// Message-ID, or "" when none is present.
+func domainFromAddress(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	at := strings.LastIndexByte(value, '@')
+	if at < 0 {
+		return ""
+	}
+	return strings.Trim(value[at+1:], "<>.,;: ")
 }
 
 func buildAttachment(h *mail.AttachmentHeader, body io.Reader, maxBytes int64) *Attachment {

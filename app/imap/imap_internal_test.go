@@ -151,15 +151,14 @@ func TestListenerUIDValidityChangeResetsDedupState(t *testing.T) {
 	l.inFlight[7] = struct{}{}
 	l.skipped[8] = struct{}{}
 	l.seenCh <- 7
-	l.seenConfirmCh <- 7
 
 	l.observeUIDValidity(1)
 
 	if len(l.inFlight) != 0 || len(l.skipped) != 0 {
 		t.Fatalf("dedup state not reset: inFlight=%d skipped=%d", len(l.inFlight), len(l.skipped))
 	}
-	if len(l.seenCh) != 0 || len(l.seenConfirmCh) != 0 {
-		t.Fatalf("pending acknowledgements not dropped: seen=%d confirm=%d", len(l.seenCh), len(l.seenConfirmCh))
+	if len(l.seenCh) != 0 {
+		t.Fatalf("pending acknowledgements not dropped: seen=%d", len(l.seenCh))
 	}
 	if l.lastUIDValidity != 1 {
 		t.Fatalf("lastUIDValidity = %d, want 1", l.lastUIDValidity)

@@ -15,6 +15,7 @@ import (
 	"github.com/izm1chael/mailhook/config"
 	"github.com/izm1chael/mailhook/connectors"
 	"github.com/izm1chael/mailhook/db"
+	"github.com/izm1chael/mailhook/dmarc"
 	"github.com/izm1chael/mailhook/metrics"
 	enterprisePolicy "github.com/izm1chael/mailhook/policy"
 	"github.com/izm1chael/mailhook/storage"
@@ -33,6 +34,8 @@ var stageTimeouts = map[string]time.Duration{
 	"yara":             5 * time.Second,
 	"urlcheck":         500 * time.Millisecond,
 	"urlunshorten":     20 * time.Second,
+	"urllexical":       500 * time.Millisecond,
+	"headeranomaly":    200 * time.Millisecond,
 	"nrdcheck":         15 * time.Second,
 	"ipreputation":     2 * time.Second,
 	"virustotal":       3 * time.Second,
@@ -42,6 +45,7 @@ var stageTimeouts = map[string]time.Duration{
 	"onnx":             5 * time.Second,
 	"identityrisk":     500 * time.Millisecond,
 	"authanalysis":     5 * time.Second,
+	"bec":              500 * time.Millisecond,
 	"archiveinspect":   2 * time.Second,
 	"oleinspect":       2 * time.Second,
 	"pdfinspect":       1 * time.Second,
@@ -67,6 +71,7 @@ var scanUpsertColumns = []string{
 	"scanned_urls", "source",
 	"status", "eml_path", "risk_score", "detection_signals",
 	"policy_set_id", "policy_version", "policy_mode", "policy_decision", "policy_matches",
+	"dmarc_report_count",
 	"updated_at",
 }
 
@@ -299,6 +304,11 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 	}
 	log = log.With("msg_id", email.MessageID)
 
+	// DMARC aggregate reports are ingested opportunistically before any scan
+	// path can return: failures are logged and never change the message's scan
+	// or verdict, and the count is stamped on every scan record built below.
+	dmarcReports := p.ingestDMARCReports(ctx, email, log)
+
 	// Blocklist check — evaluated first so a blocklisted sender cannot be released
 	// by a whitelist entry. Immediate quarantine without scanning.
 	if bl := p.matchBlocklist(email); bl != nil {
@@ -306,6 +316,7 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 		emlPath, _ := p.store.WriteKey(accountName, email.MessageID, ref.DedupKey(), raw)
 		rec := p.buildScanRecord(email, vd, emlPath)
 		rec.Source = source
+		rec.DMARCReportCount = dmarcReports
 		if isBackfill {
 			rec.Status = db.StatusInbox
 		}
@@ -336,7 +347,7 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 		if actionSucceeded {
 			metrics.ScansTotal.WithLabelValues("SPAM").Inc()
 			metrics.PipelineDuration.Observe(time.Since(start).Seconds())
-			p.incrementDailyStat("SPAM")
+			p.incrementDailyStat(ref.OrganizationID, "SPAM")
 		}
 		log.Info("blocklisted", "entry", maskEntry(bl.Entry))
 		return
@@ -355,6 +366,7 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 			}
 			rec := p.buildScanRecord(email, vd, emlPath)
 			rec.Source = source
+			rec.DMARCReportCount = dmarcReports
 			if isBackfill {
 				rec.Status = db.StatusInbox
 			}
@@ -385,7 +397,7 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 			}
 			metrics.ScansTotal.WithLabelValues("CLEAN").Inc()
 			metrics.PipelineDuration.Observe(time.Since(start).Seconds())
-			p.incrementDailyStat("CLEAN")
+			p.incrementDailyStat(ref.OrganizationID, "CLEAN")
 			log.Info("whitelisted (bypass)", "entry", maskEntry(wl.Entry))
 			return
 		}
@@ -403,6 +415,10 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 	if err != nil {
 		log.Warn("eml store failed", "err", err)
 	}
+
+	// Thread relationship signals are derived before the fan-out so every
+	// scanner reads them without writing to the shared Email.
+	applyThreadContext(p.gdb, email, p.cfg.BECEnabled && p.cfg.BECThreadLookup)
 
 	// Fan-out: run all scanners concurrently, each under its own stage timeout.
 	// The stage ctx is derived from the parent so shutdown cancels all scanners.
@@ -509,6 +525,7 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 	// The idx_account_uid unique index means a plain Create would fail on rescan.
 	scanRecord := p.buildScanRecord(email, vd, emlPath)
 	scanRecord.Source = source
+	scanRecord.DMARCReportCount = dmarcReports
 	if isBackfill {
 		// Backfill: record the threat verdict but leave the message in place.
 		scanRecord.Status = db.StatusInbox
@@ -602,7 +619,7 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 		metrics.PipelineDuration.Observe(time.Since(start).Seconds())
 
 		// Daily stat aggregation
-		p.incrementDailyStat(vd.Verdict)
+		p.incrementDailyStat(ref.OrganizationID, vd.Verdict)
 	}
 
 	// Queue risky attachments for asynchronous detonation. Backfill is
@@ -761,13 +778,26 @@ func (p *Pipeline) auditQuarantineDesync(scanRecord *db.Scan, log *slog.Logger, 
 	})
 }
 
+// scopeToOrganization filters an organization-owned query to the message's
+// organization. OrganizationID 0 is the legacy single-tenant identity: the
+// allow/block lists were global before organizations existed, so a message
+// without an organization keeps matching every entry. A real organization only
+// matches its own entries.
+func scopeToOrganization(q *gorm.DB, orgID uint) *gorm.DB {
+	if orgID == 0 {
+		return q
+	}
+	return q.Where("organization_id = ?", orgID)
+}
+
 // matchWhitelist returns the first Whitelist entry that matches the email's
 // sender address or sender domain. Uses a single IN query instead of sequential
 // per-candidate lookups to reduce DB round-trips on the hot path (F-009).
 func (p *Pipeline) matchWhitelist(email *Email) *db.Whitelist {
 	candidates := listCandidates(email)
 	var entries []db.Whitelist
-	if err := p.gdb.Where("entry IN ?", candidates).Find(&entries).Error; err != nil || len(entries) == 0 {
+	if err := scopeToOrganization(p.gdb.Where("entry IN ?", candidates), email.Ref.OrganizationID).
+		Find(&entries).Error; err != nil || len(entries) == 0 {
 		return nil
 	}
 	// Prefer the most-specific match (full address over @domain).
@@ -786,7 +816,8 @@ func (p *Pipeline) matchWhitelist(email *Email) *db.Whitelist {
 func (p *Pipeline) matchBlocklist(email *Email) *db.Blocklist {
 	candidates := listCandidates(email)
 	var entries []db.Blocklist
-	if err := p.gdb.Where("entry IN ?", candidates).Find(&entries).Error; err != nil || len(entries) == 0 {
+	if err := scopeToOrganization(p.gdb.Where("entry IN ?", candidates), email.Ref.OrganizationID).
+		Find(&entries).Error; err != nil || len(entries) == 0 {
 		return nil
 	}
 	for _, want := range candidates {
@@ -838,18 +869,19 @@ func listCandidates(email *Email) []string {
 	return candidates
 }
 
-// incrementDailyStat upserts today's DailyStat row for the given verdict.
-// INSERT OR IGNORE + UPDATE is a single atomic operation under SQLite, avoiding
-// the read-then-write race of FirstOrCreate at midnight.
-func (p *Pipeline) incrementDailyStat(verdict string) {
+// incrementDailyStat upserts today's DailyStat row for the message's
+// organization and verdict. INSERT OR IGNORE + UPDATE is a single atomic
+// operation under SQLite, avoiding the read-then-write race of FirstOrCreate at
+// midnight. Organization 0 keeps the legacy single-tenant row.
+func (p *Pipeline) incrementDailyStat(orgID uint, verdict string) {
 	col := verdictToStatCol(verdict)
 	if col == "" {
 		return
 	}
 	date := time.Now().Format("2006-01-02")
 	p.gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
-		tx.Exec("INSERT OR IGNORE INTO daily_stats (date, clean, spam, phish, malware, suspicious, total) VALUES (?, 0, 0, 0, 0, 0, 0)", date)
-		tx.Exec("UPDATE daily_stats SET "+col+" = "+col+" + 1, total = total + 1 WHERE date = ?", date)
+		tx.Exec("INSERT OR IGNORE INTO daily_stats (organization_id, date, clean, spam, phish, malware, suspicious, total) VALUES (?, ?, 0, 0, 0, 0, 0, 0)", orgID, date)
+		tx.Exec("UPDATE daily_stats SET "+col+" = "+col+" + 1, total = total + 1 WHERE organization_id = ? AND date = ?", orgID, date)
 		return nil
 	})
 }
@@ -1098,6 +1130,82 @@ func RunScan(ctx context.Context, sc []Scanner, cfg *config.Config, raw []byte) 
 	return Decide(th, email, results), results, time.Since(start), nil
 }
 
+const (
+	// maxDMARCReportsPerMessage bounds how many aggregate reports one message
+	// may contribute; a normal report message carries exactly one attachment.
+	maxDMARCReportsPerMessage = 8
+	// maxDMARCAttachmentsInspected bounds the number of attachments examined.
+	maxDMARCAttachmentsInspected = 32
+	// maxDMARCTotalBytes bounds the total decompressed XML parsed per message.
+	maxDMARCTotalBytes = 32 << 20
+)
+
+// ingestDMARCReports parses and stores DMARC aggregate reports found in the
+// message attachments and returns how many valid reports were seen. It is
+// deliberately best-effort: every error is logged and swallowed so report
+// ingestion can never fail or alter the scan of the message that carried it.
+func (p *Pipeline) ingestDMARCReports(ctx context.Context, email *Email, log *slog.Logger) int {
+	if p.gdb == nil || p.cfg == nil || !p.cfg.DMARCIngestEnabled || email == nil {
+		return 0
+	}
+	maxBytes := p.cfg.DMARCMaxReportBytes
+	if maxBytes <= 0 {
+		maxBytes = dmarc.DefaultMaxReportBytes
+	}
+	var (
+		processed, inserted, inspected int
+		totalBytes                     int64
+	)
+	for _, attachment := range email.Attachments {
+		if processed >= maxDMARCReportsPerMessage || inspected >= maxDMARCAttachmentsInspected || totalBytes >= maxDMARCTotalBytes {
+			break
+		}
+		inspected++
+		if attachment.Truncated || len(attachment.Raw) == 0 || !dmarc.LooksLikeReport(attachment.Filename, attachment.Raw) {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return processed
+		default:
+		}
+		documents, err := dmarc.Decode(attachment.Raw, maxBytes)
+		if err != nil {
+			log.Warn("dmarc report attachment skipped", "filename", attachment.Filename, "err", err)
+			continue
+		}
+		for _, document := range documents {
+			if processed >= maxDMARCReportsPerMessage || totalBytes >= maxDMARCTotalBytes {
+				break
+			}
+			totalBytes += int64(len(document))
+			report, err := dmarc.ParseXML(document)
+			if err != nil {
+				log.Warn("dmarc report parse failed", "filename", attachment.Filename, "err", err)
+				continue
+			}
+			if len(report.RecordErrors) > 0 {
+				log.Warn("dmarc report contained invalid records",
+					"filename", attachment.Filename, "report_id", report.ReportID,
+					"skipped", len(report.RecordErrors), "first", report.RecordErrors[0].Error())
+			}
+			stored, err := dmarc.StoreReport(p.gdb, email.Ref.OrganizationID, attachment.Filename, report)
+			if err != nil {
+				log.Warn("dmarc report store failed", "filename", attachment.Filename, "err", err)
+				continue
+			}
+			processed++
+			if stored {
+				inserted++
+			}
+		}
+	}
+	if processed > 0 {
+		log.Info("dmarc aggregate reports processed", "reports", processed, "new", inserted)
+	}
+	return processed
+}
+
 func verdictToAction(vd VerdictDecision) string {
 	switch vd.Decision {
 	case "delete":
@@ -1133,4 +1241,96 @@ func maskEntry(entry string) string {
 		return strings.Repeat("*", len(user)) + entry[idx:]
 	}
 	return user[:2] + strings.Repeat("*", len(user)-2) + entry[idx:]
+}
+
+// maxThreadReferences bounds how many Message-IDs from In-Reply-To/References
+// are looked up in local history for one message.
+const maxThreadReferences = 20
+
+// applyThreadContext derives thread relationship signals from local scan
+// history and records them on the Email before the scanner fan-out. Lookup
+// failures leave every field false: thread analysis degrades to body-only BEC
+// detection instead of failing the message.
+func applyThreadContext(gdb *db.DB, email *Email, enabled bool) {
+	if !enabled || gdb == nil || email == nil || email.Ref.OrganizationID == 0 {
+		return
+	}
+	refs := threadReferenceIDs(email.InReplyTo, email.References)
+	sender := strings.ToLower(strings.TrimSpace(email.FromAddress))
+	if sender == "" && len(refs) == 0 {
+		return
+	}
+	prior, err := gdb.PriorCorrespondence(email.Ref.OrganizationID, sender, refs, maxThreadReferences)
+	if err != nil {
+		return
+	}
+	if sender != "" {
+		email.ThreadFirstContact = !prior.SenderSeen && !prior.DomainSeen
+	}
+	if len(refs) == 0 {
+		return
+	}
+
+	// A reply whose parent Message-IDs are all unknown is only treated as a
+	// fabricated thread when the sender itself is known: on a fresh database
+	// (or after retention deleted old mail) every legitimate reply would
+	// otherwise look fabricated.
+	email.ThreadFabricatedReferences = prior.SenderSeen && len(prior.KnownMessageIDs) == 0
+
+	fromDomain := email.FromDomain
+	if fromDomain == "" {
+		fromDomain = domainFromAddress(sender)
+	}
+	replyToDomain := domainFromAddress(email.ReplyTo)
+	participant := false
+	replyToInThread := false
+	for _, threadSender := range prior.ThreadSenders {
+		if strings.EqualFold(threadSender, sender) {
+			participant = true
+		}
+		if replyToDomain != "" && strings.EqualFold(domainFromAddress(threadSender), replyToDomain) {
+			replyToInThread = true
+		}
+	}
+	if len(prior.KnownMessageIDs) > 0 {
+		if !participant && isReplySubject(email.Subject) {
+			email.ThreadSubjectMismatch = true
+		}
+		if replyToDomain != "" && replyToDomain != fromDomain && !replyToInThread {
+			email.ThreadReplyToMismatch = true
+		}
+	}
+}
+
+// threadReferenceIDs extracts unique, bounded Message-IDs from the raw
+// In-Reply-To and References header values.
+func threadReferenceIDs(values ...string) []string {
+	seen := make(map[string]bool, maxThreadReferences)
+	ids := make([]string, 0, maxThreadReferences)
+	for _, value := range values {
+		for _, field := range strings.Fields(value) {
+			id := strings.ToLower(strings.Trim(field, "<> \t\r\n,;"))
+			if id == "" || len(id) > 320 || !strings.Contains(id, "@") || seen[id] {
+				continue
+			}
+			seen[id] = true
+			ids = append(ids, id)
+			if len(ids) == maxThreadReferences {
+				return ids
+			}
+		}
+	}
+	return ids
+}
+
+// isReplySubject reports whether a subject claims to be part of an existing
+// thread ("RE: ...", "FWD: ...").
+func isReplySubject(subject string) bool {
+	subject = strings.ToLower(strings.TrimSpace(subject))
+	for _, prefix := range []string{"re:", "fw:", "fwd:", "aw:", "sv:"} {
+		if strings.HasPrefix(subject, prefix) {
+			return true
+		}
+	}
+	return false
 }
