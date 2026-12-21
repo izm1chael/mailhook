@@ -17,6 +17,7 @@ import (
 	imaplib "github.com/izm1chael/mailhook/imap"
 	"github.com/izm1chael/mailhook/notify"
 	"github.com/izm1chael/mailhook/web"
+	"github.com/izm1chael/mailhook/web/i18n"
 )
 
 // FeedRefresher can trigger an immediate feed refresh.
@@ -141,11 +142,16 @@ func (h *SettingsHandler) GetSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	assignableRoles := []string{}
 	defaultTokenRole := ""
+	localePref := ""
 	if sess := auth.SessionFromContext(r); sess != nil {
 		assignableRoles = auth.AssignableRoles(sess.Role)
 		if len(assignableRoles) > 0 {
 			// Least privilege by default: the lowest role the caller may grant.
 			defaultTokenRole = assignableRoles[len(assignableRoles)-1]
+		}
+		var user db.User
+		if err := h.gdb.Select("locale").First(&user, sess.UserID).Error; err == nil {
+			localePref = user.Locale
 		}
 	}
 	web.Render(w, r, "settings.html", map[string]interface{}{
@@ -165,7 +171,46 @@ func (h *SettingsHandler) GetSettings(w http.ResponseWriter, r *http.Request) {
 		"Scanners":            scannerStates,
 		"AssignableRoles":     assignableRoles,
 		"DefaultTokenRole":    defaultTokenRole,
+		"LocalePref":          localePref,
 	})
+}
+
+// UpdateLocale handles POST /api/settings/locale. It changes only the
+// signed-in user's own UI language, validates the tag against the compiled
+// catalogs and mirrors the choice into the mailhook_lang cookie.
+func (h *SettingsHandler) UpdateLocale(w http.ResponseWriter, r *http.Request) {
+	sess := auth.SessionFromContext(r)
+	if sess == nil {
+		respondJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		return
+	}
+	var req struct {
+		Locale string `json:"locale"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	locale := strings.TrimSpace(req.Locale)
+	if locale != "" && !i18n.Supported(locale) {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported locale"})
+		return
+	}
+	if err := h.gdb.Model(&db.User{}).Where("id = ?", sess.UserID).Update("locale", locale).Error; err != nil {
+		h.log.Error("save user locale failed", "err", err, "user_id", sess.UserID)
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not save locale"})
+		return
+	}
+	if locale == "" {
+		// Clearing the preference returns the user to Accept-Language
+		// negotiation, so expire the cookie instead of storing an empty value.
+		http.SetCookie(w, &http.Cookie{ // #nosec G124 -- HttpOnly + SameSite=Lax always set; Secure follows the request scheme
+			Name: i18n.CookieName, Value: "", Path: "/", MaxAge: -1,
+			HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: r.TLS != nil,
+		})
+	} else {
+		i18n.SetCookie(w, r, locale)
+	}
+	respondJSON(w, http.StatusOK, map[string]string{"locale": locale})
 }
 
 // UpdateThresholds handles POST /api/settings/thresholds
@@ -1023,6 +1068,186 @@ func (h *SettingsHandler) RevokeAPIToken(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	h.log.Info("api token revoked", "token_id", tok.ID, "by", actorFromRequest(r))
+	respondJSON(w, http.StatusOK, map[string]any{"status": "revoked", "id": tok.ID})
+}
+
+// scimTokenResponse is the safe projection of a SCIM provisioning token for
+// the settings UI/API. Neither the raw token nor its hash is ever part of it.
+type scimTokenResponse struct {
+	ID         uint       `json:"id"`
+	Name       string     `json:"name"`
+	Prefix     string     `json:"prefix"`
+	Scopes     []string   `json:"scopes"`
+	LastUsedAt *time.Time `json:"last_used_at"`
+	ExpiresAt  *time.Time `json:"expires_at"`
+	RevokedAt  *time.Time `json:"revoked_at"`
+	CreatedAt  time.Time  `json:"created_at"`
+}
+
+func scimTokenView(tok db.SCIMToken) scimTokenResponse {
+	return scimTokenResponse{
+		ID: tok.ID, Name: tok.Name, Prefix: tok.Prefix,
+		Scopes:     auth.ParseSCIMScopes(tok.Scopes),
+		LastUsedAt: tok.LastUsedAt, ExpiresAt: tok.ExpiresAt,
+		RevokedAt: tok.RevokedAt, CreatedAt: tok.CreatedAt,
+	}
+}
+
+// ListSCIMTokens handles GET /api/settings/scim-tokens (admin).
+func (h *SettingsHandler) ListSCIMTokens(w http.ResponseWriter, r *http.Request) {
+	sess := auth.SessionFromContext(r)
+	if sess == nil {
+		respondJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		return
+	}
+	var tokens []db.SCIMToken
+	if err := h.gdb.Where("organization_id = ?", sess.OrganizationID).
+		Order("created_at DESC, id DESC").Find(&tokens).Error; err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "db error"})
+		return
+	}
+	resp := make([]scimTokenResponse, 0, len(tokens))
+	for _, tok := range tokens {
+		resp = append(resp, scimTokenView(tok))
+	}
+	respondJSON(w, http.StatusOK, resp)
+}
+
+// CreateSCIMToken handles POST /api/settings/scim-tokens (admin). The raw token
+// is returned exactly once; only its SHA-256 digest is stored.
+func (h *SettingsHandler) CreateSCIMToken(w http.ResponseWriter, r *http.Request) {
+	sess := auth.SessionFromContext(r)
+	if sess == nil || sess.UserID == 0 {
+		respondJSON(w, http.StatusUnauthorized, map[string]string{"error": "named user session required"})
+		return
+	}
+	var req struct {
+		Name          string   `json:"name"`
+		Scopes        []string `json:"scopes"`
+		ExpiresInDays int      `json:"expires_in_days"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" || len(name) > 100 {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "name is required (max 100 characters)"})
+		return
+	}
+	if req.ExpiresInDays < 0 || req.ExpiresInDays > maxTokenExpiryDays {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "expires_in_days must be between 0 and 3650"})
+		return
+	}
+	scopes := req.Scopes
+	if len(scopes) == 0 {
+		scopes = auth.SCIMScopes()
+	}
+	normalizedScopes := make([]string, 0, len(scopes))
+	seen := make(map[string]bool, len(scopes))
+	for _, scope := range scopes {
+		scope = strings.ToLower(strings.TrimSpace(scope))
+		if !auth.ValidSCIMScope(scope) {
+			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid scope: " + scope})
+			return
+		}
+		if !seen[scope] {
+			seen[scope] = true
+			normalizedScopes = append(normalizedScopes, scope)
+		}
+	}
+
+	raw, prefix, hash := auth.GenerateSCIMToken()
+	now := time.Now().UTC()
+	tok := db.SCIMToken{
+		OrganizationID: sess.OrganizationID,
+		Name:           name,
+		Prefix:         prefix,
+		TokenHash:      hash,
+		Scopes:         strings.Join(normalizedScopes, ","),
+		CreatedAt:      now,
+	}
+	if req.ExpiresInDays > 0 {
+		expires := now.AddDate(0, 0, req.ExpiresInDays)
+		tok.ExpiresAt = &expires
+	}
+	if err := h.gdb.Write(func(tx *gorm.DB) error {
+		if err := tx.Create(&tok).Error; err != nil {
+			return err
+		}
+		return tx.Create(&db.EnterpriseAuditLog{
+			OrganizationID: sess.OrganizationID,
+			UserID:         sess.UserID,
+			Actor:          "user:" + sess.Username,
+			Action:         ActionSCIMTokenCreated,
+			ResourceType:   "scim_token",
+			ResourceID:     strconv.FormatUint(uint64(tok.ID), 10),
+			IPAddress:      h.clientIP(r),
+			UserAgent:      r.UserAgent(),
+			Details:        db.AuditDetails(map[string]any{"name": name, "prefix": prefix, "scopes": normalizedScopes}),
+			CreatedAt:      now,
+		}).Error
+	}); err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "db write failed"})
+		return
+	}
+	h.log.Info("scim token created", "token_id", tok.ID, "by", actorFromRequest(r))
+	respondJSON(w, http.StatusCreated, map[string]any{
+		"token":      raw,
+		"token_type": "Bearer",
+		"id":         tok.ID,
+		"name":       tok.Name,
+		"prefix":     tok.Prefix,
+		"scopes":     normalizedScopes,
+		"expires_at": tok.ExpiresAt,
+		"created_at": tok.CreatedAt,
+	})
+}
+
+// RevokeSCIMToken handles DELETE /api/settings/scim-tokens/{id} (admin). It is
+// idempotent: an already-revoked token answers 200 without a duplicate audit row.
+func (h *SettingsHandler) RevokeSCIMToken(w http.ResponseWriter, r *http.Request) {
+	sess := auth.SessionFromContext(r)
+	if sess == nil {
+		respondJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		return
+	}
+	parts := strings.Split(strings.TrimSuffix(r.URL.Path, "/"), "/")
+	idVal, err := strconv.ParseUint(parts[len(parts)-1], 10, 64)
+	if err != nil || idVal == 0 {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
+		return
+	}
+	var tok db.SCIMToken
+	if err := h.gdb.Where("id = ? AND organization_id = ?", uint(idVal), sess.OrganizationID).First(&tok).Error; err != nil {
+		respondJSON(w, http.StatusNotFound, map[string]string{"error": "token not found"})
+		return
+	}
+	now := time.Now().UTC()
+	if err := h.gdb.Write(func(tx *gorm.DB) error {
+		res := tx.Model(&db.SCIMToken{}).Where("id = ? AND revoked_at IS NULL", tok.ID).Update("revoked_at", now)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return nil // already revoked: idempotent, no duplicate audit row
+		}
+		return tx.Create(&db.EnterpriseAuditLog{
+			OrganizationID: sess.OrganizationID,
+			UserID:         sess.UserID,
+			Actor:          "user:" + sess.Username,
+			Action:         ActionSCIMTokenRevoked,
+			ResourceType:   "scim_token",
+			ResourceID:     strconv.FormatUint(uint64(tok.ID), 10),
+			IPAddress:      h.clientIP(r),
+			UserAgent:      r.UserAgent(),
+			Details:        db.AuditDetails(map[string]any{"name": tok.Name, "prefix": tok.Prefix}),
+			CreatedAt:      now,
+		}).Error
+	}); err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "db write failed"})
+		return
+	}
+	h.log.Info("scim token revoked", "token_id", tok.ID, "by", actorFromRequest(r))
 	respondJSON(w, http.StatusOK, map[string]any{"status": "revoked", "id": tok.ID})
 }
 

@@ -1,5 +1,5 @@
 {{define "dashboard.html"}}<!DOCTYPE html>
-<html lang="en">
+<html lang="{{.Lang}}" dir="{{.Dir}}">
 <head>{{template "head" .}}</head>
 <body class="bg-gray-100 text-gray-900 min-h-screen dark:bg-gray-900 dark:text-gray-100" x-data="dashboard">
 {{template "nav" .}}
@@ -8,19 +8,19 @@
   <!-- Stats row -->
   <div class="grid grid-cols-2 sm:grid-cols-4 gap-4 mb-6">
     <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-4">
-      <p class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">Total scanned</p>
+      <p class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">{{t "dashboard.totalScanned"}}</p>
       <p class="text-2xl font-bold text-gray-900 dark:text-gray-100 mt-1">{{.Total}}</p>
     </div>
     <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-4">
-      <p class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">Quarantined</p>
+      <p class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">{{t "dmarc.quarantined"}}</p>
       <p class="text-2xl font-bold text-red-600 mt-1">{{.Quarantined}}</p>
     </div>
     <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-4">
-      <p class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">Deleted</p>
+      <p class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">{{t "common.deleted"}}</p>
       <p class="text-2xl font-bold text-gray-600 mt-1">{{.Deleted}}</p>
     </div>
     <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-4">
-      <p class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">Last 24h</p>
+      <p class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">{{t "dashboard.last24h"}}</p>
       <p class="text-2xl font-bold text-blue-600 mt-1">{{.Last24h}}</p>
     </div>
   </div>
@@ -28,31 +28,31 @@
   <!-- Filter bar -->
   <form method="GET" class="flex flex-wrap gap-2 mb-4 items-end">
     <select name="verdict" class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500">
-      <option value="" {{if eq (index .Filters "verdict") ""}}selected{{end}}>All verdicts</option>
+      <option value="" {{if eq (index .Filters "verdict") ""}}selected{{end}}>{{t "mail.allVerdicts"}}</option>
       {{range .VerdictOptions}}
       <option value="{{.}}" {{if eq (index $.Filters "verdict") .}}selected{{end}}>{{.}}</option>
       {{end}}
     </select>
-    <input type="text" name="q" value="{{index .Filters "q"}}" placeholder="Search sender, recipient, subject or Message-ID…"
+    <input type="text" name="q" value="{{index .Filters "q"}}" placeholder="{{t "mail.searchPlaceholder"}}"
       class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 w-64">
     <label class="flex items-center gap-1 text-sm text-gray-600 px-1">
       <input type="checkbox" name="body" value="1" {{if eq (index .Filters "body") "1"}}checked{{end}} class="rounded">
-      Body
+      {{t "mail.body"}}
     </label>
-    <input type="text" name="to" value="{{index .Filters "to"}}" placeholder="Recipient…"
+    <input type="text" name="to" value="{{index .Filters "to"}}" placeholder="{{t "dashboard.recipientPlaceholder"}}"
       class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 w-44">
-    <input type="text" name="message_id" value="{{index .Filters "message_id"}}" placeholder="Message-ID…"
+    <input type="text" name="message_id" value="{{index .Filters "message_id"}}" placeholder="{{t "mail.messageIDPlaceholder"}}"
       class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 w-48">
-    <input type="text" name="account" value="{{index .Filters "account"}}" placeholder="Account…"
+    <input type="text" name="account" value="{{index .Filters "account"}}" placeholder="{{t "mail.accountPlaceholder"}}"
       class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 w-44">
     <input type="date" name="from_date" value="{{index .Filters "from_date"}}"
       class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500">
     <input type="date" name="to_date" value="{{index .Filters "to_date"}}"
       class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500">
-    <button type="submit" class="text-sm bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg transition-colors">Filter</button>
-    <a href="/" class="text-sm text-gray-500 hover:text-gray-700 px-3 py-2">Clear</a>
+    <button type="submit" class="text-sm bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg transition-colors">{{t "common.filter"}}</button>
+    <a href="/" class="text-sm text-gray-500 hover:text-gray-700 px-3 py-2">{{t "common.clear"}}</a>
     <a :href="exportUrl"
-       class="text-sm bg-gray-100 hover:bg-gray-200 text-gray-700 px-3 py-2 rounded-lg transition-colors ml-auto">Export CSV</a>
+       class="text-sm bg-gray-100 hover:bg-gray-200 text-gray-700 px-3 py-2 rounded-lg transition-colors ml-auto">{{t "mail.exportCSV"}}</a>
   </form>
 
   {{template "saved-search" .}}
@@ -60,15 +60,15 @@
   <!-- Recent scans table -->
   <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm overflow-hidden">
     <div class="px-5 py-4 border-b border-gray-100 dark:border-gray-700 flex items-center justify-between">
-      <h2 class="font-semibold text-gray-900 dark:text-gray-100">Recent emails</h2>
-      <span class="text-xs text-gray-400">Live · <span x-text="liveCount">0</span> new since load</span>
+      <h2 class="font-semibold text-gray-900 dark:text-gray-100">{{t "dashboard.recent"}}</h2>
+      <span class="text-xs text-gray-400">{{t "dashboard.live"}} · <span x-text="liveCount">0</span> {{t "dashboard.newSinceLoad"}}</span>
     </div>
 
     <!-- SSE new-scan notification banner -->
     <template x-if="hasLiveUpdates">
       <div class="bg-blue-50 border-b border-blue-100 px-5 py-2 text-sm text-blue-700 flex items-center justify-between">
         <span x-text="liveCountText"><a href="/" class="underline">refresh</a></span>
-        <a href="/" class="underline text-blue-600">Refresh</a>
+        <a href="/" class="underline text-blue-600">{{t "dashboard.refresh"}}</a>
       </div>
     </template>
 
@@ -76,12 +76,12 @@
       <table class="min-w-full text-sm">
         <thead class="bg-gray-50 dark:bg-gray-700 text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">
           <tr>
-            <th class="px-4 py-3 text-left">From</th>
-            <th class="px-4 py-3 text-left">Subject</th>
-            <th class="px-4 py-3 text-left">Verdict</th>
-            <th class="px-4 py-3 text-left">Status</th>
-            <th class="px-4 py-3 text-left">Score</th>
-            <th class="px-4 py-3 text-left">Received</th>
+            <th class="px-4 py-3 text-left">{{t "common.from"}}</th>
+            <th class="px-4 py-3 text-left">{{t "common.subject"}}</th>
+            <th class="px-4 py-3 text-left">{{t "common.verdict"}}</th>
+            <th class="px-4 py-3 text-left">{{t "common.status"}}</th>
+            <th class="px-4 py-3 text-left">{{t "backfill.score"}}</th>
+            <th class="px-4 py-3 text-left">{{t "campaignDetail.received"}}</th>
           </tr>
         </thead>
         <tbody class="divide-y divide-gray-50 dark:divide-gray-700">
@@ -116,7 +116,7 @@
           </tr>
           {{else}}
           <tr>
-            <td colspan="6" class="px-4 py-10 text-center text-gray-400 text-sm">No emails scanned yet.</td>
+            <td colspan="6" class="px-4 py-10 text-center text-gray-400 text-sm">{{t "dashboard.none"}}</td>
           </tr>
           {{end}}
         </tbody>
@@ -163,7 +163,7 @@ Alpine.data('dashboard', () => ({
     location.reload();
   },
   async deleteFromDetail() {
-    if (!confirm('Permanently delete?')) return;
+    if (!confirm(t('js.confirmDeleteShort'))) return;
     await apiPost('/api/delete/' + this.detailScan.ID);
     this.closeDetail();
     location.reload();
@@ -171,9 +171,9 @@ Alpine.data('dashboard', () => ({
   async rescanFromDetail() {
     try {
       await apiPost('/api/rescan/' + this.detailScan.ID);
-      this.flash = 'Requeued for scanning.';
+      this.flash = t('js.requeued');
       setTimeout(() => location.reload(), 1500);
-    } catch(e) { this.error = 'Re-scan failed: ' + e.message; }
+    } catch(e) { this.error = t('js.rescanFailed') + ' ' + e.message; }
   },
   verdictEmoji() {
     if (!this.detailScan) return '';
@@ -182,7 +182,7 @@ Alpine.data('dashboard', () => ({
   },
   confidenceText() {
     if (!this.detailScan) return '';
-    return Math.round(this.detailScan.Confidence * 100) + '% confidence';
+    return t('js.confidence', Math.round(this.detailScan.Confidence * 100));
   },
   receivedText() {
     if (!this.detailScan) return '';
@@ -209,18 +209,18 @@ Alpine.data('dashboard', () => ({
   },
   rspamdText() {
     if (!this.detailScan) return '';
-    return this.detailScan.RspamdScore.toFixed(1) + ' — ' + (this.detailScan.RspamdAction || 'no action');
+    return this.detailScan.RspamdScore.toFixed(1) + ' — ' + (this.detailScan.RspamdAction || t('js.noAction'));
   },
   yaraClass() {
     if (!this.detailScan) return 'text-gray-400';
     try { return JSON.parse(this.detailScan.YARAMatches || '[]').length > 0 ? 'text-red-700 font-mono' : 'text-gray-400'; } catch { return 'text-gray-400'; }
   },
   yaraText() {
-    if (!this.detailScan) return 'No matches';
+    if (!this.detailScan) return t('js.noMatches');
     try {
       const m = JSON.parse(this.detailScan.YARAMatches || '[]');
-      return m.length > 0 ? m.join(', ') : 'No matches';
-    } catch { return 'No matches'; }
+      return m.length > 0 ? m.join(', ') : t('js.noMatches');
+    } catch { return t('js.noMatches'); }
   },
   urlHitsList() {
     if (!this.detailScan) return [];
@@ -235,7 +235,7 @@ Alpine.data('dashboard', () => ({
   },
   ipAbuseText() {
     if (!this.detailScan) return '';
-    try { return 'Score: ' + JSON.parse(this.detailScan.IPReputation).abuse_score + '/100'; } catch { return ''; }
+    try { return t('js.score', JSON.parse(this.detailScan.IPReputation).abuse_score); } catch { return ''; }
   },
   vtResultsList() {
     if (!this.detailScan) return [];
@@ -282,9 +282,9 @@ Alpine.data('dashboard', () => ({
     if (!this.detailScan) return [];
     const cls = (v) => v === 'pass' ? 'bg-green-100 text-green-800' : (v ? 'bg-red-100 text-red-800' : 'bg-gray-100 text-gray-500');
     return [
-      { label: 'SPF',   val: this.detailScan.SPFResult,   cls: cls(this.detailScan.SPFResult),   display: this.detailScan.SPFResult   || 'none' },
-      { label: 'DKIM',  val: this.detailScan.DKIMResult,  cls: cls(this.detailScan.DKIMResult),  display: this.detailScan.DKIMResult  || 'none' },
-      { label: 'DMARC', val: this.detailScan.DMARCResult, cls: cls(this.detailScan.DMARCResult), display: this.detailScan.DMARCResult || 'none' },
+      { label: 'SPF',   val: this.detailScan.SPFResult,   cls: cls(this.detailScan.SPFResult),   display: this.detailScan.SPFResult   || t('common.none') },
+      { label: 'DKIM',  val: this.detailScan.DKIMResult,  cls: cls(this.detailScan.DKIMResult),  display: this.detailScan.DKIMResult  || t('common.none') },
+      { label: 'DMARC', val: this.detailScan.DMARCResult, cls: cls(this.detailScan.DMARCResult), display: this.detailScan.DMARCResult || t('common.none') },
     ];
   },
   get rspamdScoreClass() { return this.rspamdClass(); },
@@ -301,7 +301,7 @@ Alpine.data('dashboard', () => ({
   },
   get ipRepEmpty() { return !this.detailScan || !this.detailScan.IPReputation || this.detailScan.IPReputation === 'null'; },
   get ipRepPresent() { return !this.ipRepEmpty; },
-  get ipNoRepLabel() { return (this.detailScan && this.detailScan.SendingIP) ? 'Clean' : 'No IP'; },
+  get ipNoRepLabel() { return (this.detailScan && this.detailScan.SendingIP) ? t('js.clean') : t('js.noIP'); },
   get ipAbuseScoreClass() { return this.ipAbuseClass(); },
   get ipAbuseScoreText() { return this.ipAbuseText(); },
   get vtResultsEmpty() { return !this.detailScan || !this.detailScan.VTResults || this.detailScan.VTResults === 'null'; },
@@ -312,7 +312,7 @@ Alpine.data('dashboard', () => ({
       return JSON.parse(this.detailScan.VTResults).map(r => ({
         ...r,
         cls: r.positives > 0 ? 'text-red-700 font-bold' : 'text-green-700',
-        display: r.positives + '/' + r.total + ' engines — ' + String(r.sha256 || '').slice(0, 12) + '...',
+        display: r.positives + '/' + r.total + ' ' + t('js.engines') + ' — ' + String(r.sha256 || '').slice(0, 12) + '...',
       }));
     } catch { return []; }
   },
@@ -330,7 +330,7 @@ Alpine.data('dashboard', () => ({
     return this.sandboxArray().map((r, i) => ({
       key: String(r.task_id || r.sha256 || '') + '-' + i,
       cls: r.verdict === 'malicious' ? 'text-red-700 font-bold' : r.verdict === 'suspicious' ? 'text-yellow-700' : 'text-gray-600',
-      display: (r.filename || 'artifact') + ' — ' + (r.verdict || 'unknown') + ' (' + Number(r.score || 0).toFixed(1) + '/10)',
+      display: (r.filename || t('js.artifact')) + ' — ' + (r.verdict || t('js.unknown')) + ' (' + Number(r.score || 0).toFixed(1) + '/10)',
     }));
   },
   get noAttachments() { return this.hasNoAttachments(); },
@@ -341,21 +341,21 @@ Alpine.data('dashboard', () => ({
       return JSON.parse(this.detailScan.Attachments || '[]').map(a => ({
         ...a,
         cls: a.IsDangerous ? 'text-red-700' : 'text-gray-700',
-        filename: a.Filename || '(unnamed)',
+        filename: a.Filename || t('js.unnamed'),
         sizeLabel: (a.SizeBytes / 1024).toFixed(1) + ' KB',
         vtCls: a.VTPositives > 0 ? 'text-red-700 font-bold' : 'text-gray-400',
-        vtDisplay: a.VTPositives !== undefined ? a.VTPositives + '/' + a.VTTotal + ' engines' : '—',
+        vtDisplay: a.VTPositives !== undefined ? a.VTPositives + '/' + a.VTTotal + ' ' + t('js.engines') : '—',
       }));
     } catch { return []; }
   },
   get isQuarantined() { return !!(this.detailScan && this.detailScan.Status === 'QUARANTINED'); },
   get emlHref() { return '/api/eml/' + (this.detailScan ? this.detailScan.ID : ''); },
-  get previewToggleLabel() { return this.previewOpen ? 'Hide preview' : 'Show preview'; },
+  get previewToggleLabel() { return this.previewOpen ? t('js.hidePreview') : t('js.showPreview'); },
   get previewSrc() { return '/api/preview/' + (this.detailScan ? this.detailScan.ID : ''); },
   get hasLiveUpdates() { return this.liveCount > 0; },
-  get liveCountText() { return this.liveCount + ' new email(s) arrived — '; },
+  get liveCountText() { return t('js.newEmails', this.liveCount); },
   get isDetailReady() { return !!(this.detailScan && !this.detailLoading); },
-  get subjectLabel() { return (this.detailScan && this.detailScan.Subject) ? this.detailScan.Subject : '(no subject)'; },
+  get subjectLabel() { return (this.detailScan && this.detailScan.Subject) ? this.detailScan.Subject : t('js.noSubject'); },
   togglePreview() { this.previewOpen = !this.previewOpen; },
   openDetailFromEvent(event) { this.openDetail(Number(event.currentTarget.dataset.scanId)); },
 }))

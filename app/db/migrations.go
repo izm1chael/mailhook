@@ -44,6 +44,8 @@ var migrations = []versionedMigration{
 	{23, "add saved searches for reusable scan filters", nil},
 	{24, "add case management tables for incident grouping", nil},
 	{25, "add body-content search over extracted scan bodies", migrateV25BodyIndex},
+	{26, "add SCIM provisioning tokens, groups and user identity indexes", migrateV26SCIM},
+	{27, "add users.locale for per-user UI language preference", nil},
 }
 
 // migrateV10EnterpriseSuite revokes pre-enterprise sessions. AutoMigrate runs
@@ -373,6 +375,23 @@ func migrateV25BodyIndex(tx *gorm.DB) error {
 	return DialectOf(tx).Search().EnsureBody(tx)
 }
 
+// migrateV26SCIM adds the identity uniqueness SCIM provisioning relies on:
+// a user's IdP externalId is unique within an organization, and so is a
+// group's. Both are partial unique indexes because empty external IDs are
+// common (locally created users, IdPs that omit the attribute) and must not
+// collide with each other. Idempotent: CREATE INDEX IF NOT EXISTS.
+func migrateV26SCIM(tx *gorm.DB) error {
+	for _, stmt := range []string{
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_users_org_external_id ON users(organization_id, external_id) WHERE external_id <> ''",
+		"CREATE UNIQUE INDEX IF NOT EXISTS idx_scim_groups_org_external_id ON scim_groups(organization_id, external_id) WHERE external_id <> ''",
+	} {
+		if err := tx.Exec(stmt).Error; err != nil {
+			return fmt.Errorf("create SCIM identity index: %w", err)
+		}
+	}
+	return nil
+}
+
 // Migrate runs GORM AutoMigrate for all models (additive-only, safe on every startup),
 // then applies any versioned migrations that have not yet been recorded in SchemaVersion.
 // This replaces the standalone seedSchemaVersion call in main.go.
@@ -435,6 +454,9 @@ func (d *DB) Migrate() error {
 		&CaseNote{},
 		&CaseTag{},
 		&ScanBody{},
+		&SCIMToken{},
+		&SCIMGroup{},
+		&SCIMGroupMember{},
 	}
 	for _, m := range models {
 		if err := d.AutoMigrate(m); err != nil {

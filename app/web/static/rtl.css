@@ -1,0 +1,53 @@
+/*
+ * Right-to-left overrides for the prebuilt Tailwind stylesheet.
+ *
+ * The Tailwind artifact is checked in and is not rebuilt, so this file mirrors
+ * the physical utilities that are actually used by the templates (grep for
+ * ml-*, pl-*, left-*, border-l-* and text-left/right) and swaps their sides
+ * under dir="rtl". Logical utilities (ms-*/me-*, start/end, border-s/e) are
+ * preferred for new markup.
+ */
+[dir="rtl"] .ml-auto {
+  margin-left: 0;
+  margin-right: auto;
+}
+[dir="rtl"] .ml-1 {
+  margin-left: 0;
+  margin-right: 0.25rem;
+}
+[dir="rtl"] .ml-2 {
+  margin-left: 0;
+  margin-right: 0.5rem;
+}
+[dir="rtl"] .ml-3 {
+  margin-left: 0;
+  margin-right: 0.75rem;
+}
+[dir="rtl"] .ml-4 {
+  margin-left: 0;
+  margin-right: 1rem;
+}
+[dir="rtl"] .pl-3 {
+  padding-left: 0;
+  padding-right: 0.75rem;
+}
+[dir="rtl"] .left-0 {
+  left: auto;
+  right: 0;
+}
+[dir="rtl"] .border-l-2 {
+  border-left-width: 0;
+  border-right-width: 2px;
+}
+[dir="rtl"] .text-left {
+  text-align: right;
+}
+[dir="rtl"] .text-right {
+  text-align: left;
+}
+
+/* Directional glyphs (arrows, chevrons) mirror in RTL. */
+[dir="rtl"] .rtl-flip {
+  display: inline-block;
+  transform: scaleX(-1);
+}

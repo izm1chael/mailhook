@@ -10,7 +10,7 @@ ONNX_INCLUDE ?= /usr/local/include/onnxruntime
 ONNX_LIB     ?= /usr/local/lib
 
 .PHONY: build build-ai test test-ai test-race vet lint docker-build docker-build-ai \
-        docker-build-standard up down logs tidy clean \
+        docker-build-standard up down logs tidy clean i18n-check \
         package-deb package-rpm package-deb-ai package-rpm-ai \
         models-dl models-bert models-dga bench bench-ai \
         simulate simulate-assert simulate-json setup-password \
@@ -69,6 +69,9 @@ bench-ai:
 
 vet:
 	cd $(APP_DIR) && go vet ./...
+
+i18n-check:
+	cd $(APP_DIR) && go run ./cmd/i18ncheck
 
 lint:
 	cd $(APP_DIR) && golangci-lint run ./...

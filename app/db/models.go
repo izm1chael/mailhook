@@ -648,6 +648,17 @@ type User struct {
 	PasswordChangedAt *time.Time
 	CreatedAt         time.Time
 	UpdatedAt         time.Time
+
+	// SCIM provisioning identity. ExternalID is the IdP's stable identifier
+	// (indexed, unique per organization when non-empty via a partial index);
+	// Email mirrors the primary SCIM email address. Both are empty for users
+	// that were never provisioned.
+	ExternalID string `gorm:"index"`
+	Email      string `gorm:"index"`
+
+	// Locale is the user's preferred UI language (BCP 47, e.g. "de" or
+	// "pt-BR"). Empty means "follow the browser".
+	Locale string `gorm:"not null;default:''"`
 }
 
 // AuditJSON is datatypes.JSON whose Postgres column type is json, not jsonb.
@@ -1162,3 +1173,41 @@ const (
 
 // ActionEMLBodySearch is the enterprise audit action for a body-content search.
 const ActionEMLBodySearch = "EML_BODY_SEARCH"
+
+// SCIMToken is a bearer credential for the SCIM 2.0 provisioning API. Only the
+// SHA-256 digest of the raw token is stored: the raw value is shown exactly once
+// at creation. Scopes is a comma-separated list of provisioning scopes; empty
+// means unrestricted. Revoking sets RevokedAt instead of deleting the row so
+// the audit trail keeps naming the token.
+type SCIMToken struct {
+	ID             uint       `gorm:"primaryKey" json:"id"`
+	OrganizationID uint       `gorm:"index;not null" json:"organization_id"`
+	Name           string     `gorm:"not null" json:"name"`
+	Prefix         string     `gorm:"not null" json:"prefix"`        // first 8 characters, safe to display
+	TokenHash      string     `gorm:"uniqueIndex;not null" json:"-"` // SHA-256 hex of the raw token
+	Scopes         string     `json:"scopes"`
+	ExpiresAt      *time.Time `gorm:"index" json:"expires_at"`
+	LastUsedAt     *time.Time `json:"last_used_at"`
+	RevokedAt      *time.Time `gorm:"index" json:"revoked_at"`
+	CreatedAt      time.Time  `json:"created_at"`
+}
+
+// SCIMGroup is an IdP-provisioned group. Groups are scoped to one organization
+// and carry the IdP's externalId (unique per organization when non-empty, via a
+// partial unique index created by migration v26) plus a display name that the
+// group-to-role map matches against.
+type SCIMGroup struct {
+	ID             uint   `gorm:"primaryKey"`
+	OrganizationID uint   `gorm:"index;not null"`
+	ExternalID     string `gorm:"index;default:''"`
+	DisplayName    string `gorm:"index;not null"`
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
+// SCIMGroupMember links a provisioned group to a local user. The composite
+// primary key makes repeated membership pushes idempotent.
+type SCIMGroupMember struct {
+	GroupID uint `gorm:"primaryKey;autoIncrement:false"`
+	UserID  uint `gorm:"primaryKey;autoIncrement:false;index"`
+}

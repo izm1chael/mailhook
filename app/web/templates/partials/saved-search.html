@@ -5,49 +5,49 @@
 <div x-data="savedSearches" class="relative inline-block mb-4">
   <button type="button" @click="toggle()"
     class="text-sm border border-gray-200 dark:border-gray-600 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-700 transition-colors">
-    Saved searches<span x-show="searches.length" x-text="' (' + searches.length + ')'"></span>
+    {{t "savedSearches.title"}}<span x-show="searches.length" x-text="' (' + searches.length + ')'"></span>
   </button>
 
   <div x-show="open" x-cloak @click.outside="close()"
     class="absolute z-30 mt-1 left-0 w-80 rounded-xl bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 shadow-xl p-3 space-y-3 text-sm">
 
     <div>
-      <p class="text-[10px] uppercase tracking-wide text-gray-400 mb-1">Mine</p>
+      <p class="text-[10px] uppercase tracking-wide text-gray-400 mb-1">{{t "savedSearches.mine"}}</p>
       <template x-for="s in mineSearches" :key="s.id">
         <div class="flex items-center gap-2 rounded px-2 py-1 hover:bg-gray-50 dark:hover:bg-gray-700">
           <button type="button" class="flex-1 text-left truncate text-gray-700 dark:text-gray-200"
             @click="apply(s)" x-text="s.name"></button>
-          <span x-show="s.shared" class="text-[10px] text-blue-500">shared</span>
+          <span x-show="s.shared" class="text-[10px] text-blue-500">{{t "savedSearches.sharedBadge"}}</span>
           <button type="button" x-show="canDelete(s)" @click="remove(s)"
-            class="text-gray-400 hover:text-red-600" title="Delete">&times;</button>
+            class="text-gray-400 hover:text-red-600" title="{{t "common.delete"}}">&times;</button>
         </div>
       </template>
-      <p x-show="!mineSearches.length" class="px-2 py-1 text-xs text-gray-400">No saved searches yet.</p>
+      <p x-show="!mineSearches.length" class="px-2 py-1 text-xs text-gray-400">{{t "savedSearches.none"}}</p>
     </div>
 
     <div class="border-t border-gray-100 dark:border-gray-700 pt-2">
-      <p class="text-[10px] uppercase tracking-wide text-gray-400 mb-1">Shared</p>
+      <p class="text-[10px] uppercase tracking-wide text-gray-400 mb-1">{{t "savedSearches.shared"}}</p>
       <template x-for="s in sharedSearches" :key="s.id">
         <div class="flex items-center gap-2 rounded px-2 py-1 hover:bg-gray-50 dark:hover:bg-gray-700">
           <button type="button" class="flex-1 text-left truncate text-gray-700 dark:text-gray-200"
             @click="apply(s)" x-text="s.name"></button>
           <span class="text-[10px] text-gray-400" x-text="s.owner"></span>
           <button type="button" x-show="canDelete(s)" @click="remove(s)"
-            class="text-gray-400 hover:text-red-600" title="Delete">&times;</button>
+            class="text-gray-400 hover:text-red-600" title="{{t "common.delete"}}">&times;</button>
         </div>
       </template>
-      <p x-show="!sharedSearches.length" class="px-2 py-1 text-xs text-gray-400">Nothing shared with you.</p>
+      <p x-show="!sharedSearches.length" class="px-2 py-1 text-xs text-gray-400">{{t "savedSearches.nothingShared"}}</p>
     </div>
 
     <form @submit.prevent="save()" class="border-t border-gray-100 dark:border-gray-700 pt-3 space-y-2">
-      <input x-model="name" type="text" maxlength="128" placeholder="Name this search"
+      <input x-model="name" type="text" maxlength="128" placeholder="{{t "savedSearches.namePlaceholder"}}"
         class="w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-transparent px-2 py-1.5 text-sm text-gray-700 dark:text-gray-200">
       <label class="flex items-center gap-2 text-xs text-gray-500 dark:text-gray-400">
-        <input type="checkbox" x-model="shareWithOrg"> Share with my organization
+        <input type="checkbox" x-model="shareWithOrg"> {{t "savedSearches.share"}}
       </label>
       <div class="flex items-center gap-2">
         <button type="submit" :disabled="!canSave()"
-          class="rounded-lg bg-blue-600 px-3 py-1.5 text-xs text-white hover:bg-blue-700 disabled:opacity-50">Save current search</button>
+          class="rounded-lg bg-blue-600 px-3 py-1.5 text-xs text-white hover:bg-blue-700 disabled:opacity-50">{{t "savedSearches.save"}}</button>
         <span x-show="message" x-text="message" class="text-xs text-green-600"></span>
       </div>
       <p x-show="error" x-text="error" class="text-xs text-red-500"></p>

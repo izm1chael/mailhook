@@ -326,6 +326,15 @@ type Config struct {
 	WebAuthnRPOrigins     []string
 	WebAuthnRPDisplayName string
 
+	// SCIM 2.0 provisioning. Disabled by default: the /scim endpoint answers
+	// 404 until enabled. SCIMBaseURL defaults to PublicBaseURL + "/scim/v2"
+	// and is only used for resource meta.location values. GroupRoleMap maps
+	// IdP group names to MailHook roles; DefaultRole applies when no group maps.
+	SCIMEnabled      bool
+	SCIMBaseURL      string
+	SCIMGroupRoleMap map[string]string
+	SCIMDefaultRole  string
+
 	// Enterprise identity and detection tuning.
 	ProtectedDomains []string // domains attackers may impersonate
 	VIPIdentities    []string // "Display Name <address>" or "Display Name=@domain"
@@ -685,6 +694,22 @@ func Load() (*Config, error) {
 			cfg.WebAuthnRPOrigins = []string{cfg.PublicBaseURL}
 		}
 	}
+
+	// SCIM 2.0 provisioning. The base URL is only advertised in meta.location;
+	// the routes themselves live under /scim.
+	if cfg.SCIMEnabled, parseErr = getEnvBool("MAILHOOK_SCIM_ENABLED", false); parseErr != nil {
+		return nil, parseErr
+	}
+	cfg.SCIMBaseURL = strings.TrimRight(strings.TrimSpace(getEnv("MAILHOOK_SCIM_BASE_URL", "")), "/")
+	if cfg.SCIMBaseURL == "" && cfg.PublicBaseURL != "" {
+		cfg.SCIMBaseURL = cfg.PublicBaseURL + "/scim/v2"
+	}
+	groupRoleMap, groupRoleErr := parseSCIMGroupRoleMap(getEnv("MAILHOOK_SCIM_GROUP_ROLE_MAP", ""))
+	if groupRoleErr != nil && cfg.SCIMEnabled {
+		return nil, groupRoleErr
+	}
+	cfg.SCIMGroupRoleMap = groupRoleMap
+	cfg.SCIMDefaultRole = strings.ToLower(strings.TrimSpace(getEnv("MAILHOOK_SCIM_DEFAULT_ROLE", "")))
 
 	cfg.DBEncryptionKey = getEnv("MAILHOOK_DB_ENCRYPTION_KEY", "")
 	cfg.DBEncryptionKeyID = getEnv("MAILHOOK_DB_ENCRYPTION_KEY_ID", "")
@@ -1395,6 +1420,26 @@ func (c *Config) validate() error {
 		}
 	}
 
+	// SCIM settings are validated when enabled: a malformed base URL or role
+	// map would otherwise surface only when an IdP first connects.
+	if c.SCIMEnabled {
+		if c.SCIMBaseURL != "" {
+			u, err := url.Parse(c.SCIMBaseURL)
+			if err != nil || !u.IsAbs() || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") ||
+				u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+				return fmt.Errorf("MAILHOOK_SCIM_BASE_URL must be an absolute http(s) URL without credentials, query or fragment")
+			}
+		}
+		if c.SCIMDefaultRole != "" && !validRoleName(c.SCIMDefaultRole) {
+			return fmt.Errorf("MAILHOOK_SCIM_DEFAULT_ROLE %q must be one of admin, analyst, auditor, viewer", c.SCIMDefaultRole)
+		}
+		for group, role := range c.SCIMGroupRoleMap {
+			if group == "" || !validRoleName(role) {
+				return fmt.Errorf("MAILHOOK_SCIM_GROUP_ROLE_MAP entry %q=%q must map a non-empty group to admin, analyst, auditor or viewer", group, role)
+			}
+		}
+	}
+
 	return nil
 }
 
@@ -1430,6 +1475,27 @@ func parseOIDCRoleMap(raw string) (map[string]string, error) {
 		role = strings.ToLower(strings.TrimSpace(role))
 		if !ok || group == "" || role == "" {
 			return nil, fmt.Errorf("MAILHOOK_OIDC_ROLE_MAP entry %q must be group=role", item)
+		}
+		out[group] = role
+	}
+	return out, nil
+}
+
+// parseSCIMGroupRoleMap parses "group=admin,group2=analyst" into a map. Group
+// names are matched exactly against a SCIM group's displayName (or externalId);
+// role names are validated by Config.validate.
+func parseSCIMGroupRoleMap(raw string) (map[string]string, error) {
+	out := make(map[string]string)
+	for _, item := range strings.Split(raw, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		group, role, ok := strings.Cut(item, "=")
+		group = strings.TrimSpace(group)
+		role = strings.ToLower(strings.TrimSpace(role))
+		if !ok || group == "" || role == "" {
+			return nil, fmt.Errorf("MAILHOOK_SCIM_GROUP_ROLE_MAP entry %q must be group=role", item)
 		}
 		out[group] = role
 	}

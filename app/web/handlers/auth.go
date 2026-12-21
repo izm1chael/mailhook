@@ -17,6 +17,7 @@ import (
 	"github.com/izm1chael/mailhook/config"
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/web"
+	"github.com/izm1chael/mailhook/web/i18n"
 )
 
 const dummyPasswordHash = "$2a$12$xqLQZ/2i8H59mTKZt.uRY.rVwhDZHEJG5C0ap3BnoRNkIfX3WQeVm" // nosemgrep: generic.secrets.security.detected-bcrypt-hash.detected-bcrypt-hash
@@ -133,6 +134,7 @@ func (h *AuthHandler) PostLogin(w http.ResponseWriter, r *http.Request) {
 	token := h.sessions.CreateUser(user.ID, user.OrganizationID, user.Username, user.Role, ip)
 	h.middleware.SetSessionCookie(w, token, int(h.sessions.TTL().Seconds()))
 	h.middleware.SetCSRFCookie(w)
+	i18n.SetCookie(w, r, user.Locale)
 	_ = h.gdb.AuditEnterprise(&db.EnterpriseAuditLog{
 		OrganizationID: user.OrganizationID, UserID: user.ID, Actor: "user:" + user.Username,
 		Action: "AUTH_LOGIN", ResourceType: "user", ResourceID: user.Username, IPAddress: ip, UserAgent: r.UserAgent(),
@@ -221,6 +223,7 @@ func (h *AuthHandler) startSession(w http.ResponseWriter, r *http.Request, user 
 	token := h.sessions.CreateUser(user.ID, user.OrganizationID, user.Username, user.Role, h.clientIP(r))
 	h.middleware.SetSessionCookie(w, token, int(h.sessions.TTL().Seconds()))
 	h.middleware.SetCSRFCookie(w)
+	i18n.SetCookie(w, r, user.Locale)
 }
 
 // GetOIDCLogin starts the authorization-code flow (GET /auth/oidc/login).

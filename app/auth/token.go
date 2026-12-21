@@ -54,10 +54,12 @@ func TokenPrefix(raw string) string {
 	return raw[:apiTokenPrefixLen]
 }
 
-// roleRank orders the built-in roles for privilege containment. Auditor and
+// RoleRank orders the built-in roles for privilege containment. Auditor and
 // viewer are both read-only; auditor is ranked above viewer because it can
-// read the audit trail. Unknown roles rank below every known role.
-func roleRank(role string) int {
+// read the audit trail. Unknown roles rank below every known role. It is
+// exported for callers that must pick the highest privilege among roles
+// (SCIM group role mapping).
+func RoleRank(role string) int {
 	switch role {
 	case db.RoleAdmin:
 		return 4
@@ -75,8 +77,11 @@ func roleRank(role string) int {
 // RoleAtMost reports whether role is no more privileged than ceiling. Both
 // roles must be valid; an unknown role never fits under a ceiling.
 func RoleAtMost(role, ceiling string) bool {
-	return db.ValidRole(role) && db.ValidRole(ceiling) && roleRank(role) <= roleRank(ceiling)
+	return db.ValidRole(role) && db.ValidRole(ceiling) && RoleRank(role) <= RoleRank(ceiling)
 }
+
+// roleRank is the unexported spelling kept for existing in-package callers.
+func roleRank(role string) int { return RoleRank(role) }
 
 // AssignableRoles returns the roles a caller with callerRole may grant to a
 // token, most privileged first.

@@ -1,51 +1,51 @@
 {{define "audit.html"}}<!DOCTYPE html>
-<html lang="en">
+<html lang="{{.Lang}}" dir="{{.Dir}}">
 <head>{{template "head" .}}</head>
 <body class="bg-gray-100 text-gray-900 min-h-screen dark:bg-gray-900 dark:text-gray-100">
 {{template "nav" .}}
 <main class="max-w-7xl mx-auto px-4 py-6">
   <div class="flex flex-wrap items-center gap-3 mb-5">
-    <h1 class="text-xl font-semibold text-gray-900 dark:text-gray-100">Audit Log <span class="text-gray-400 font-normal text-base">({{.Total}} entries)</span></h1>
+    <h1 class="text-xl font-semibold text-gray-900 dark:text-gray-100">{{t "audit.title"}} <span class="text-gray-400 font-normal text-base">({{tn "audit.entries" .Total}})</span></h1>
     <button type="button" id="verify-audit-chain"
-      class="text-sm border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-1.5 hover:bg-gray-50 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200">Verify chain</button>
+      class="text-sm border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-1.5 hover:bg-gray-50 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200">{{t "audit.verify"}}</button>
     <span id="verify-audit-result" class="text-sm text-gray-500 dark:text-gray-400" aria-live="polite"></span>
   </div>
   <script nonce="{{.Nonce}}">
     document.getElementById('verify-audit-chain').addEventListener('click', async function () {
       var out = document.getElementById('verify-audit-result');
-      out.textContent = 'Verifying…';
+      out.textContent = t('js.verifying');
       out.className = 'text-sm text-gray-500 dark:text-gray-400';
       try {
         var res = await fetch('/api/audit/verify');
         var data = await res.json();
         if (!res.ok) throw new Error(data.error || res.statusText);
         var ent = data.enterprise || {};
-        var auditAnchor = data.anchor_status === 'no_anchor' ? 'no anchor yet' : 'anchor ' + data.anchor_status;
-        var entAnchor = data.enterprise_anchor_status === 'no_anchor' ? 'no anchor yet' : 'anchor ' + data.enterprise_anchor_status;
+        var auditAnchor = data.anchor_status === 'no_anchor' ? t('js.noAnchorYet') : t('js.anchor') + ' ' + data.anchor_status;
+        var entAnchor = data.enterprise_anchor_status === 'no_anchor' ? t('js.noAnchorYet') : t('js.anchor') + ' ' + data.enterprise_anchor_status;
         var anchorBad = data.anchor_status === 'mismatch' || data.enterprise_anchor_status === 'mismatch';
         if (data.ok && ent.ok && !anchorBad) {
-          out.textContent = 'Action chain OK · ' + data.entries + ' entries · ' + auditAnchor +
-            ' | Enterprise chain OK · ' + (ent.entries || 0) + ' entries · ' + entAnchor;
+          out.textContent = t('js.actionChainOK') + ' · ' + t('js.entries', data.entries) + ' · ' + auditAnchor +
+            ' | ' + t('js.enterpriseChainOK') + ' · ' + t('js.entries', ent.entries || 0) + ' · ' + entAnchor;
           out.className = 'text-sm text-green-700 dark:text-green-400';
         } else {
           var problems = [];
           if (!data.ok) {
-            problems.push('Action chain TAMPERED at #' + data.broken_at + (data.reason ? ' · ' + data.reason : ''));
+            problems.push(t('js.actionChainTampered') + ' #' + data.broken_at + (data.reason ? ' · ' + data.reason : ''));
           }
           if (!ent.ok) {
-            problems.push('Enterprise chain TAMPERED at #' + (ent.broken_at || '?') + (ent.reason ? ' · ' + ent.reason : ''));
+            problems.push(t('js.enterpriseChainTampered') + ' #' + (ent.broken_at || '?') + (ent.reason ? ' · ' + ent.reason : ''));
           }
           if (data.anchor_status === 'mismatch') {
-            problems.push('action anchor mismatch' + (data.anchor_reason ? ' · ' + data.anchor_reason : ''));
+            problems.push(t('js.actionAnchorMismatch') + (data.anchor_reason ? ' · ' + data.anchor_reason : ''));
           }
           if (data.enterprise_anchor_status === 'mismatch') {
-            problems.push('enterprise anchor mismatch' + (data.enterprise_anchor_reason ? ' · ' + data.enterprise_anchor_reason : ''));
+            problems.push(t('js.enterpriseAnchorMismatch') + (data.enterprise_anchor_reason ? ' · ' + data.enterprise_anchor_reason : ''));
           }
           out.textContent = problems.join(' | ');
           out.className = 'text-sm text-red-700 dark:text-red-400';
         }
       } catch (err) {
-        out.textContent = 'Verification failed: ' + err.message;
+        out.textContent = t('js.verificationFailed') + ' ' + err.message;
         out.className = 'text-sm text-red-700 dark:text-red-400';
       }
     });
@@ -53,33 +53,33 @@
 
   <form method="GET" class="flex flex-wrap gap-2 mb-4 items-end">
     <select name="action" class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-700 dark:border-gray-600 dark:text-gray-100 focus:outline-none focus:ring-2 focus:ring-blue-500">
-      <option value="">All actions</option>
+      <option value="">{{t "audit.allActions"}}</option>
       {{range .ActionOptions}}
       <option value="{{.}}" {{if eq (index $.Filters "action") .}}selected{{end}}>{{.}}</option>
       {{end}}
     </select>
-    <input type="text" name="actor" value="{{index .Filters "actor"}}" placeholder="Actor…"
+    <input type="text" name="actor" value="{{index .Filters "actor"}}" placeholder="{{t "audit.actorPlaceholder"}}"
       class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-700 dark:border-gray-600 dark:text-gray-100 focus:outline-none focus:ring-2 focus:ring-blue-500 w-44">
     <input type="date" name="from_date" value="{{index .Filters "from_date"}}"
       class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-700 dark:border-gray-600 dark:text-gray-100 focus:outline-none focus:ring-2 focus:ring-blue-500">
     <input type="date" name="to_date" value="{{index .Filters "to_date"}}"
       class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-700 dark:border-gray-600 dark:text-gray-100 focus:outline-none focus:ring-2 focus:ring-blue-500">
-    <button type="submit" class="text-sm bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg">Filter</button>
-    <a href="/audit" class="text-sm text-gray-500 hover:text-gray-700 dark:text-gray-400 px-3 py-2">Clear</a>
+    <button type="submit" class="text-sm bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg">{{t "common.filter"}}</button>
+    <a href="/audit" class="text-sm text-gray-500 hover:text-gray-700 dark:text-gray-400 px-3 py-2">{{t "common.clear"}}</a>
   </form>
 
   <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm overflow-hidden">
     <table class="min-w-full text-sm">
       <thead class="bg-gray-50 dark:bg-gray-700 text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">
         <tr>
-          <th class="px-4 py-3 text-left">Time</th>
-          <th class="px-4 py-3 text-left">Action</th>
-          <th class="px-4 py-3 text-left">Scan</th>
-          <th class="px-4 py-3 text-left">Message-ID</th>
-          <th class="px-4 py-3 text-left">From</th>
-          <th class="px-4 py-3 text-left">Subject</th>
-          <th class="px-4 py-3 text-left">Actor</th>
-          <th class="px-4 py-3 text-left">Note</th>
+          <th class="px-4 py-3 text-left">{{t "common.time"}}</th>
+          <th class="px-4 py-3 text-left">{{t "common.action"}}</th>
+          <th class="px-4 py-3 text-left">{{t "common.scan"}}</th>
+          <th class="px-4 py-3 text-left">{{t "audit.messageID"}}</th>
+          <th class="px-4 py-3 text-left">{{t "common.from"}}</th>
+          <th class="px-4 py-3 text-left">{{t "common.subject"}}</th>
+          <th class="px-4 py-3 text-left">{{t "common.actor"}}</th>
+          <th class="px-4 py-3 text-left">{{t "audit.note"}}</th>
         </tr>
       </thead>
       <tbody class="divide-y divide-gray-50 dark:divide-gray-700">
@@ -102,16 +102,16 @@
           <td class="px-4 py-3 text-xs text-gray-400 dark:text-gray-500">{{.Note}}</td>
         </tr>
         {{else}}
-        <tr><td colspan="8" class="px-4 py-10 text-center text-gray-400 text-sm">No audit log entries.</td></tr>
+        <tr><td colspan="8" class="px-4 py-10 text-center text-gray-400 text-sm">{{t "audit.none"}}</td></tr>
         {{end}}
       </tbody>
     </table>
     {{if gt .Pages 1}}
     <div class="px-5 py-4 border-t border-gray-100 dark:border-gray-700 flex items-center justify-between text-sm">
-      <span class="text-gray-500 dark:text-gray-400">Page {{.Page}} of {{.Pages}}</span>
+      <span class="text-gray-500 dark:text-gray-400">{{t "common.page" .Page .Pages}}</span>
       <div class="flex gap-2">
-        {{if gt .Page 1}}<a href="?page={{sub .Page 1}}" class="px-3 py-1 rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-700">Prev</a>{{end}}
-        {{if lt .Page .Pages}}<a href="?page={{add .Page 1}}" class="px-3 py-1 rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-700">Next</a>{{end}}
+        {{if gt .Page 1}}<a href="?page={{sub .Page 1}}" class="px-3 py-1 rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-700">{{t "common.prev"}}</a>{{end}}
+        {{if lt .Page .Pages}}<a href="?page={{add .Page 1}}" class="px-3 py-1 rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-700">{{t "common.next"}}</a>{{end}}
       </div>
     </div>
     {{end}}

@@ -41,6 +41,7 @@ import (
 	"github.com/izm1chael/mailhook/storage"
 	"github.com/izm1chael/mailhook/web"
 	"github.com/izm1chael/mailhook/web/handlers"
+	"github.com/izm1chael/mailhook/web/i18n"
 )
 
 var version = "dev"
@@ -188,6 +189,9 @@ func main() {
 	authMiddleware.SetAPITokenAuth(auth.NewAPITokenAuth(gdb))
 	rateLimiter := auth.NewLoginRateLimiter()
 	authMiddleware.SetTokenRateLimiter(rateLimiter)
+	// SCIM provisioning tokens have their own bearer-only authentication and
+	// rate-limit namespace, independent of session cookies and API tokens.
+	scimTokenAuth := auth.NewSCIMTokenAuth(gdb)
 
 	hub := web.NewSSEHub()
 	notifier := notify.New(cfg, log)
@@ -592,6 +596,7 @@ func main() {
 			select {
 			case <-t.C:
 				rateLimiter.Sweep()
+				scimTokenAuth.Sweep()
 			case <-ctx.Done():
 				return
 			}
@@ -729,6 +734,9 @@ func main() {
 	enterpriseAdmin := handlers.NewEnterpriseAdminHandler(gdb, authMiddleware, sessions, enterpriseMgr.Wake, enterpriseMgr.Reconfigure, log)
 	allowlistsHandler := handlers.NewAllowlistsHandler(gdb, authMiddleware, log)
 	settingsHandler := handlers.NewSettingsHandler(gdb, cfg, feedManager, feedManager, yaraScanner, notifier, vt, ipRep, settingsScanners, rspamd, clamav, accountMgr, makeOnEmail, registry, sessions, authMiddleware, log)
+	// SCIM provisioning uses its own bearer-token authentication (never
+	// cookies) and its own rate-limit namespace.
+	scimHandler := handlers.NewSCIMHandler(gdb, cfg, sessions, authMiddleware, log)
 	sseHandler := handlers.NewSSEHandler(hub)
 
 	scanHandler, err := handlers.NewScanHandler(allScanners, cfg, cfg.MetricsAllowedCIDRs, authMiddleware)
@@ -762,6 +770,10 @@ func main() {
 	mux.Handle("POST /api/connectors/microsoft365/webhook", microsoftWebhook)
 	mux.Handle("POST /api/connectors/microsoft365/lifecycle", microsoftWebhook)
 	mux.Handle("POST /api/connectors/google/webhook", googleWebhook)
+
+	// SCIM 2.0 provisioning. The handler mounts its own authenticated
+	// sub-mux under /scim (bearer-only), and answers SCIM 404 when disabled.
+	mux.Handle("/scim/", http.StripPrefix("/scim", scimHandler.Routes(scimTokenAuth)))
 
 	// Protected pages
 	mux.HandleFunc("GET /", authMiddleware.Require(dashHandler.GetDashboard))
@@ -859,6 +871,8 @@ func main() {
 	// Any authenticated role may change its own password; the handler only
 	// touches the current user's row.
 	mux.HandleFunc("POST /api/settings/password", authMiddleware.Require(csrf(settingsHandler.ChangePassword)))
+	// UI language preference: every authenticated user may change their own.
+	mux.HandleFunc("POST /api/settings/locale", authMiddleware.Require(csrf(settingsHandler.UpdateLocale)))
 	// Passkey management for the signed-in user. Registration re-checks the
 	// password before any ceremony starts.
 	mux.HandleFunc("GET /api/settings/security", authMiddleware.Require(authHandler.GetSecuritySettings))
@@ -873,6 +887,11 @@ func main() {
 	mux.HandleFunc("GET /api/settings/tokens", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(settingsHandler.ListAPITokens))
 	mux.HandleFunc("POST /api/settings/tokens", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(settingsHandler.CreateAPIToken)))
 	mux.HandleFunc("DELETE /api/settings/tokens/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(settingsHandler.RevokeAPIToken)))
+	// SCIM provisioning tokens are administrators-only: they grant directory
+	// write access to the whole organization.
+	mux.HandleFunc("GET /api/settings/scim-tokens", authMiddleware.RequireRole(db.RoleAdmin)(settingsHandler.ListSCIMTokens))
+	mux.HandleFunc("POST /api/settings/scim-tokens", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.CreateSCIMToken)))
+	mux.HandleFunc("DELETE /api/settings/scim-tokens/", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.RevokeSCIMToken)))
 	mux.HandleFunc("GET /api/settings/custom-feed", authMiddleware.Require(settingsHandler.ListCustomFeed))
 	mux.HandleFunc("POST /api/settings/custom-feed", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.AddCustomFeed)))
 	mux.HandleFunc("DELETE /api/settings/custom-feed/", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.DeleteCustomFeed)))
@@ -919,7 +938,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           web.Recovery(log, web.SecurityHeaders(mux)),
+		Handler:           web.Recovery(log, web.SecurityHeaders(i18n.Middleware(mux))),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      60 * time.Second,

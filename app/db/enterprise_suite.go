@@ -127,24 +127,35 @@ func (d *DB) SaveUserGuarded(user *User) error {
 		return err
 	}
 	return d.Write(func(tx *gorm.DB) error {
-		if user.ID != 0 && (user.Role != RoleAdmin || user.Disabled) {
-			if IsPostgres(tx) {
-				if err := (postgresDialect{}).LockXact(tx, fmt.Sprintf("mailhook:user-admin:%d", user.OrganizationID)); err != nil {
-					return err
-				}
-			}
-			var otherAdmins int64
-			if err := tx.Model(&User{}).
-				Where("organization_id = ? AND id <> ? AND role = ? AND disabled = ?", user.OrganizationID, user.ID, RoleAdmin, false).
-				Count(&otherAdmins).Error; err != nil {
+		return d.SaveUserGuardedTx(tx, user)
+	})
+}
+
+// SaveUserGuardedTx is SaveUserGuarded inside an existing write transaction.
+// Callers that must keep the user update atomic with other rows (SCIM group
+// membership changes) use it instead of opening a nested write, which would
+// deadlock on SQLite's non-reentrant write mutex.
+func (d *DB) SaveUserGuardedTx(tx *gorm.DB, user *User) error {
+	if err := validateUser(user); err != nil {
+		return err
+	}
+	if user.ID != 0 && (user.Role != RoleAdmin || user.Disabled) {
+		if IsPostgres(tx) {
+			if err := (postgresDialect{}).LockXact(tx, fmt.Sprintf("mailhook:user-admin:%d", user.OrganizationID)); err != nil {
 				return err
 			}
-			if otherAdmins == 0 {
-				return ErrLastAdministrator
-			}
 		}
-		return tx.Save(user).Error
-	})
+		var otherAdmins int64
+		if err := tx.Model(&User{}).
+			Where("organization_id = ? AND id <> ? AND role = ? AND disabled = ?", user.OrganizationID, user.ID, RoleAdmin, false).
+			Count(&otherAdmins).Error; err != nil {
+			return err
+		}
+		if otherAdmins == 0 {
+			return ErrLastAdministrator
+		}
+	}
+	return tx.Save(user).Error
 }
 
 func validateUser(user *User) error {

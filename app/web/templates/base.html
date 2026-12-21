@@ -5,9 +5,23 @@
 <title>MailHook{{if .Title}} — {{.Title}}{{end}}</title>
 <script nonce="{{.Nonce}}">(function(){var d=localStorage.getItem('theme')==='dark'||(!localStorage.getItem('theme')&&matchMedia('(prefers-color-scheme:dark)').matches);if(d)document.documentElement.classList.add('dark');})()</script>
 <link rel="stylesheet" href="/static/tailwind.css">
+{{if eq .Dir "rtl"}}<link rel="stylesheet" href="/static/rtl.css">{{end}}
 <script defer src="/static/alpine.min.js"></script>
 <style nonce="{{.Nonce}}">[x-cloak]{display:none!important}</style>
 <link rel="icon" type="image/svg+xml" href="/static/icon-dark.svg">
+<script nonce="{{.Nonce}}">
+// Locale bootstrap: the catalog subset below is injected by the server for the
+// negotiated locale. Alpine expressions and page scripts use t('js.*') and
+// never build DOM from translated strings (no x-html/innerHTML).
+window.I18N = {{.I18N}};
+window.t = function (key) {
+  var s = (window.I18N && window.I18N[key]) || key;
+  for (var i = 1; i < arguments.length; i++) {
+    s = s.split('{' + (i - 1) + '}').join(String(arguments[i]));
+  }
+  return s;
+};
+</script>
 {{end}}
 
 {{define "nav"}}
@@ -16,50 +30,50 @@
     <img src="/static/icon-dark.svg" alt="" width="28" height="28" class="rounded-md">
     <span class="font-bold text-lg tracking-wide text-white">MailHook</span>
   </a>
-  <a href="/" class="text-sm hover:text-white {{if eq .Nav "dashboard"}}text-white font-semibold{{else}}text-gray-400{{end}}">Dashboard</a>
-  <a href="/quarantine" class="text-sm hover:text-white {{if eq .Nav "quarantine"}}text-white font-semibold{{else}}text-gray-400{{end}}">Quarantine</a>
-  <a href="/campaigns" class="text-sm hover:text-white {{if eq .Nav "campaigns"}}text-white font-semibold{{else}}text-gray-400{{end}}">Campaigns</a>
-  {{if .CanAudit}}<a href="/cases" class="text-sm hover:text-white {{if eq .Nav "cases"}}text-white font-semibold{{else}}text-gray-400{{end}}">Cases</a>{{end}}
-  {{if .CanAudit}}<a href="/reports" class="text-sm hover:text-white {{if eq .Nav "reports"}}text-white font-semibold{{else}}text-gray-400{{end}}">Reports</a>{{end}}
-  <a href="/mail" class="text-sm hover:text-white {{if eq .Nav "mail"}}text-white font-semibold{{else}}text-gray-400{{end}}">All mail</a>
-  <a href="/backfill" class="text-sm hover:text-white {{if eq .Nav "backfill"}}text-white font-semibold{{else}}text-gray-400{{end}}">Backfill</a>
-  <a href="/stats" class="text-sm hover:text-white {{if eq .Nav "stats"}}text-white font-semibold{{else}}text-gray-400{{end}}">Stats</a>
-  <a href="/allowlists" class="text-sm hover:text-white {{if eq .Nav "allowlists"}}text-white font-semibold{{else}}text-gray-400{{end}}">Lists</a>
-  {{if .CanAudit}}<a href="/audit" class="text-sm hover:text-white {{if eq .Nav "audit"}}text-white font-semibold{{else}}text-gray-400{{end}}">Audit</a>{{end}}
-  {{if .IsAdmin}}<a href="/settings" class="text-sm hover:text-white {{if eq .Nav "settings"}}text-white font-semibold{{else}}text-gray-400{{end}}">Settings</a>{{end}}
-  {{if .CanAudit}}<a href="/enterprise" class="text-sm hover:text-white {{if eq .Nav "enterprise"}}text-white font-semibold{{else}}text-gray-400{{end}}">Enterprise</a>{{end}}
-  {{if .CanAudit}}<a href="/dmarc" class="text-sm hover:text-white {{if eq .Nav "dmarc"}}text-white font-semibold{{else}}text-gray-400{{end}}">DMARC</a>{{end}}
-  {{if .CanAudit}}<a href="/ato" class="text-sm hover:text-white {{if eq .Nav "ato"}}text-white font-semibold{{else}}text-gray-400{{end}}">ATO</a>{{end}}
+  <a href="/" class="text-sm hover:text-white {{if eq .Nav "dashboard"}}text-white font-semibold{{else}}text-gray-400{{end}}">{{t "nav.dashboard"}}</a>
+  <a href="/quarantine" class="text-sm hover:text-white {{if eq .Nav "quarantine"}}text-white font-semibold{{else}}text-gray-400{{end}}">{{t "nav.quarantine"}}</a>
+  <a href="/campaigns" class="text-sm hover:text-white {{if eq .Nav "campaigns"}}text-white font-semibold{{else}}text-gray-400{{end}}">{{t "nav.campaigns"}}</a>
+  {{if .CanAudit}}<a href="/cases" class="text-sm hover:text-white {{if eq .Nav "cases"}}text-white font-semibold{{else}}text-gray-400{{end}}">{{t "nav.cases"}}</a>{{end}}
+  {{if .CanAudit}}<a href="/reports" class="text-sm hover:text-white {{if eq .Nav "reports"}}text-white font-semibold{{else}}text-gray-400{{end}}">{{t "nav.reports"}}</a>{{end}}
+  <a href="/mail" class="text-sm hover:text-white {{if eq .Nav "mail"}}text-white font-semibold{{else}}text-gray-400{{end}}">{{t "nav.mail"}}</a>
+  <a href="/backfill" class="text-sm hover:text-white {{if eq .Nav "backfill"}}text-white font-semibold{{else}}text-gray-400{{end}}">{{t "nav.backfill"}}</a>
+  <a href="/stats" class="text-sm hover:text-white {{if eq .Nav "stats"}}text-white font-semibold{{else}}text-gray-400{{end}}">{{t "nav.stats"}}</a>
+  <a href="/allowlists" class="text-sm hover:text-white {{if eq .Nav "allowlists"}}text-white font-semibold{{else}}text-gray-400{{end}}">{{t "nav.lists"}}</a>
+  {{if .CanAudit}}<a href="/audit" class="text-sm hover:text-white {{if eq .Nav "audit"}}text-white font-semibold{{else}}text-gray-400{{end}}">{{t "nav.audit"}}</a>{{end}}
+  {{if .IsAdmin}}<a href="/settings" class="text-sm hover:text-white {{if eq .Nav "settings"}}text-white font-semibold{{else}}text-gray-400{{end}}">{{t "nav.settings"}}</a>{{end}}
+  {{if .CanAudit}}<a href="/enterprise" class="text-sm hover:text-white {{if eq .Nav "enterprise"}}text-white font-semibold{{else}}text-gray-400{{end}}">{{t "nav.enterprise"}}</a>{{end}}
+  {{if .CanAudit}}<a href="/dmarc" class="text-sm hover:text-white {{if eq .Nav "dmarc"}}text-white font-semibold{{else}}text-gray-400{{end}}">{{t "nav.dmarc"}}</a>{{end}}
+  {{if .CanAudit}}<a href="/ato" class="text-sm hover:text-white {{if eq .Nav "ato"}}text-white font-semibold{{else}}text-gray-400{{end}}">{{t "nav.ato"}}</a>{{end}}
   <div class="ml-auto flex items-center gap-4">
     {{if .CurrentUser}}<span class="text-xs text-gray-400">{{.CurrentUser.Username}} · {{.CurrentUser.Role}}</span>{{end}}
     <span x-data="healthDot" class="flex items-center gap-1.5 text-xs text-gray-400">
       <span :class="dot" class="inline-block w-2 h-2 rounded-full bg-gray-500"></span>
       <span x-text="label">...</span>
     </span>
-    <button id="dark-toggle" class="p-1.5 rounded-lg text-gray-400 hover:bg-gray-700" title="Toggle dark mode">
+    <button id="dark-toggle" class="p-1.5 rounded-lg text-gray-400 hover:bg-gray-700" title="{{t "nav.toggleDark"}}">
       <svg class="w-5 h-5 hidden dark:block" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M10 2a1 1 0 011 1v1a1 1 0 11-2 0V3a1 1 0 011-1zm4 8a4 4 0 11-8 0 4 4 0 018 0zm-.464 4.95l.707.707a1 1 0 001.414-1.414l-.707-.707a1 1 0 00-1.414 1.414zm2.12-10.607a1 1 0 010 1.414l-.706.707a1 1 0 11-1.414-1.414l.707-.707a1 1 0 011.414 0zM17 11a1 1 0 100-2h-1a1 1 0 100 2h1zm-7 4a1 1 0 011 1v1a1 1 0 11-2 0v-1a1 1 0 011-1zM5.05 6.464A1 1 0 106.465 5.05l-.708-.707a1 1 0 00-1.414 1.414l.707.707zm1.414 8.486l-.707.707a1 1 0 01-1.414-1.414l.707-.707a1 1 0 011.414 1.414zM4 11a1 1 0 100-2H3a1 1 0 000 2h1z" clip-rule="evenodd"/></svg>
       <svg class="w-5 h-5 dark:hidden" fill="currentColor" viewBox="0 0 20 20"><path d="M17.293 13.293A8 8 0 016.707 2.707a8.001 8.001 0 1010.586 10.586z"/></svg>
     </button>
-    <button type="button" x-data x-on:click="$dispatch('open-password-modal')" class="text-gray-400 hover:text-white text-sm transition-colors">Password</button>
+    <button type="button" x-data x-on:click="$dispatch('open-password-modal')" class="text-gray-400 hover:text-white text-sm transition-colors">{{t "nav.password"}}</button>
     <!-- nosemgrep: python.django.security.django-no-csrf-token.django-no-csrf-token -->
     <form method="POST" action="/logout">
       <input type="hidden" name="_csrf" value="{{.CSRFToken}}">
-      <button type="submit" class="text-gray-400 hover:text-white text-sm transition-colors">Logout</button>
+      <button type="submit" class="text-gray-400 hover:text-white text-sm transition-colors">{{t "nav.logout"}}</button>
     </form>
   </div>
 </nav>
 <div x-data="passwordModal" x-on:open-password-modal.window="open = true">
   <div x-show="open" x-cloak class="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
     <div class="w-full max-w-sm rounded-xl bg-white dark:bg-gray-800 p-5 shadow-xl" x-on:click.outside="open = false">
-      <h2 class="mb-3 text-sm font-semibold text-gray-700 dark:text-gray-200">Change your password</h2>
+      <h2 class="mb-3 text-sm font-semibold text-gray-700 dark:text-gray-200">{{t "password.title"}}</h2>
       <form x-on:submit.prevent="submit" class="space-y-3">
-        <input x-model="current" type="password" required placeholder="Current password" autocomplete="current-password" class="w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-transparent px-3 py-2 text-sm">
-        <input x-model="next" type="password" required minlength="12" placeholder="New password (12+ chars)" autocomplete="new-password" class="w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-transparent px-3 py-2 text-sm">
+        <input x-model="current" type="password" required placeholder="{{t "password.current"}}" autocomplete="current-password" class="w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-transparent px-3 py-2 text-sm">
+        <input x-model="next" type="password" required minlength="12" placeholder="{{t "password.new"}}" autocomplete="new-password" class="w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-transparent px-3 py-2 text-sm">
         <p x-show="error" x-text="error" class="text-xs text-red-500"></p>
         <p x-show="message" x-text="message" class="text-xs text-green-500"></p>
         <div class="flex justify-end gap-2">
-          <button type="button" x-on:click="open = false" class="rounded-lg px-3 py-1.5 text-sm text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-700">Cancel</button>
-          <button type="submit" :disabled="busy" class="rounded-lg bg-blue-600 px-3 py-1.5 text-sm text-white disabled:opacity-50">Change</button>
+          <button type="button" x-on:click="open = false" class="rounded-lg px-3 py-1.5 text-sm text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-700">{{t "common.cancel"}}</button>
+          <button type="submit" :disabled="busy" class="rounded-lg bg-blue-600 px-3 py-1.5 text-sm text-white disabled:opacity-50">{{t "password.change"}}</button>
         </div>
       </form>
     </div>
@@ -77,7 +91,7 @@ Alpine.data('healthDot', () => ({
     const check = () => fetch('/health').then(r => r.json()).then(d => {
       this.dot = d.status === 'healthy' ? 'bg-green-400' : 'bg-amber-400';
       this.label = d.status;
-    }).catch(() => { this.dot = 'bg-red-500'; this.label = 'down'; });
+    }).catch(() => { this.dot = 'bg-red-500'; this.label = t('js.down'); });
     check();
     setInterval(check, 60000);
   }
@@ -94,8 +108,8 @@ Alpine.data('passwordModal', () => ({
       });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) { this.error = d.error || ('HTTP ' + r.status); return; }
-      this.message = 'Password changed'; this.current = ''; this.next = '';
-    } catch (e) { this.error = 'Request failed'; } finally { this.busy = false; }
+      this.message = t('js.passwordChanged'); this.current = ''; this.next = '';
+    } catch (e) { this.error = t('js.requestFailed'); } finally { this.busy = false; }
   }
 }))
 // Saved-search picker shared by the dashboard, quarantine and All mail pages.
@@ -130,16 +144,16 @@ Alpine.data('savedSearches', () => ({
       const d = await r.json().catch(() => ({}));
       if (!r.ok) { this.error = d.error || ('HTTP ' + r.status); return; }
       this.searches.push(d);
-      this.name = ''; this.shareWithOrg = false; this.message = 'Saved';
-    } catch (e) { this.error = 'Request failed'; }
+      this.name = ''; this.shareWithOrg = false; this.message = t('js.saved');
+    } catch (e) { this.error = t('js.requestFailed'); }
   },
   async remove(s) {
-    if (!confirm('Delete saved search "' + s.name + '"?')) return;
+    if (!confirm(t('js.deleteSearchConfirm', s.name))) return;
     this.error = '';
     const r = await fetch('/api/saved-searches/' + s.id, {
       method: 'DELETE', headers: {'X-CSRF-Token': csrf()}
     });
-    if (!r.ok) { this.error = 'Delete failed'; return; }
+    if (!r.ok) { this.error = t('js.deleteFailed'); return; }
     this.searches = this.searches.filter(x => x.id !== s.id);
   }
 }))
