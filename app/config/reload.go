@@ -451,13 +451,10 @@ func (w *Watcher) Run(ctx context.Context) error {
 			if event.Op == fsnotify.Chmod {
 				continue
 			}
-			if hash := w.contentHash(); hash == "" || hash == lastHash {
-				continue
-			} else {
-				lastHash = hash
-			}
-			// Debounce: writers (and sync tools) produce a burst of events.
-			// Only a quiet period longer than debounce triggers a reload.
+			// Debounce every file event; the content hash is compared when the
+			// burst settles. Hashing on event arrival races a non-atomic write
+			// (WriteFile truncates then writes): a mid-write read can look like
+			// new content for an identical rewrite and arm a spurious reload.
 			if timer == nil {
 				timer = time.NewTimer(w.debounce)
 			} else {
@@ -479,6 +476,13 @@ func (w *Watcher) Run(ctx context.Context) error {
 			}
 		case <-timerC:
 			timerC = nil
+			hash := w.contentHash()
+			if hash == "" || hash == lastHash {
+				// Unreadable (rename in progress) or unchanged content: a later
+				// event retries.
+				continue
+			}
+			lastHash = hash
 			w.reload()
 		}
 	}

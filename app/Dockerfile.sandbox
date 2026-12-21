@@ -1,0 +1,17 @@
+# Builds the mocksandbox wiring double (cmd/mocksandbox). This is a demo/test
+# helper only - it never executes a sample. See docs/SANDBOX.md and
+# docker-compose.sandbox.yml. Do not deploy it as a real sandbox.
+FROM golang:1.26.3-bookworm@sha256:386d475a660466863d9f8c766fec64d7fdad3edac2c6a05020c09534d71edb4b AS builder
+
+WORKDIR /src
+# The mock imports only the standard library, so go.sum is not needed.
+COPY go.mod ./
+COPY cmd/mocksandbox ./cmd/mocksandbox
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/mocksandbox ./cmd/mocksandbox
+
+FROM scratch
+COPY --from=builder /out/mocksandbox /mocksandbox
+# Numeric non-root user: scratch has no /etc/passwd and the mock needs none.
+USER 65532:65532
+EXPOSE 8090
+ENTRYPOINT ["/mocksandbox"]

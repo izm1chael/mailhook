@@ -75,6 +75,89 @@ The score is the maximum of those fields, clamped to 0–10, and mapped to:
 Paths, header names and the API key are configurable, so other providers with
 a similar shape can be used without code changes.
 
+## Deployment options
+
+MailHook never detonates a sample itself. Pick a backend you operate or
+subscribe to; the client only needs the three CAPE-shaped endpoints.
+
+### Self-hosted CAPEv2
+
+[CAPEv2](https://github.com/kevoreilly/CAPEv2) is the reference
+implementation this client is modelled on: a Linux host runs a Windows guest
+under KVM/libvirt, executes the sample and serves the `/apiv2/...` JSON API.
+
+- Run it on a host with KVM and a Windows guest image, following CAPE's own
+  installation docs.
+- Never run it on MailHook's host (or its Docker daemon). CAPE executes
+  untrusted malware and is the component most likely to be compromised; give
+  it its own machine and network.
+- CAPEv2 is GPL-3.0. That licence governs the CAPE deployment, not MailHook.
+- Put a TLS reverse proxy with an API key in front of the API and keep the
+  guest network unreachable from MailHook.
+
+The client's default paths already match CAPE v2, so only the URL and key are
+needed:
+
+```env
+MAILHOOK_SANDBOX_URL=https://cape.internal
+MAILHOOK_SANDBOX_API_KEY=...
+# Only when the CAPE hostname resolves to a private address:
+MAILHOOK_SANDBOX_ALLOW_PRIVATE_HOSTS=cape.internal
+```
+
+### Commercial APIs
+
+Hosted detonation services save you from running the VM yourself:
+[Hatching Triage](https://tria.ge/) and
+[Joe Sandbox](https://www.joesandbox.com/). Set `MAILHOOK_SANDBOX_URL`, the
+key header and prefix, and - because their paths usually differ from CAPE's -
+the submit/status/report paths in `SandboxConfig` (paths are Go configuration,
+not environment variables). Check their docs for quotas and sample-retention
+rules before sending real mail attachments.
+
+### Free hash and reputation APIs
+
+[Hybrid Analysis](https://www.hybrid-analysis.com/) and
+[VirusTotal](https://www.virustotal.com/) can tell you whether a hash was seen
+before, but they do not detonate the bytes you submit, and their public APIs
+are rate-limited and often non-commercial. Use them as complementary
+reputation sources (MailHook's own VirusTotal feed uses
+`MAILHOOK_VT_API_KEY`), not as the sandbox backend.
+
+### Emulation instead of a VM
+
+[Speakeasy](https://github.com/mandiant/speakeasy) and
+[Qiling](https://github.com/qilingframework/qiling) emulate Windows or Linux
+binaries in user space. They are much lighter than a VM and useful for CI, but
+they are libraries, not services: wrap one in a small adapter that serves the
+three CAPE-shaped endpoints, or implement `SandboxProvider` directly in Go.
+
+### Mock for wiring tests
+
+`app/cmd/mocksandbox` is a deterministic CAPE-like double, and
+`docker-compose.sandbox.yml` wires it into the stack. It never executes
+anything: it derives a score and signatures from simple content cues (EICAR
+string, suspicious PE imports, PDF JavaScript) and returns a synthetic report.
+Use it to exercise submission, polling, verdict storage and quarantine - never
+with real attachments.
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d --build
+docker compose -f docker-compose.yml -f docker-compose.sandbox.yml logs -f mocksandbox mailhook
+curl -F 'file=@sample.pdf' http://127.0.0.1:8090/apiv2/tasks/create/file/
+curl http://127.0.0.1:8090/apiv2/tasks/status/1/
+curl http://127.0.0.1:8090/apiv2/tasks/report/1/
+docker compose -f docker-compose.yml -f docker-compose.sandbox.yml down
+```
+
+The mock listens on `:8090` (published on loopback by the overlay), accepts the
+multipart field `file` up to 25 MiB, answers `pending` for the first
+`-pending-polls` polls (default `1`, and always while `-score-delay` has not
+elapsed) and then `reported`. With `-api-key` set it requires exactly
+`Authorization: Bearer <key>`; the overlay passes `MAILHOOK_SANDBOX_API_KEY` to
+both sides. A report contains `target.file` (name, size, type, md5/sha1/sha256),
+`signatures[]`, `malscore`/`score`/`info.score` and `report_url`.
+
 ## Configuration
 
 `SandboxConfig` fields (all optional except `BaseURL`):
@@ -124,6 +207,27 @@ MAILHOOK_SANDBOX_RATE_LIMIT=1
 MAILHOOK_SANDBOX_RATE_BURST=1
 MAILHOOK_SANDBOX_MAX_FILE_BYTES=26214400
 ```
+
+### Environment variables
+
+Every sandbox key read by `config.go` (`.env.example` has a copy-paste block):
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `MAILHOOK_SANDBOX_URL` | empty (disabled) | API root; empty turns the integration off |
+| `MAILHOOK_SANDBOX_API_KEY` | empty | Key sent in the configured header |
+| `MAILHOOK_SANDBOX_API_KEY_HEADER` | `Authorization` | Header carrying the key |
+| `MAILHOOK_SANDBOX_API_KEY_PREFIX` | `Bearer ` | Prefix before the key; the default applies only to `Authorization`, set it empty for `X-API-Key` |
+| `MAILHOOK_SANDBOX_ALLOW_PRIVATE_HOSTS` | empty | Comma-separated hostnames/IPs exempt from the SSRF guard |
+| `MAILHOOK_SANDBOX_POLL_INTERVAL` | `10s` | Worker poll interval |
+| `MAILHOOK_SANDBOX_TIMEOUT` | `5m` | HTTP request timeout and detonation deadline |
+| `MAILHOOK_SANDBOX_RATE_LIMIT` | `1` | Outbound requests per second |
+| `MAILHOOK_SANDBOX_RATE_BURST` | `1` | Rate-limit burst |
+| `MAILHOOK_SANDBOX_MAX_FILE_BYTES` | `26214400` (25 MiB) | Largest submitted artifact |
+
+The mock overlay also reads two compose-only knobs:
+`MAILHOOK_SANDBOX_MOCK_PENDING_POLLS` (default `1`) and
+`MAILHOOK_SANDBOX_MOCK_SCORE_DELAY` (default `0s`).
 
 ## Security properties
 

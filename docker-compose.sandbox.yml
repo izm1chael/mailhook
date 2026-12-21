@@ -1,0 +1,74 @@
+# Opt-in sandbox wiring overlay. Use it together with the base compose file:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d
+#
+# It adds mocksandbox, a deterministic CAPE-like API double, on the private
+# backend network and points MailHook at it. The mock NEVER executes a sample:
+# it derives a score and signatures from simple content cues (EICAR string,
+# suspicious PE imports, PDF JavaScript). It exists to prove the submit/poll/
+# report wiring end to end - not to analyse real malware.
+#
+# For real detonation do NOT run this file. Point MAILHOOK_SANDBOX_URL at a
+# CAPEv2 instance on its own KVM host (never MailHook's host) or at a
+# commercial API, and start only the base stack. See docs/SANDBOX.md.
+#
+# The mock assumes MailHook's default auth shape (Authorization: Bearer <key>).
+# Values can be overridden in .env:
+#   MAILHOOK_SANDBOX_API_KEY              # optional shared key
+#   MAILHOOK_SANDBOX_POLL_INTERVAL        # default 2s here
+#   MAILHOOK_SANDBOX_TIMEOUT             # default 30s here
+#   MAILHOOK_SANDBOX_MOCK_PENDING_POLLS  # default 1
+#   MAILHOOK_SANDBOX_MOCK_SCORE_DELAY    # default 0s
+
+services:
+  mailhook:
+    environment:
+      MAILHOOK_SANDBOX_URL: http://mocksandbox:8090
+      # The mock is on the private Docker network, so its hostname must be
+      # exempt from the SSRF guard. Only allowlist hosts you control.
+      MAILHOOK_SANDBOX_ALLOW_PRIVATE_HOSTS: mocksandbox
+      # Keep the client and the mock in sync: the mock only understands the
+      # default Authorization/Bearer scheme.
+      MAILHOOK_SANDBOX_API_KEY_HEADER: Authorization
+      MAILHOOK_SANDBOX_API_KEY_PREFIX: "Bearer "
+      MAILHOOK_SANDBOX_API_KEY: ${MAILHOOK_SANDBOX_API_KEY:-}
+      MAILHOOK_SANDBOX_POLL_INTERVAL: ${MAILHOOK_SANDBOX_POLL_INTERVAL:-2s}
+      MAILHOOK_SANDBOX_TIMEOUT: ${MAILHOOK_SANDBOX_TIMEOUT:-30s}
+      MAILHOOK_SANDBOX_MAX_FILE_BYTES: ${MAILHOOK_SANDBOX_MAX_FILE_BYTES:-26214400}
+
+  mocksandbox:
+    build:
+      context: ./app
+      dockerfile: Dockerfile.sandbox
+    container_name: mailhook-mocksandbox
+    restart: unless-stopped
+    command:
+      - "-addr"
+      - ":8090"
+      - "-api-key"
+      - "${MAILHOOK_SANDBOX_API_KEY:-}"
+      - "-pending-polls"
+      - "${MAILHOOK_SANDBOX_MOCK_PENDING_POLLS:-1}"
+      - "-score-delay"
+      - "${MAILHOOK_SANDBOX_MOCK_SCORE_DELAY:-0s}"
+    # Loopback-only port for manual curl; drop it if the host port is taken.
+    ports:
+      - "127.0.0.1:8090:8090"
+    networks:
+      - backend
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          # The sample store is capped at 128 MiB of retained artifacts.
+          memory: 512m
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
