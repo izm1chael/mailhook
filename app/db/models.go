@@ -736,6 +736,10 @@ type PolicyAssignment struct {
 }
 
 // DetectionFeedback captures analyst dispositions for tuning and reporting.
+// A row starts pending: it only becomes a learning label after a second person
+// (or an administrator who is not its author) confirms it. Weight is the
+// dataset weight of the resulting label, and ConfirmedBy/ConfirmedAt name the
+// reviewer and the decision time.
 type DetectionFeedback struct {
 	ID             uint   `gorm:"primaryKey"`
 	OrganizationID uint   `gorm:"index"`
@@ -744,7 +748,40 @@ type DetectionFeedback struct {
 	Disposition    string `gorm:"index;not null"` // true_positive | false_positive | false_negative | benign
 	Note           string
 	CreatedAt      time.Time `gorm:"index"`
+
+	// Learning label lifecycle (appended for the analyst-feedback model).
+	Source      string     `gorm:"index;not null;default:analyst"` // analyst | report | release | auto
+	Status      string     `gorm:"index;not null;default:pending"` // pending | confirmed | rejected
+	ConfirmedBy string     // username of the reviewer
+	ConfirmedAt *time.Time // when the review decision was recorded
+	Weight      float64    `gorm:"not null;default:1"`
 }
+
+// DetectionFeedback.Source values.
+const (
+	FeedbackSourceAnalyst = "analyst"
+	FeedbackSourceReport  = "report"
+	FeedbackSourceRelease = "release"
+	FeedbackSourceAuto    = "auto"
+)
+
+// DetectionFeedback.Status values. Only confirmed rows become learning labels.
+const (
+	FeedbackStatusPending   = "pending"
+	FeedbackStatusConfirmed = "confirmed"
+	FeedbackStatusRejected  = "rejected"
+)
+
+// Enterprise audit actions for the learning pipeline and feedback review.
+const (
+	ActionLearningExport        = "LEARNING_EXPORT"
+	ActionLearningTrain         = "LEARNING_TRAIN"
+	ActionLearningModelPromote  = "LEARNING_MODEL_PROMOTED"
+	ActionLearningModelRollback = "LEARNING_MODEL_ROLLED_BACK"
+	ActionLearningModelReject   = "LEARNING_MODEL_REJECTED"
+	ActionFeedbackConfirmed     = "FEEDBACK_CONFIRMED"
+	ActionFeedbackRejected      = "FEEDBACK_REJECTED"
+)
 
 // NotificationChannel stores per-organization outbound alert integrations.
 type NotificationChannel struct {

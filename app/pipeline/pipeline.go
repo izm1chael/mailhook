@@ -53,7 +53,7 @@ var stageTimeouts = map[string]time.Duration{
 	"graymail":         150 * time.Millisecond,
 	"archiveinspect":   2 * time.Second,
 	"oleinspect":       2 * time.Second,
-	"pdfinspect":       1 * time.Second,
+	"pdfinspect":       3 * time.Second,
 	"pdfqr":            5 * time.Second,
 	"barcode":          2 * time.Second,
 	"pageanalysis":     6 * time.Second,
@@ -556,6 +556,9 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 		// Backfill: record the threat verdict but leave the message in place.
 		scanRecord.Status = db.StatusInbox
 	}
+	// Optional analyst-feedback model adjustment (disabled unless configured).
+	// It can never override malware, fail-closed errors or enforced policy.
+	ApplyConfiguredLearning(&vd, scanRecord)
 	if err := p.gdb.Write(func(tx *gorm.DB) error {
 		return tx.Clauses(clause.OnConflict{
 			Columns:   []clause.Column{{Name: "account_uid"}, {Name: "imap_uid"}},

@@ -345,6 +345,17 @@ type Config struct {
 	ONNXPlattA        float64
 	ONNXPlattB        float64
 
+	// Analyst-feedback learning model. Disabled by default: the gateway runs
+	// exactly as before until an operator trains, promotes and enables it.
+	// Mode is off, shadow (score and audit but never change the verdict) or
+	// enforce (bounded verdict adjustment). Model is an explicit artifact
+	// path; empty means DataDir/learning/models/active.json.
+	LearningEnabled   bool
+	LearningMode      string
+	LearningModel     string
+	LearningMaxAdjust float64
+	LearningMinProb   float64
+
 	// Enterprise provider connectors. Microsoft 365 is seeded from environment
 	// variables for the first corporate pilot; credentials are then encrypted in DB.
 	PublicBaseURL          string
@@ -1069,6 +1080,20 @@ func Load() (*Config, error) {
 		return nil, parseErr
 	}
 
+	// Learning model: parsed even when disabled so a typo fails at startup
+	// rather than on the first reload that enables it.
+	if cfg.LearningEnabled, parseErr = getEnvBool("MAILHOOK_LEARNING_ENABLED", false); parseErr != nil {
+		return nil, parseErr
+	}
+	cfg.LearningMode = strings.ToLower(strings.TrimSpace(getEnv("MAILHOOK_LEARNING_MODE", "off")))
+	cfg.LearningModel = strings.TrimSpace(getEnv("MAILHOOK_LEARNING_MODEL", ""))
+	if cfg.LearningMaxAdjust, parseErr = getEnvFloat("MAILHOOK_LEARNING_MAX_ADJUST", 10); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.LearningMinProb, parseErr = getEnvFloat("MAILHOOK_LEARNING_MIN_PROB", 0.5); parseErr != nil {
+		return nil, parseErr
+	}
+
 	// Default to loopback only — operators must explicitly opt in to wider ranges.
 	// These endpoints (/metrics, /api/scan) are unauthenticated and must not be
 	// proxied to untrusted clients.
@@ -1661,6 +1686,20 @@ func (c *Config) validate() error {
 				return fmt.Errorf("MAILHOOK_SCIM_GROUP_ROLE_MAP entry %q=%q must map a non-empty group to admin, analyst, auditor or viewer", group, role)
 			}
 		}
+	}
+
+	// Learning model settings are validated even when disabled so a bad value
+	// cannot sit dormant until someone flips MAILHOOK_LEARNING_ENABLED.
+	switch c.LearningMode {
+	case "", "off", "shadow", "enforce":
+	default:
+		return fmt.Errorf("MAILHOOK_LEARNING_MODE %q must be off, shadow or enforce", c.LearningMode)
+	}
+	if c.LearningMaxAdjust < 0 || c.LearningMaxAdjust > 20 {
+		return fmt.Errorf("MAILHOOK_LEARNING_MAX_ADJUST must be between 0 and 20, got %g", c.LearningMaxAdjust)
+	}
+	if c.LearningMinProb < 0 || c.LearningMinProb > 1 {
+		return fmt.Errorf("MAILHOOK_LEARNING_MIN_PROB must be between 0 and 1, got %g", c.LearningMinProb)
 	}
 
 	return nil

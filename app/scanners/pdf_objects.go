@@ -3,6 +3,7 @@ package scanners
 import (
 	"bytes"
 	"context"
+	"strings"
 	"time"
 
 	"github.com/pdfcpu/pdfcpu/pkg/pdfcpu"
@@ -21,17 +22,48 @@ const (
 	pdfObjectMaxObjects = 100000
 )
 
-// pdfObjectNames parses data with pdfcpu and returns sensitive names found in
-// the decoded object graph (including object streams). It never fails the
-// scan: a parse error or timeout simply yields no object-level names, and the
-// raw token prefilter still applies.
-func pdfObjectNames(ctx context.Context, data []byte) (counts map[string]int) {
+// pdfObjectScan accumulates both sensitive names and JS payloads so one
+// pdfcpu parse serves the name scanner and the JavaScript deobfuscator.
+type pdfObjectScan struct {
+	ctx   context.Context
+	names map[string]int
+	js    []string
+	jsLen int
+}
+
+func (s *pdfObjectScan) addJS(text string) {
+	if s == nil || text == "" || len(s.js) >= pdfJSMaxBlobs {
+		return
+	}
+	if len(text) > pdfJSMaxBlobBytes {
+		text = text[:pdfJSMaxBlobBytes]
+	}
+	if s.jsLen+len(text) > pdfJSMaxTotal {
+		return
+	}
+	s.jsLen += len(text)
+	s.js = append(s.js, text)
+}
+
+// pdfObjectNames returns sensitive names found in the decoded object graph.
+// It is the name-only view of pdfObjectScanAll.
+func pdfObjectNames(ctx context.Context, data []byte) map[string]int {
+	if scan := pdfObjectScanAll(ctx, data); scan != nil {
+		return scan.names
+	}
+	return nil
+}
+
+// pdfObjectScanAll parses data with pdfcpu and walks the decoded object graph
+// (including object streams). It never fails the scan: a parse error or
+// timeout yields nil, and the raw token prefilter still applies.
+func pdfObjectScanAll(ctx context.Context, data []byte) (scan *pdfObjectScan) {
 	if len(data) == 0 || len(data) > pdfObjectByteLimit || ctx.Err() != nil {
 		return nil
 	}
 	defer func() {
 		if recover() != nil {
-			counts = nil
+			scan = nil
 		}
 	}()
 
@@ -64,7 +96,7 @@ func pdfObjectNames(ctx context.Context, data []byte) (counts map[string]int) {
 		}
 	}
 
-	counts = make(map[string]int)
+	scan = &pdfObjectScan{ctx: parseCtx, names: make(map[string]int)}
 	nodes := 0
 	visited := make(map[int]struct{}, len(objects))
 	for nr, obj := range objects {
@@ -75,14 +107,14 @@ func pdfObjectNames(ctx context.Context, data []byte) (counts map[string]int) {
 			continue
 		}
 		visited[nr] = struct{}{}
-		pdfWalkObject(parseCtx, obj, counts, 0, &nodes, objects, visited)
+		pdfWalkObject(parseCtx, obj, scan, 0, &nodes, objects, visited)
 	}
-	return counts
+	return scan
 }
 
 // pdfWalkObject visits one object and its children, resolving indirect
 // references at most once so crafted cycles cannot loop.
-func pdfWalkObject(ctx context.Context, obj types.Object, counts map[string]int, depth int, nodes *int, objects map[int]types.Object, visited map[int]struct{}) {
+func pdfWalkObject(ctx context.Context, obj types.Object, scan *pdfObjectScan, depth int, nodes *int, objects map[int]types.Object, visited map[int]struct{}) {
 	if obj == nil || depth > pdfObjectMaxDepth || *nodes >= pdfObjectMaxNodes {
 		return
 	}
@@ -90,23 +122,28 @@ func pdfWalkObject(ctx context.Context, obj types.Object, counts map[string]int,
 	switch o := obj.(type) {
 	case types.Dict:
 		for key, value := range o {
-			pdfCountName(counts, key)
-			pdfWalkObject(ctx, value, counts, depth+1, nodes, objects, visited)
+			pdfCountName(scan, key)
+			if strings.EqualFold(key, "JS") {
+				pdfCollectJSValue(scan, value, objects)
+			}
+			pdfWalkObject(ctx, value, scan, depth+1, nodes, objects, visited)
 		}
 	case types.StreamDict:
 		for key, value := range o.Dict {
-			pdfCountName(counts, key)
-			pdfWalkObject(ctx, value, counts, depth+1, nodes, objects, visited)
+			pdfCountName(scan, key)
+			if strings.EqualFold(key, "JS") {
+				pdfCollectJSValue(scan, value, objects)
+			}
+			pdfWalkObject(ctx, value, scan, depth+1, nodes, objects, visited)
 		}
-		// Raw/Content are stream payloads; the dictionary is what carries
-		// the active-content names, and decoding payloads is left to the
-		// parser's own bounded decode.
+		// Raw/Content are stream payloads; only /JS streams are decoded, and
+		// that happens in pdfCollectJSValue under the blob cap.
 	case types.Array:
 		for _, value := range o {
-			pdfWalkObject(ctx, value, counts, depth+1, nodes, objects, visited)
+			pdfWalkObject(ctx, value, scan, depth+1, nodes, objects, visited)
 		}
 	case types.Name:
-		pdfCountName(counts, string(o))
+		pdfCountName(scan, string(o))
 	case types.IndirectRef:
 		nr := int(o.ObjectNumber)
 		if _, ok := visited[nr]; ok {
@@ -114,24 +151,24 @@ func pdfWalkObject(ctx context.Context, obj types.Object, counts map[string]int,
 		}
 		visited[nr] = struct{}{}
 		if target, ok := objects[nr]; ok {
-			pdfWalkObject(ctx, target, counts, depth+1, nodes, objects, visited)
+			pdfWalkObject(ctx, target, scan, depth+1, nodes, objects, visited)
 		}
 	case types.LazyObjectStreamObject:
 		// Objects inside object streams are decoded on demand.
 		decoded, err := (&o).DecodedObject(ctx)
 		if err == nil && decoded != nil {
-			pdfWalkObject(ctx, decoded, counts, depth+1, nodes, objects, visited)
+			pdfWalkObject(ctx, decoded, scan, depth+1, nodes, objects, visited)
 		}
 	}
 }
 
-func pdfCountName(counts map[string]int, name string) {
-	if counts == nil {
+func pdfCountName(scan *pdfObjectScan, name string) {
+	if scan == nil || scan.names == nil {
 		return
 	}
 	token := pdfSensitiveName(name)
-	if token == "" || counts[token] >= pdfMaxNameCounts {
+	if token == "" || scan.names[token] >= pdfMaxNameCounts {
 		return
 	}
-	counts[token]++
+	scan.names[token]++
 }

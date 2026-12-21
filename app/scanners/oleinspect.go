@@ -41,11 +41,15 @@ var oleCompoundMagic = []byte{0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1}
 type OLEInspect struct{ enabled atomic.Bool }
 
 // OLEFinding is one attachment indicator. Token is the stable vocabulary used
-// in ScanResult.Matches (see docs/ATTACHMENT-ANALYSIS.md).
+// in ScanResult.Matches (see docs/ATTACHMENT-ANALYSIS.md). Module, Line and
+// Evidence are populated for VBA behavioural findings and omitted otherwise.
 type OLEFinding struct {
 	Filename string `json:"filename"`
 	Token    string `json:"token"`
 	Detail   string `json:"detail"`
+	Module   string `json:"module,omitempty"`
+	Line     int    `json:"line,omitempty"`
+	Evidence string `json:"evidence,omitempty"`
 }
 
 // NewOLEInspect creates an enabled OLEInspect scanner.
@@ -93,36 +97,44 @@ func (s *OLEInspect) Scan(ctx context.Context, e *pipeline.Email) pipeline.ScanR
 	return oleResult(s.Name(), findings)
 }
 
-// oleResult converts findings into a pipeline.ScanResult. Macro presence with
-// an auto-exec trigger, or an embedded executable, is malicious; every other
-// indicator is suspicious.
+// oleResult converts findings into a pipeline.ScanResult. Behavioural VBA
+// findings drive the score by severity: a critical token is malicious, a high
+// token with an auto-exec entry point is malicious, a high token alone is
+// suspicious, and weak tokens stay suspicious. Embedded executables are always
+// malicious.
 func oleResult(scanner string, findings []OLEFinding) pipeline.ScanResult {
 	if len(findings) == 0 {
 		return pipeline.ScanResult{Scanner: scanner, Verdict: "clean", Detail: "no macro or embedded-executable indicators"}
 	}
-	var hasMacro, hasAutoExec, malicious bool
+	var hasAutoExec, hasEmbedded, hasHigh, hasCritical bool
 	tokens := make([]string, 0, 8)
 	seenTokens := make(map[string]struct{})
 	for _, f := range findings {
-		switch f.Token {
-		case "ole_macro", "ooxml_macro":
-			hasMacro = true
-		case "ole_autoexec", "ooxml_autoexec":
+		switch oleClassifyToken(f.Token) {
+		case oleClassAutoExec:
 			hasAutoExec = true
-		case "ole_embedded_executable", "ooxml_embedded_executable":
-			malicious = true
+		case oleClassEmbedded:
+			hasEmbedded = true
+		case oleClassHigh:
+			hasHigh = true
+		case oleClassCritical:
+			hasCritical = true
 		}
 		if _, ok := seenTokens[f.Token]; !ok {
 			seenTokens[f.Token] = struct{}{}
 			tokens = append(tokens, f.Token)
 		}
 	}
-	if hasMacro && hasAutoExec {
-		malicious = true
-	}
 	verdict, score := "suspicious", 55.0
-	if malicious {
+	switch {
+	case hasCritical:
+		verdict, score = "malicious", 95.0
+	case hasEmbedded:
 		verdict, score = "malicious", 90.0
+	case hasHigh && hasAutoExec:
+		verdict, score = "malicious", 90.0
+	case hasHigh:
+		verdict, score = "suspicious", 75.0
 	}
 	detail := "attachment indicators: " + strings.Join(tokens, ", ")
 	if len(detail) > 400 {
@@ -159,6 +171,7 @@ func oleInspectCompound(ctx context.Context, filename string, data []byte, findi
 	if ctx.Err() != nil {
 		return
 	}
+	oleAnalyzeVBA(ctx, filename, data, false, findings, seen)
 	if oleInspectCFBStreams(ctx, filename, data, findings, seen) {
 		return
 	}
@@ -302,13 +315,14 @@ func oleInspectOOXML(ctx context.Context, filename string, raw []byte, findings 
 		switch {
 		case strings.HasSuffix(name, "vbaproject.bin"):
 			oleAddFinding(findings, seen, filename, "ooxml_macro", "VBA project embedded: "+f.Name)
-			body := readMember(f, 4<<20)
+			body := readMember(f, vbaProjectByteLimit)
 			for _, trigger := range []string{"AutoOpen", "AutoExec", "Document_Open", "Workbook_Open"} {
 				if attachIndexFold(body, trigger) >= 0 || attachIndexUTF16LE(body, trigger) >= 0 {
 					oleAddFinding(findings, seen, filename, "ooxml_autoexec", "auto-exec macro trigger: "+trigger)
 					break
 				}
 			}
+			oleAnalyzeVBA(ctx, filename, body, true, findings, seen)
 
 		case strings.HasPrefix(name, "xl/macrosheets/") || strings.HasPrefix(name, "xl/dialogsheets/"):
 			oleAddFinding(findings, seen, filename, "xlm_macro", "Excel 4.0 (XLM) macro sheet: "+f.Name)

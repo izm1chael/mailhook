@@ -492,7 +492,24 @@ func (h *EnterpriseAdminHandler) Feedback(w http.ResponseWriter, r *http.Request
 		respondJSON(w, 404, map[string]string{"error": "scan not found"})
 		return
 	}
-	entry := db.DetectionFeedback{OrganizationID: h.organizationID(r), ScanID: scanID, Disposition: disp, Note: strings.TrimSpace(r.FormValue("note"))}
+	// Per-user/day cap: a compromised or careless account cannot flood the
+	// learning dataset with unconfirmed labels.
+	if sess != nil && sess.UserID != 0 {
+		count, err := h.gdb.CountFeedbackCreatedByUser(h.organizationID(r), sess.UserID, startOfDay(time.Now()))
+		if err != nil {
+			respondJSON(w, 500, map[string]string{"error": err.Error()})
+			return
+		}
+		if count >= int64(db.FeedbackCreateDailyCap) {
+			respondJSON(w, 429, map[string]string{"error": "daily feedback limit reached"})
+			return
+		}
+	}
+	entry := db.DetectionFeedback{
+		OrganizationID: h.organizationID(r), ScanID: scanID, Disposition: disp,
+		Note: strings.TrimSpace(r.FormValue("note")), Source: db.FeedbackSourceAnalyst,
+		Status: db.FeedbackStatusPending, Weight: 1,
+	}
 	if sess != nil {
 		entry.UserID = sess.UserID
 	}
@@ -501,7 +518,113 @@ func (h *EnterpriseAdminHandler) Feedback(w http.ResponseWriter, r *http.Request
 		return
 	}
 	h.audit(r, "DETECTION_FEEDBACK", "scan", strconv.FormatUint(uint64(scanID), 10), map[string]any{"disposition": disp})
-	respondJSON(w, 201, map[string]any{"id": entry.ID})
+	respondJSON(w, 201, map[string]any{"id": entry.ID, "status": entry.Status})
+}
+
+// Feedback review limits. The replica-safe rate limit stops a review flood
+// across every instance; the daily cap bounds it further.
+const (
+	feedbackReviewPerWindow = 30
+	feedbackReviewWindow    = time.Minute
+	feedbackReviewLockout   = 5 * time.Minute
+)
+
+// ConfirmFeedback handles POST /api/enterprise/feedback/{id}/confirm.
+func (h *EnterpriseAdminHandler) ConfirmFeedback(w http.ResponseWriter, r *http.Request) {
+	h.decideFeedback(w, r, db.FeedbackStatusConfirmed)
+}
+
+// RejectFeedback handles POST /api/enterprise/feedback/{id}/reject.
+func (h *EnterpriseAdminHandler) RejectFeedback(w http.ResponseWriter, r *http.Request) {
+	h.decideFeedback(w, r, db.FeedbackStatusRejected)
+}
+
+// decideFeedback confirms or rejects one pending disposition. Only a reviewer
+// who is not the author may decide it, and nobody may label a mailbox they
+// own: both checks run before the compare-and-set so a rejected review leaves
+// no trace in the row.
+func (h *EnterpriseAdminHandler) decideFeedback(w http.ResponseWriter, r *http.Request, status string) {
+	sess := auth.SessionFromContext(r)
+	if sess == nil || sess.UserID == 0 {
+		respondJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		return
+	}
+	orgID := h.organizationID(r)
+	id, err := strconv.ParseUint(strings.TrimSpace(r.PathValue("id")), 10, 64)
+	if err != nil || id == 0 {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid feedback id"})
+		return
+	}
+
+	now := time.Now()
+	allowed, retryAfter, err := h.gdb.ReserveRateLimit(
+		fmt.Sprintf("learning-feedback:%d:%d", orgID, sess.UserID),
+		feedbackReviewPerWindow, feedbackReviewWindow, feedbackReviewLockout, now)
+	if err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "rate limit unavailable"})
+		return
+	}
+	if !allowed {
+		seconds := int(retryAfter.Seconds() + 0.999)
+		if seconds < 1 {
+			seconds = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(seconds))
+		respondJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many feedback reviews"})
+		return
+	}
+	reviewer := "user:" + sess.Username
+	reviewed, err := h.gdb.CountFeedbackReviewedByUser(orgID, reviewer, startOfDay(now))
+	if err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if reviewed >= int64(db.FeedbackReviewDailyCap) {
+		respondJSON(w, http.StatusTooManyRequests, map[string]string{"error": "daily review limit reached"})
+		return
+	}
+
+	var entry db.DetectionFeedback
+	if err := h.gdb.Where("id = ? AND organization_id = ?", id, orgID).First(&entry).Error; err != nil {
+		respondJSON(w, http.StatusNotFound, map[string]string{"error": "feedback not found"})
+		return
+	}
+	if entry.Status != db.FeedbackStatusPending {
+		respondJSON(w, http.StatusConflict, map[string]string{"error": "feedback was already decided"})
+		return
+	}
+	if entry.UserID == sess.UserID {
+		respondJSON(w, http.StatusForbidden, map[string]string{"error": "cannot review your own feedback"})
+		return
+	}
+	var user db.User
+	if err := h.gdb.First(&user, sess.UserID).Error; err == nil && user.Email != "" {
+		var scan db.Scan
+		if err := h.gdb.Where("organization_id = ?", orgID).First(&scan, entry.ScanID).Error; err == nil && scan.MailboxID != 0 {
+			var mailbox db.ManagedMailbox
+			if err := h.gdb.Where("id = ? AND organization_id = ?", scan.MailboxID, orgID).First(&mailbox).Error; err == nil &&
+				strings.EqualFold(strings.TrimSpace(mailbox.Address), strings.TrimSpace(user.Email)) {
+				respondJSON(w, http.StatusForbidden, map[string]string{"error": "cannot label a mailbox you own"})
+				return
+			}
+		}
+	}
+
+	decided, err := h.gdb.DecideDetectionFeedback(orgID, uint(id), status, reviewer, now)
+	if err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if !decided {
+		respondJSON(w, http.StatusConflict, map[string]string{"error": "feedback was already decided"})
+		return
+	}
+	action := db.ActionFeedbackConfirmed
+	if status == db.FeedbackStatusRejected {
+		action = db.ActionFeedbackRejected
+	}
+	h.audit(r, action, "feedback", strconv.FormatUint(id, 10), map[string]any{"scan_id": entry.ScanID, "status": status})
+	respondJSON(w, http.StatusOK, map[string]any{"id": id, "status": status})
 }
 func (h *EnterpriseAdminHandler) ReplayEvent(w http.ResponseWriter, r *http.Request) {
 	id, err := pathID(r.URL.Path, "/api/enterprise/events/")

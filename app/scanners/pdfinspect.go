@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 
 	"github.com/izm1chael/mailhook/pipeline"
+	"github.com/izm1chael/mailhook/scanners/pdfjs"
 )
 
 // Bounds for raw PDF inspection. The pipeline already caps attachment size,
@@ -27,12 +28,14 @@ const (
 type PDFInspect struct{ enabled atomic.Bool }
 
 // PDFFinding is one PDF indicator. Token is the stable vocabulary used in
-// ScanResult.Matches (see docs/ATTACHMENT-ANALYSIS.md).
+// ScanResult.Matches (see docs/ATTACHMENT-ANALYSIS.md). Evidence carries the
+// bounded context for JavaScript findings.
 type PDFFinding struct {
 	Filename string `json:"filename"`
 	Token    string `json:"token"`
 	Count    int    `json:"count"`
 	Detail   string `json:"detail"`
+	Evidence string `json:"evidence,omitempty"`
 }
 
 // NewPDFInspect creates an enabled PDFInspect scanner.
@@ -78,13 +81,18 @@ func (s *PDFInspect) Scan(ctx context.Context, e *pipeline.Email) pipeline.ScanR
 		// Merge the object-graph names with the raw prefilter: the graph is a
 		// superset for compressed objects, while the raw scan still catches
 		// names in malformed files pdfcpu refuses. Taking the maximum avoids
-		// double counting the names both layers see.
-		for token, count := range pdfObjectNames(ctx, data) {
-			if count > stats.names[token] {
-				stats.names[token] = count
+		// double counting the names both layers see. The same parse supplies
+		// JavaScript blobs to the deobfuscator.
+		scan := pdfObjectScanAll(ctx, data)
+		if scan != nil {
+			for token, count := range scan.names {
+				if count > stats.names[token] {
+					stats.names[token] = count
+				}
 			}
 		}
 		attFindings := pdfStatsFindings(att.Filename, stats)
+		attFindings = append(attFindings, pdfJSFindingsFrom(ctx, att.Filename, data, scan)...)
 		if len(attFindings) == 0 {
 			continue
 		}
@@ -292,6 +300,20 @@ func pdfScore(findings []PDFFinding) float64 {
 			} else {
 				score += 1
 			}
+		case pdfjs.TokenShellcode:
+			score += 45
+		case pdfjs.TokenCommand:
+			score += 35
+		case pdfjs.TokenExfil:
+			score += 25
+		case pdfjs.TokenLaunch:
+			score += 20
+		case pdfjs.TokenURL:
+			score += 10
+		case pdfjs.TokenEval:
+			score += 10
+		case pdfjs.TokenObfuscated:
+			score += 10
 		}
 	}
 	if score > 100 {

@@ -33,6 +33,7 @@ import (
 	"github.com/izm1chael/mailhook/enterprise"
 	"github.com/izm1chael/mailhook/feeds"
 	imaplib "github.com/izm1chael/mailhook/imap"
+	"github.com/izm1chael/mailhook/learning"
 	"github.com/izm1chael/mailhook/metrics"
 	"github.com/izm1chael/mailhook/notify"
 	"github.com/izm1chael/mailhook/pipeline"
@@ -336,6 +337,26 @@ func main() {
 	defer onnxScanner.Close()
 	if cfg.ONNXPlattA != 1 || cfg.ONNXPlattB != 0 {
 		onnxScanner.SetCalibration(scanners.PlattCalibration{A: cfg.ONNXPlattA, B: cfg.ONNXPlattB})
+	}
+
+	// Analyst-feedback learning model, loaded next to the ONNX models. Any
+	// failure only disables learning with a log line: a bad artifact must never
+	// stop mail processing.
+	if cfg.LearningEnabled {
+		learningRuntime, lerr := learning.LoadRuntime(learning.RuntimeOptions{
+			DataDir:   cfg.DataDir,
+			ModelPath: cfg.LearningModel,
+			Mode:      learning.Mode(cfg.LearningMode),
+			MaxAdjust: cfg.LearningMaxAdjust,
+			MinProb:   cfg.LearningMinProb,
+		})
+		if lerr != nil {
+			log.Error("learning model init failed; learning disabled", "err", lerr)
+		} else {
+			pipeline.ConfigureLearning(learningRuntime)
+			log.Info("learning model loaded", "mode", learningRuntime.Mode, "threshold", learningRuntime.Model.Threshold,
+				"max_adjust", learningRuntime.Limit(), "min_prob", learningRuntime.MinProb)
+		}
 	}
 
 	allScanners := []pipeline.Scanner{rspamd, clamav, yaraScanner, urlCheck, urlUnshorten, urlLexical, headerAnomaly, nrdCheck, ipRep, vt, htmlSmuggling, hiddenText, identityRisk, authAnalysis, becScanner, vendorFraud, archiveInspect, oleInspect, pdfInspect, pdfQR, barcode, domainRep, safeBrowsing, graymail, mbScanner, pageAnalysis, onnxScanner}
@@ -1223,6 +1244,8 @@ func main() {
 	mux.HandleFunc("GET /api/enterprise/feedback", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(enterpriseAdmin.ListFeedback))
 	mux.HandleFunc("POST /api/enterprise/policies/simulate", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(enterpriseAdmin.SimulatePolicy)))
 	mux.HandleFunc("POST /api/enterprise/feedback", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(enterpriseAdmin.Feedback)))
+	mux.HandleFunc("POST /api/enterprise/feedback/{id}/confirm", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(enterpriseAdmin.ConfirmFeedback)))
+	mux.HandleFunc("POST /api/enterprise/feedback/{id}/reject", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(enterpriseAdmin.RejectFeedback)))
 	mux.HandleFunc("POST /api/enterprise/events/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(enterpriseAdmin.ReplayEvent)))
 	mux.HandleFunc("POST /api/enterprise/sandbox/replay", authMiddleware.RequireRole(db.RoleAdmin)(csrf(enterpriseAdmin.ReplaySandbox)))
 	mux.HandleFunc("POST /api/enterprise/connectors", authMiddleware.RequireRole(db.RoleAdmin)(csrf(enterpriseAdmin.CreateConnector)))

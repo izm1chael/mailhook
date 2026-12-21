@@ -547,6 +547,11 @@ func canonicalSignalType(kind string) string {
 	}
 }
 
+// CanonicalSignalType normalises a scanner token to the policy vocabulary. It
+// is the exported form of the canonicalisation the rule matcher applies, so a
+// learning feature extractor can emit exactly the token a policy rule matches.
+func CanonicalSignalType(kind string) string { return canonicalSignalType(kind) }
+
 func signalTypeMatches(wanted []string, got string) bool {
 	got = canonicalSignalType(got)
 	for _, want := range wanted {

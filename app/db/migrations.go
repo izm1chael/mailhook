@@ -51,6 +51,7 @@ var migrations = []versionedMigration{
 	{30, "add work_leases for fenced account, connector and mailbox ownership", migrateV30WorkLeases},
 	{31, "add sse_events for cross-replica dashboard delivery", nil},
 	{32, "add auth_flows and rate_limit_buckets for replica-safe ceremonies and login throttling", nil},
+	{33, "add detection feedback label lifecycle and confirm legacy rows", migrateV33LearningFeedback},
 }
 
 // migrateV10EnterpriseSuite revokes pre-enterprise sessions. AutoMigrate runs
