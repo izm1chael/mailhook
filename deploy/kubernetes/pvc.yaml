@@ -1,9 +1,12 @@
 # Persistent storage for MailHook.
 #
-# /data contains the SQLite database (plus WAL), the EML archive and MailHook's
-# daily VACUUM INTO database snapshots. It MUST be ReadWriteOnce and used by
-# exactly one MailHook pod: SQLite is single-writer. With PostgreSQL it still
-# holds EML files, sandbox artifacts, report EMLs and audit anchors.
+# /data contains the SQLite database (plus WAL), the EML archive (unless S3),
+# sandbox artifacts, report EMLs, audit anchors and MailHook's daily VACUUM INTO
+# database snapshots. With SQLite it MUST be ReadWriteOnce and used by exactly
+# one MailHook pod: SQLite is single-writer.
+#
+# With PostgreSQL and more than one replica, switch to ReadWriteMany (or put
+# the EML archive on S3 and accept per-replica /data content) - see docs/HA.md.
 #
 # Set storageClassName to your cluster's class (or "-" for a static PV). 20Gi is
 # a starting point; EML retention dominates the real size.
@@ -17,6 +20,7 @@ metadata:
     app.kubernetes.io/component: data
 spec:
   accessModes:
+    # ReadWriteMany for multi-replica deployments; ReadWriteOnce otherwise.
     - ReadWriteOnce
   # storageClassName: standard
   resources:

@@ -1,13 +1,25 @@
 {{- /*
-Refuse to render an unsupported driver or a multi-replica deployment. SQLite is
-single-writer, and PostgreSQL does not yet share sessions, SSE streams or leases
-between MailHook processes, so replicaCount stays 1 for both drivers.
+Refuse to render an unsupported driver or an unsupported multi-replica setup.
+More than one replica needs every piece of shared state outside the pod:
+  - PostgreSQL: web sessions, leader election, work leases, SSE delivery and
+    login rate limits live in the database;
+  - a shared /data volume (ReadWriteMany) or S3 for the EML archive, so every
+    replica can read what another one wrote.
+SQLite is single-writer and can never run more than one replica.
 */}}
 {{- if not (has .Values.database.driver (list "sqlite" "postgres")) }}
 {{- fail "database.driver must be \"sqlite\" or \"postgres\"." }}
 {{- end }}
 {{- if gt (int .Values.replicaCount) 1 }}
-{{- fail "replicaCount must be 1: MailHook is single-replica. SQLite is single-writer, and with PostgreSQL the web sessions, SSE streams and leases are still not shared. Scale vertically (resources), not horizontally." }}
+{{- if not .Values.multiReplica.enabled }}
+{{- fail "replicaCount > 1 requires multiReplica.enabled=true. Read docs/HA.md first: the first release that enables shared sessions and leases must roll out with a single replica (Recreate), then you can scale out." }}
+{{- end }}
+{{- if ne .Values.database.driver "postgres" }}
+{{- fail "multiReplica requires database.driver=postgres: SQLite is single-writer, and sessions, leases and SSE delivery must be shared through the database." }}
+{{- end }}
+{{- if and (ne .Values.persistence.accessMode "ReadWriteMany") (not .Values.storage.s3.enabled) }}
+{{- fail "multiReplica requires persistence.accessMode=ReadWriteMany or storage.s3.enabled=true: every replica must read the EML archive and /data content written by the others." }}
+{{- end }}
 {{- end }}
 apiVersion: apps/v1
 kind: Deployment
@@ -16,6 +28,19 @@ metadata:
   labels:
     {{- include "mailhook.labels" . | nindent 4 }}
 spec:
+  {{- if .Values.multiReplica.enabled }}
+  # Multi-replica mode: guarded above (PostgreSQL + shared storage). See
+  # docs/HA.md, including the one-release Recreate transition rule.
+  replicas: {{ .Values.replicaCount }}
+  # RollingUpdate keeps at least one ready replica serving while the new pod
+  # starts and acquires its leases. maxUnavailable 0 / maxSurge 1 means the old
+  # pod is only terminated after its replacement is Ready.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  {{- else }}
   # Never scale this: see the single-writer warning in values.yaml.
   replicas: {{ .Values.replicaCount }}
   # Recreate (not RollingUpdate) terminates the old pod before the new one
@@ -23,6 +48,7 @@ spec:
   # the ReadWriteOnce volume is released before the replacement is scheduled.
   strategy:
     type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       {{- include "mailhook.selectorLabels" . | nindent 6 }}
@@ -108,6 +134,60 @@ spec:
             - name: MAILHOOK_DB_STATEMENT_TIMEOUT
               value: {{ .Values.database.pool.statementTimeout | quote }}
             {{- end }}
+            {{- if .Values.storage.s3.enabled }}
+            # EML archive in S3 (or an S3-compatible endpoint) instead of
+            # /data/emls, so every replica reads every message. /data still
+            # holds sandbox artifacts, report EMLs, the upload spool and audit
+            # anchors: see docs/HA.md for what still needs shared storage.
+            - name: MAILHOOK_EML_STORE
+              value: "s3"
+            - name: MAILHOOK_S3_BUCKET
+              value: {{ required "storage.s3.bucket is required when storage.s3.enabled=true" .Values.storage.s3.bucket | quote }}
+            {{- with .Values.storage.s3.region }}
+            - name: MAILHOOK_S3_REGION
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.storage.s3.endpoint }}
+            - name: MAILHOOK_S3_ENDPOINT
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.storage.s3.prefix }}
+            - name: MAILHOOK_S3_PREFIX
+              value: {{ . | quote }}
+            {{- end }}
+            - name: MAILHOOK_S3_FORCE_PATH_STYLE
+              value: {{ .Values.storage.s3.forcePathStyle | quote }}
+            {{- with .Values.storage.s3.sse }}
+            - name: MAILHOOK_S3_SSE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.storage.s3.kmsKeyID }}
+            - name: MAILHOOK_S3_KMS_KEY_ID
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .Values.storage.s3.insecure }}
+            - name: MAILHOOK_S3_INSECURE
+              value: "true"
+            {{- end }}
+            {{- if .Values.storage.s3.presignDownloads }}
+            - name: MAILHOOK_S3_PRESIGN_DOWNLOADS
+              value: "true"
+            {{- end }}
+            # Optional: leave both keys absent to use instance/workload
+            # identity (IRSA, instance profile) instead of static keys.
+            - name: MAILHOOK_S3_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mailhook.s3SecretName" . }}
+                  key: {{ .Values.storage.s3.accessKeyIDKey }}
+                  optional: true
+            - name: MAILHOOK_S3_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mailhook.s3SecretName" . }}
+                  key: {{ .Values.storage.s3.secretAccessKeyKey }}
+                  optional: true
+            {{- end }}
             {{- if .Values.mailhookConfig.existingSecret }}
             - name: MAILHOOK_CONFIG
               value: /etc/mailhook/config.yaml
@@ -159,6 +239,11 @@ spec:
             {{- toYaml .Values.readinessProbe | nindent 12 }}
           startupProbe:
             {{- toYaml .Values.startupProbe | nindent 12 }}
+          lifecycle:
+            preStop:
+              exec:
+                # Let endpoint removal propagate before SIGTERM starts shutdown.
+                command: ["/bin/sh", "-c", "sleep {{ .Values.preStop.sleepSeconds }}"]
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           securityContext:
@@ -313,9 +398,20 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- if .Values.affinity }}
       affinity:
-        {{- toYaml . | nindent 8 }}
+        {{- toYaml .Values.affinity | nindent 8 }}
+      {{- else if .Values.podAntiAffinity.enabled }}
+      # Spread replicas across nodes when the single-replica guard is relaxed.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: {{ .Values.podAntiAffinity.topologyKey }}
+                labelSelector:
+                  matchLabels:
+                    {{- include "mailhook.selectorLabels" . | nindent 20 }}
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:

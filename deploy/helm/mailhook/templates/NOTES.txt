@@ -2,12 +2,20 @@
 {{- $postgres := eq .Values.database.driver "postgres" -}}
 MailHook {{ .Chart.AppVersion }} has been installed as "{{ .Release.Name }}" in namespace "{{ .Release.Namespace }}".
 
+{{- if .Values.multiReplica.enabled }}
+Multi-replica mode: {{ .Values.replicaCount }} replicas against one PostgreSQL database
+with a RollingUpdate strategy (maxUnavailable 0, maxSurge 1).
+  - /data must be ReadWriteMany, or EMLs must be on S3 (storage.s3.enabled).
+  - Read docs/HA.md before upgrading: a pre-HA pod must never run beside these
+    replicas, and the first HA-capable release rolls out with ONE replica (Recreate).
+  - The PDB keeps one replica available during node drains.
+{{- else if $postgres }}
 WARNING - single replica:
-{{- if $postgres }}
-  PostgreSQL is configured, but MailHook still runs exactly one replica: web
-  sessions, SSE streams, leases and in-process caches are not shared between
-  processes yet. Do not scale the Deployment and do not enable an HPA.
+  PostgreSQL is configured, but multiReplica.enabled is false: MailHook runs
+  exactly one replica with the Recreate strategy. Enable multiReplica (and use
+  shared storage) only after reading docs/HA.md.
 {{- else }}
+WARNING - single replica:
   MailHook keeps its state in SQLite. This release runs exactly one replica on a
   ReadWriteOnce volume with the Recreate strategy. Do not scale the Deployment,
   do not enable an HPA, and never mount the data volume into a second writer.

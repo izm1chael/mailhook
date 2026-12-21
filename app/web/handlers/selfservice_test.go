@@ -108,7 +108,7 @@ func newSelfServiceHarness(t *testing.T) *selfServiceHarness {
 		Status:            db.StatusQuarantined,
 	})
 	// A real stored EML whose body must never reach the public page.
-	if _, err := store.WriteKey("acct", "<msg@example.com>", scan.AccountUID, []byte("SECRET-BODY-CONTENT")); err != nil {
+	if _, err := store.WriteKey(context.Background(), "acct", "<msg@example.com>", scan.AccountUID, []byte("SECRET-BODY-CONTENT")); err != nil {
 		t.Fatalf("store EML: %v", err)
 	}
 	var reloaded db.Scan

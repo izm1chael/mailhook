@@ -443,7 +443,7 @@ func TestPipelineCleanEMLRetention(t *testing.T) {
 				if scan.EMLPath == "" {
 					t.Fatal("clean EML was deleted despite retention being enabled")
 				}
-				if _, err := store.Read(scan.EMLPath); err != nil {
+				if _, err := store.Read(context.Background(), scan.EMLPath); err != nil {
 					t.Fatalf("retained EML is not readable: %v", err)
 				}
 				return
@@ -451,7 +451,7 @@ func TestPipelineCleanEMLRetention(t *testing.T) {
 			if scan.EMLPath != "" {
 				t.Errorf("EMLPath = %q, want empty when retention is disabled", scan.EMLPath)
 			}
-			if size, err := store.DirSize(); err != nil || size != 0 {
+			if size, err := store.DirSize(context.Background()); err != nil || size != 0 {
 				t.Errorf("EML store size = %d (err %v), want 0", size, err)
 			}
 		})

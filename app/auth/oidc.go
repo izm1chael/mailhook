@@ -9,9 +9,11 @@ package auth
 // (CheckAccess, MappedRole, ResolveUser). Claim checks that the library does
 // not perform (azp, a 60-second clock skew, nonce) stay here.
 //
-// Pending authorization flows are kept in memory: MailHook is a single-process
-// server (SQLite), and a flow only lives for ten minutes. A restart simply
-// makes an in-flight login fail and the user retries.
+// Pending authorization flows are short-lived and single-use. With a flow
+// store attached (OIDCConfig.Flows, wired by main) they live in the shared
+// auth_flows table so a callback can land on any replica; without one (tests,
+// embedders) they stay in memory, where a restart simply makes an in-flight
+// login fail and the user retries.
 
 import (
 	"context"
@@ -77,6 +79,9 @@ type OIDCConfig struct {
 	GroupRoleClaim  string
 	RoleMap         map[string]string
 	HTTPClient      *http.Client
+	// Flows persists pending authorization state across replicas. Nil keeps
+	// the in-memory map (tests and embedders).
+	Flows *db.AuthFlowStore
 }
 
 // OIDCIdentity is the subset of verified ID-token claims MailHook acts on.
@@ -100,6 +105,14 @@ type oidcPendingFlow struct {
 	nonce    string
 	verifier string
 	expires  time.Time
+}
+
+// oidcFlowPayload is the encrypted auth_flows payload for an OIDC flow: the
+// nonce the ID token must echo and the PKCE verifier redeemed at the token
+// endpoint. Both stay server-side.
+type oidcFlowPayload struct {
+	Nonce    string `json:"nonce"`
+	Verifier string `json:"verifier"`
 }
 
 // oidcJWK is one JSON Web Key as published by a provider's JWKS endpoint. The
@@ -127,6 +140,7 @@ type OIDCProvider struct {
 	oidcProvider   *oidc.Provider
 	oidcProviderAt time.Time
 	pending        map[string]*oidcPendingFlow
+	flows          *db.AuthFlowStore
 }
 
 // NewOIDCProvider validates cfg and returns a provider. HTTPClient is optional.
@@ -157,6 +171,7 @@ func NewOIDCProvider(cfg OIDCConfig) (*OIDCProvider, error) {
 		client:  client,
 		now:     time.Now,
 		pending: make(map[string]*oidcPendingFlow),
+		flows:   cfg.Flows,
 	}, nil
 }
 
@@ -219,15 +234,29 @@ func (p *OIDCProvider) Begin(ctx context.Context) (string, error) {
 	}
 	challenge := pkceChallenge(verifier)
 
-	p.mu.Lock()
 	now := p.now()
-	for key, flow := range p.pending {
-		if now.After(flow.expires) {
-			delete(p.pending, key)
+	if p.flows != nil {
+		payload, err := json.Marshal(oidcFlowPayload{Nonce: nonce, Verifier: verifier})
+		if err != nil {
+			return "", err
 		}
+		if err := p.flows.Put(ctx, &db.AuthFlow{
+			ID: state, Kind: db.AuthFlowOIDC,
+			Payload:   db.EncryptedString(payload),
+			ExpiresAt: now.Add(oidcFlowTTL), CreatedAt: now.UTC(),
+		}); err != nil {
+			return "", fmt.Errorf("auth: store OIDC flow: %w", err)
+		}
+	} else {
+		p.mu.Lock()
+		for key, flow := range p.pending {
+			if now.After(flow.expires) {
+				delete(p.pending, key)
+			}
+		}
+		p.pending[state] = &oidcPendingFlow{nonce: nonce, verifier: verifier, expires: now.Add(oidcFlowTTL)}
+		p.mu.Unlock()
 	}
-	p.pending[state] = &oidcPendingFlow{nonce: nonce, verifier: verifier, expires: now.Add(oidcFlowTTL)}
-	p.mu.Unlock()
 
 	target, err := url.Parse(authURL)
 	if err != nil {
@@ -247,17 +276,35 @@ func (p *OIDCProvider) Begin(ctx context.Context) (string, error) {
 }
 
 // Exchange redeems the authorization code and returns the verified identity.
-// The pending flow is single-use: a replayed state is rejected.
+// The pending flow is single-use: a replayed state is rejected, even when the
+// replay lands on a different replica.
 func (p *OIDCProvider) Exchange(ctx context.Context, code, state string) (*OIDCIdentity, error) {
 	if code == "" || state == "" {
 		return nil, ErrOIDCInvalidState
 	}
-	p.mu.Lock()
-	flow, ok := p.pending[state]
-	delete(p.pending, state)
-	p.mu.Unlock()
-	if !ok || flow == nil || p.now().After(flow.expires) {
-		return nil, ErrOIDCInvalidState
+	var nonce, verifier string
+	if p.flows != nil {
+		flow, err := p.flows.Consume(ctx, state, db.AuthFlowOIDC)
+		if err != nil {
+			if errors.Is(err, db.ErrAuthFlowNotFound) {
+				return nil, ErrOIDCInvalidState
+			}
+			return nil, fmt.Errorf("auth: load OIDC flow: %w", err)
+		}
+		var payload oidcFlowPayload
+		if err := json.Unmarshal([]byte(flow.Payload), &payload); err != nil {
+			return nil, ErrOIDCInvalidState
+		}
+		nonce, verifier = payload.Nonce, payload.Verifier
+	} else {
+		p.mu.Lock()
+		flow, ok := p.pending[state]
+		delete(p.pending, state)
+		p.mu.Unlock()
+		if !ok || flow == nil || p.now().After(flow.expires) {
+			return nil, ErrOIDCInvalidState
+		}
+		nonce, verifier = flow.nonce, flow.verifier
 	}
 	provider, err := p.provider(ctx)
 	if err != nil {
@@ -278,7 +325,7 @@ func (p *OIDCProvider) Exchange(ctx context.Context, code, state string) (*OIDCI
 	form.Set("grant_type", "authorization_code")
 	form.Set("code", code)
 	form.Set("redirect_uri", p.cfg.RedirectURL)
-	form.Set("code_verifier", flow.verifier)
+	form.Set("code_verifier", verifier)
 	basicAuth := useBasicAuth(metadata.TokenEndpointAuthMethods)
 	if !basicAuth {
 		form.Set("client_id", p.cfg.ClientID)
@@ -319,7 +366,7 @@ func (p *OIDCProvider) Exchange(ctx context.Context, code, state string) (*OIDCI
 	if token.IDToken == "" {
 		return nil, fmt.Errorf("auth: OIDC token response has no id_token")
 	}
-	return p.verifyIDToken(ctx, token.IDToken, flow.nonce)
+	return p.verifyIDToken(ctx, token.IDToken, nonce)
 }
 
 // CheckAccess enforces the optional allowed-domain and allowed-group policy.

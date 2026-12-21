@@ -12,6 +12,7 @@ resources:
   - configmap.yaml
   - deployment.yaml
   - service.yaml
+  - pdb.yaml
   - ingress.yaml
   - networkpolicy.yaml
   # Optional PostgreSQL example (Secret template, StatefulSet, Service,

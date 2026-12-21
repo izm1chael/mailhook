@@ -603,10 +603,14 @@ type SandboxJob struct {
 	Size           int64
 	// ArtifactPath is the content-addressed file under DataDir/sandbox/,
 	// stored 0600. It is never the artifact bytes themselves.
-	ArtifactPath  string `gorm:"not null"`
-	Status        string `gorm:"not null;default:pending;index:idx_sandbox_job_claim,priority:1"`
-	Attempts      int
-	LeaseUntil    *time.Time `gorm:"index:idx_sandbox_job_claim,priority:2"`
+	ArtifactPath string `gorm:"not null"`
+	Status       string `gorm:"not null;default:pending;index:idx_sandbox_job_claim,priority:1"`
+	Attempts     int
+	LeaseUntil   *time.Time `gorm:"index:idx_sandbox_job_claim,priority:2"`
+	// LeaseOwner is the queue instance that claimed the job. Completion,
+	// failure, heartbeat and release are fenced on it, so a worker whose lease
+	// expired and was reclaimed cannot overwrite the new owner's outcome.
+	LeaseOwner    string `gorm:"index"`
 	SandboxTaskID string
 	Verdict       string `gorm:"index"`
 	Score         float64
@@ -1249,4 +1253,95 @@ type ReleaseRequest struct {
 	Note           string     `json:"note"`
 	CreatedAt      time.Time  `json:"created_at"`
 	UpdatedAt      time.Time  `json:"updated_at"`
+}
+
+// MaintenanceRun is the once-per-day marker for scheduled maintenance. Day is
+// the DATABASE's current date (YYYY-MM-DD), so replicas with skewed clocks
+// agree on which run is "today". FinishedAt is written only after every step
+// succeeded: a failed or interrupted run leaves it NULL and is retried, while a
+// run that started less than two hours ago is assumed to still be in progress.
+// Epoch is the leader fencing token that owned the run.
+type MaintenanceRun struct {
+	Day        string `gorm:"primaryKey"`
+	StartedAt  time.Time
+	FinishedAt *time.Time
+	Epoch      int64
+}
+
+// KeyRotationState is the singleton marker of the last completed re-encryption
+// pass. ActiveKeyID names the key every encrypted column was wrapped with; a
+// startup whose keyring active id differs starts a new (resumable) rotation.
+// It is written only after all batches completed, never mid-rotation.
+type KeyRotationState struct {
+	ID          uint   `gorm:"primaryKey"`
+	ActiveKeyID string `gorm:"not null"`
+	Epoch       int64
+	UpdatedAt   time.Time
+}
+
+// TableName keeps the operational table name used in runbooks and the review
+// spec (key_rotation_state.active_key_id) instead of GORM's plural form.
+func (KeyRotationState) TableName() string { return "key_rotation_state" }
+
+// WorkLease is a named, fenced ownership token for one unit of background work
+// (an IMAP account, a connector's subscription renewal, one mailbox sync).
+// Name is the lease identity, Owner the process holding it, and Fence a
+// monotonically increasing token: a replica that lost the lease must compare
+// its fence before trusting side effects it started earlier. ExpiresAt is
+// written with the database clock, so replicas with skewed clocks agree on
+// when a lease may be taken over. See worklease.go.
+type WorkLease struct {
+	Name        string `gorm:"primaryKey"`
+	Owner       string `gorm:"not null;index"`
+	Fence       int64  `gorm:"not null;default:0"`
+	AcquiredAt  time.Time
+	HeartbeatAt time.Time
+	ExpiresAt   time.Time `gorm:"index"`
+}
+
+// SSEEvent is one dashboard event queued for cross-replica delivery. It exists
+// because Postgres NOTIFY is capped at 8000 bytes while a scan event is often a
+// whole Scan row: the payload is stored here and the notification carries only
+// the row id. OrganizationID is the event owner (nil for system-wide payloads
+// such as ATO alerts that have no top-level organization field); the
+// per-connection filter still runs on the payload itself. Rows are a short
+// delivery buffer, not history: maintenance deletes them after
+// SSEEventRetention. See ssebus.go.
+type SSEEvent struct {
+	ID             uint64    `gorm:"primaryKey"`
+	OrganizationID *uint     `gorm:"index"`
+	Payload        []byte    // bounded by SSEMaxPayloadBytes at publish time
+	CreatedAt      time.Time `gorm:"index"`
+}
+
+// AuthFlow is one in-flight authentication ceremony (OIDC authorization or a
+// WebAuthn registration/login). ID is the unguessable value the client echoes
+// back (OIDC state, WebAuthn ceremony id), so any replica can finish a ceremony
+// another replica started. Payload holds the ceremony secrets (OIDC nonce and
+// PKCE verifier, WebAuthn session data) encrypted at rest with the database
+// keyring; it is deleted on the first successful Consume, which makes replay
+// fail even when two replicas race. ExpiresAt bounds how long a stolen or
+// abandoned flow stays usable. See authflow.go.
+type AuthFlow struct {
+	ID             string          `gorm:"primaryKey"`
+	Kind           string          `gorm:"not null;index"`
+	UserID         uint            `gorm:"not null;default:0"`
+	OrganizationID uint            `gorm:"not null;default:0"`
+	Payload        EncryptedString `gorm:"type:text;not null"`
+	ExpiresAt      time.Time       `gorm:"index"`
+	CreatedAt      time.Time
+}
+
+// RateLimitBucket is one fixed window of attempts for a limiter bucket (a
+// client IP, optionally namespaced as "api-token:" or "scim:"). The composite
+// key (bucket, window_start) lets an atomic upsert increment the counter and
+// stop at the limit in a single statement shared by every replica. LockedUntil
+// is the lockout applied once the window's budget is exhausted; it is checked
+// across all of a bucket's windows so a 15-minute lockout outlives a 5-minute
+// window. See ratelimit.go.
+type RateLimitBucket struct {
+	Bucket      string     `gorm:"primaryKey;column:bucket"`
+	WindowStart time.Time  `gorm:"primaryKey;column:window_start"`
+	Count       int        `gorm:"not null;default:0"`
+	LockedUntil *time.Time `gorm:"column:locked_until"`
 }

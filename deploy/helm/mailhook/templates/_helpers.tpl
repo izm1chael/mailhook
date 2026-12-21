@@ -82,6 +82,11 @@ falls back to the chart's appVersion.
 {{- default .Values.existingSecret .Values.database.postgres.existingSecret }}
 {{- end }}
 
+{{/* Secret holding S3 credentials (defaults to the chart's existingSecret). */}}
+{{- define "mailhook.s3SecretName" -}}
+{{- default .Values.existingSecret .Values.storage.s3.existingSecret }}
+{{- end }}
+
 {{/* Name of the backup destination PVC. */}}
 {{- define "mailhook.backupClaimName" -}}
 {{- default (printf "%s-backup" (include "mailhook.fullname" .)) .Values.backup.destination.existingClaim }}

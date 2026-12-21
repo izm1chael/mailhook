@@ -6,6 +6,7 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -197,5 +198,80 @@ func TestEnsureGoogleWatchDoesNotSeedSyncCursor(t *testing.T) {
 	}
 	if cursor != "existing-history" {
 		t.Fatalf("watch renewal replaced cursor: got %q, want %q", cursor, "existing-history")
+	}
+}
+
+// cursorFakeConnector returns one incremental page, but first moves the stored
+// cursor like a second replica would while the page is in flight.
+type cursorFakeConnector struct {
+	gdb   *db.DB
+	raced bool
+}
+
+func (c *cursorFakeConnector) Provider() string           { return connectors.ProviderGoogle }
+func (c *cursorFakeConnector) Test(context.Context) error { return nil }
+func (c *cursorFakeConnector) FetchMessage(context.Context, connectors.Mailbox, string) ([]byte, error) {
+	return nil, errors.New("not used")
+}
+func (c *cursorFakeConnector) ListMailboxes(context.Context) ([]connectors.Mailbox, error) {
+	return nil, nil
+}
+func (c *cursorFakeConnector) Sync(context.Context, connectors.Mailbox, string) (connectors.SyncPage, error) {
+	if !c.raced {
+		c.raced = true
+		if _, err := c.gdb.CompareAndSwapSyncCursor(3, 7, "inbox", "", "intruder"); err != nil {
+			return connectors.SyncPage{}, err
+		}
+	}
+	return connectors.SyncPage{NextCursor: "page-1"}, nil
+}
+func (c *cursorFakeConnector) Actions() connectors.Actions { return nil }
+func (c *cursorFakeConnector) Health() connectors.Health   { return connectors.Health{} }
+func (c *cursorFakeConnector) Close() error                { return nil }
+
+// TestSyncMailboxAbortsWhenCursorMoved: the cursor write is an optimistic CAS;
+// when another replica advanced it, the page is aborted, never overwritten.
+func TestSyncMailboxAbortsWhenCursorMoved(t *testing.T) {
+	gdb := newTestEnterpriseDB(t)
+	m := NewManager(gdb, slog.New(slog.NewTextHandler(io.Discard, nil)), ManagerConfig{})
+	rt := &runtime{connector: db.Connector{ID: 3, Provider: connectors.ProviderGoogle}, client: &cursorFakeConnector{gdb: gdb}}
+	mailbox := &db.ManagedMailbox{ID: 7, ConnectorID: 3, Address: "alice@example.com"}
+
+	err := m.syncMailbox(context.Background(), rt, mailbox)
+	if !errors.Is(err, errCursorLost) {
+		t.Fatalf("syncMailbox err = %v, want errCursorLost", err)
+	}
+	cursor, loadErr := gdb.LoadSyncCursor(3, 7, "inbox")
+	if loadErr != nil {
+		t.Fatalf("load cursor: %v", loadErr)
+	}
+	if cursor != "intruder" {
+		t.Fatalf("cursor = %q, want the other replica's %q", cursor, "intruder")
+	}
+}
+
+// TestConnectorClientStateStableAcrossRuntimes: a fresh connector generates a
+// state once; after a subscription persisted it, every later runtime reuses it
+// instead of regenerating (which would break webhook validation).
+func TestConnectorClientStateStableAcrossRuntimes(t *testing.T) {
+	gdb := newTestEnterpriseDB(t)
+
+	first, err := connectorClientState(gdb, 5)
+	if err != nil || first == "" {
+		t.Fatalf("first connectorClientState = %q, %v", first, err)
+	}
+	if err := gdb.SaveProviderSubscription(&db.ProviderSubscription{
+		ConnectorID: 5, MailboxID: 6, ExternalID: "sub-1", Status: "active",
+		ClientState: db.EncryptedString(first), ExpiresAt: time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("save subscription: %v", err)
+	}
+
+	restarted, err := connectorClientState(gdb, 5)
+	if err != nil {
+		t.Fatalf("restarted connectorClientState: %v", err)
+	}
+	if restarted != first {
+		t.Fatalf("client state changed across runtime restart: %q -> %q", first, restarted)
 	}
 }

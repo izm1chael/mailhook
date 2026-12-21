@@ -11,7 +11,9 @@ package auth
 // authenticator.
 
 import (
+	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -42,6 +44,9 @@ type WebAuthnConfig struct {
 	RPID          string
 	RPOrigins     []string
 	RPDisplayName string
+	// Flows persists ceremony sessions across replicas. Nil keeps the
+	// in-memory map (tests and embedders).
+	Flows *db.AuthFlowStore
 }
 
 // WebAuthnService owns the relying party and the pending ceremony state.
@@ -53,6 +58,7 @@ type WebAuthnService struct {
 
 	mu         sync.Mutex
 	ceremonies map[string]*webAuthnCeremony
+	flows      *db.AuthFlowStore
 }
 
 type webAuthnCeremony struct {
@@ -87,6 +93,7 @@ func NewWebAuthnService(cfg WebAuthnConfig, gdb *db.DB) (*WebAuthnService, error
 	return &WebAuthnService{
 		wa: wa, gdb: gdb, now: time.Now, ttl: webAuthnCeremonyTTL,
 		ceremonies: make(map[string]*webAuthnCeremony),
+		flows:      cfg.Flows,
 	}, nil
 }
 
@@ -124,7 +131,11 @@ func (s *WebAuthnService) BeginRegistration(user *db.User) (*protocol.Credential
 	if err != nil {
 		return nil, "", err
 	}
-	return creation, s.putCeremony("register", user.ID, user.OrganizationID, session), nil
+	ceremonyID, err := s.putCeremony("register", user.ID, user.OrganizationID, session)
+	if err != nil {
+		return nil, "", err
+	}
+	return creation, ceremonyID, nil
 }
 
 // FinishRegistration validates the attestation response and stores the
@@ -186,7 +197,11 @@ func (s *WebAuthnService) BeginLogin() (*protocol.CredentialAssertion, string, e
 	if err != nil {
 		return nil, "", err
 	}
-	return assertion, s.putCeremony("login", 0, 0, session), nil
+	ceremonyID, err := s.putCeremony("login", 0, 0, session)
+	if err != nil {
+		return nil, "", err
+	}
+	return assertion, ceremonyID, nil
 }
 
 // FinishLogin validates an assertion and updates the credential's signature
@@ -298,9 +313,23 @@ func (s *WebAuthnService) DeleteCredential(userID, credentialRowID uint) error {
 	return nil
 }
 
-func (s *WebAuthnService) putCeremony(kind string, userID, orgID uint, session *webauthn.SessionData) string {
+func (s *WebAuthnService) putCeremony(kind string, userID, orgID uint, session *webauthn.SessionData) (string, error) {
 	id := generateToken()
 	now := s.now()
+	if s.flows != nil {
+		payload, err := json.Marshal(session)
+		if err != nil {
+			return "", err
+		}
+		if err := s.flows.Put(context.Background(), &db.AuthFlow{
+			ID: id, Kind: webAuthnFlowKind(kind), UserID: userID, OrganizationID: orgID,
+			Payload:   db.EncryptedString(payload),
+			ExpiresAt: now.Add(s.ttl), CreatedAt: now.UTC(),
+		}); err != nil {
+			return "", err
+		}
+		return id, nil
+	}
 	s.mu.Lock()
 	for key, ceremony := range s.ceremonies {
 		if now.After(ceremony.expires) {
@@ -312,10 +341,27 @@ func (s *WebAuthnService) putCeremony(kind string, userID, orgID uint, session *
 		session: *session, expires: now.Add(s.ttl),
 	}
 	s.mu.Unlock()
-	return id
+	return id, nil
 }
 
 func (s *WebAuthnService) takeCeremony(id, kind string) (*webAuthnCeremony, error) {
+	if s.flows != nil {
+		flow, err := s.flows.Consume(context.Background(), id, webAuthnFlowKind(kind))
+		if err != nil {
+			if errors.Is(err, db.ErrAuthFlowNotFound) {
+				return nil, ErrWebAuthnCeremony
+			}
+			return nil, err
+		}
+		var session webauthn.SessionData
+		if err := json.Unmarshal([]byte(flow.Payload), &session); err != nil {
+			return nil, ErrWebAuthnCeremony
+		}
+		return &webAuthnCeremony{
+			kind: kind, userID: flow.UserID, orgID: flow.OrganizationID,
+			session: session, expires: flow.ExpiresAt,
+		}, nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ceremony, ok := s.ceremonies[id]
@@ -325,6 +371,14 @@ func (s *WebAuthnService) takeCeremony(id, kind string) (*webAuthnCeremony, erro
 	}
 	copy := *ceremony
 	return &copy, nil
+}
+
+// webAuthnFlowKind maps the ceremony's short name to the stored flow kind.
+func webAuthnFlowKind(kind string) string {
+	if kind == "register" {
+		return db.AuthFlowWebAuthnRegister
+	}
+	return db.AuthFlowWebAuthnLogin
 }
 
 func (s *WebAuthnService) credentialByRawID(rawID []byte) (*db.WebAuthnCredential, error) {

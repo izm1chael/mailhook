@@ -1,3 +1,4 @@
+{{- /* Multi-replica: /data must be ReadWriteMany (or EMLs on S3), see docs/HA.md. */}}
 {{- if and .Values.persistence.enabled (not .Values.persistence.existingClaim) }}
 # SQLite database, WAL and EML archive. ReadWriteOnce: only the single MailHook
 # pod (and the backup CronJob on the same node) may mount it.

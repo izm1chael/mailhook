@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -8,35 +9,31 @@ import (
 	"time"
 )
 
-func newTestStore(t *testing.T) (*Store, func()) {
+func newTestStore(t *testing.T) (*Store, string) {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "mailhook-store-*")
-	if err != nil {
-		t.Fatalf("mkdirtemp: %v", err)
-	}
+	dir := t.TempDir()
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
 	store, err := New(dir, log)
 	if err != nil {
-		os.RemoveAll(dir)
 		t.Fatalf("new store: %v", err)
 	}
-	return store, func() { os.RemoveAll(dir) }
+	return store, dir
 }
 
 func TestStore_WriteRead(t *testing.T) {
-	store, cleanup := newTestStore(t)
-	defer cleanup()
+	store, _ := newTestStore(t)
+	ctx := context.Background()
 
 	raw := []byte("From: test@example.com\r\n\r\nBody")
-	relPath, err := store.Write("acct1", "<test-msg-001@example.com>", 1, raw)
+	relPath, err := store.WriteKey(ctx, "acct1", "<test-msg-001@example.com>", "acct1:INBOX:1", raw)
 	if err != nil {
-		t.Fatalf("Write: %v", err)
+		t.Fatalf("WriteKey: %v", err)
 	}
 	if relPath == "" {
 		t.Fatal("relPath should not be empty")
 	}
 
-	got, err := store.Read(relPath)
+	got, err := store.Read(ctx, relPath)
 	if err != nil {
 		t.Fatalf("Read: %v", err)
 	}
@@ -46,42 +43,41 @@ func TestStore_WriteRead(t *testing.T) {
 }
 
 func TestStore_Write_SameIDIdempotent(t *testing.T) {
-	store, cleanup := newTestStore(t)
-	defer cleanup()
+	store, _ := newTestStore(t)
+	ctx := context.Background()
 
 	raw := []byte("test content")
 	msgID := "<idempotent@example.com>"
 
-	path1, err := store.Write("acct1", msgID, 1, raw)
+	path1, err := store.WriteKey(ctx, "acct1", msgID, "acct1:INBOX:1", raw)
 	if err != nil {
-		t.Fatalf("first Write: %v", err)
+		t.Fatalf("first WriteKey: %v", err)
 	}
-	path2, err := store.Write("acct1", msgID, 1, raw)
+	path2, err := store.WriteKey(ctx, "acct1", msgID, "acct1:INBOX:1", raw)
 	if err != nil {
-		t.Fatalf("second Write: %v", err)
+		t.Fatalf("second WriteKey: %v", err)
 	}
 	if path1 != path2 {
-		t.Errorf("expected same path for same account+messageID+uid: %q vs %q", path1, path2)
+		t.Errorf("expected same path for same identity: %q vs %q", path1, path2)
 	}
 }
 
 // TestStore_Write_CrossAccountNoCollision verifies that two accounts with the same
 // Message-ID and IMAP UID produce distinct file paths (UID counters are per-mailbox).
 func TestStore_Write_CrossAccountNoCollision(t *testing.T) {
-	store, cleanup := newTestStore(t)
-	defer cleanup()
+	store, _ := newTestStore(t)
+	ctx := context.Background()
 
 	msgID := "<same-campaign@spam.example>"
-	uid := uint32(45012)
 	raw := []byte("spam content")
 
-	path1, err := store.Write("personal", msgID, uid, raw)
+	path1, err := store.WriteKey(ctx, "personal", msgID, "personal:INBOX:45012", raw)
 	if err != nil {
-		t.Fatalf("Write account1: %v", err)
+		t.Fatalf("WriteKey account1: %v", err)
 	}
-	path2, err := store.Write("security", msgID, uid, raw)
+	path2, err := store.WriteKey(ctx, "security", msgID, "security:INBOX:45012", raw)
 	if err != nil {
-		t.Fatalf("Write account2: %v", err)
+		t.Fatalf("WriteKey account2: %v", err)
 	}
 	if path1 == path2 {
 		t.Errorf("cross-account collision: same path %q for different accounts", path1)
@@ -89,45 +85,45 @@ func TestStore_Write_CrossAccountNoCollision(t *testing.T) {
 }
 
 func TestStore_Delete(t *testing.T) {
-	store, cleanup := newTestStore(t)
-	defer cleanup()
+	store, _ := newTestStore(t)
+	ctx := context.Background()
 
 	raw := []byte("delete me")
-	relPath, _ := store.Write("acct1", "<delete-test@example.com>", 1, raw)
+	relPath, _ := store.WriteKey(ctx, "acct1", "<delete-test@example.com>", "acct1:INBOX:1", raw)
 
-	if err := store.Delete(relPath); err != nil {
+	if err := store.Delete(ctx, relPath); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 
 	// Second delete should not error (already gone)
-	if err := store.Delete(relPath); err != nil {
+	if err := store.Delete(ctx, relPath); err != nil {
 		t.Errorf("Delete of non-existent should not error: %v", err)
 	}
 
 	// Read should fail
-	if _, err := store.Read(relPath); err == nil {
+	if _, err := store.Read(ctx, relPath); err == nil {
 		t.Error("expected Read error after Delete")
 	}
 }
 
 func TestStore_PathTraversal(t *testing.T) {
-	store, cleanup := newTestStore(t)
-	defer cleanup()
+	store, _ := newTestStore(t)
+	ctx := context.Background()
 
-	if _, err := store.Read("../../etc/passwd"); err == nil {
+	if _, err := store.Read(ctx, "../../etc/passwd"); err == nil {
 		t.Error("expected path traversal error, got nil")
 	}
-	if _, err := store.Read("../../../root/.ssh/id_rsa"); err == nil {
+	if _, err := store.Read(ctx, "../../../root/.ssh/id_rsa"); err == nil {
 		t.Error("expected path traversal error, got nil")
 	}
 }
 
 func TestStore_DirSize(t *testing.T) {
-	store, cleanup := newTestStore(t)
-	defer cleanup()
+	store, _ := newTestStore(t)
+	ctx := context.Background()
 
 	// Empty store
-	size, err := store.DirSize()
+	size, err := store.DirSize(ctx)
 	if err != nil {
 		t.Fatalf("DirSize on empty: %v", err)
 	}
@@ -137,9 +133,11 @@ func TestStore_DirSize(t *testing.T) {
 
 	// After write
 	raw := []byte("some content for size test")
-	store.Write("acct1", "<size-test@example.com>", 1, raw) //nolint:errcheck
+	if _, err := store.WriteKey(ctx, "acct1", "<size-test@example.com>", "acct1:INBOX:1", raw); err != nil {
+		t.Fatalf("WriteKey: %v", err)
+	}
 
-	size2, err := store.DirSize()
+	size2, err := store.DirSize(ctx)
 	if err != nil {
 		t.Fatalf("DirSize after write: %v", err)
 	}
@@ -149,18 +147,17 @@ func TestStore_DirSize(t *testing.T) {
 }
 
 func TestStore_PurgeOlderThan(t *testing.T) {
-	store, cleanup := newTestStore(t)
-	defer cleanup()
+	store, _ := newTestStore(t)
+	ctx := context.Background()
 
 	raw := []byte("old content")
-	relPath, err := store.Write("acct1", "<old-msg@example.com>", 1, raw)
+	relPath, err := store.WriteKey(ctx, "acct1", "<old-msg@example.com>", "acct1:INBOX:1", raw)
 	if err != nil {
-		t.Fatalf("Write: %v", err)
+		t.Fatalf("WriteKey: %v", err)
 	}
 
 	// Purge with 0 age — should delete everything modified before now
-	// Use a very short max-age so the just-written file qualifies
-	n, err := store.PurgeOlderThan(0, nil)
+	n, err := store.PurgeOlderThan(ctx, 0, nil)
 	if err != nil {
 		t.Fatalf("PurgeOlderThan: %v", err)
 	}
@@ -169,20 +166,20 @@ func TestStore_PurgeOlderThan(t *testing.T) {
 	}
 
 	// File should be gone
-	if _, err := store.Read(relPath); err == nil {
+	if _, err := store.Read(ctx, relPath); err == nil {
 		t.Error("expected Read error after purge")
 	}
 }
 
 func TestStore_PurgeOlderThan_KeepsRecent(t *testing.T) {
-	store, cleanup := newTestStore(t)
-	defer cleanup()
+	store, _ := newTestStore(t)
+	ctx := context.Background()
 
 	raw := []byte("recent content")
-	relPath, _ := store.Write("acct1", "<recent@example.com>", 1, raw)
+	relPath, _ := store.WriteKey(ctx, "acct1", "<recent@example.com>", "acct1:INBOX:1", raw)
 
 	// Purge with 24h age — just-written file should survive
-	n, err := store.PurgeOlderThan(24*time.Hour, nil)
+	n, err := store.PurgeOlderThan(ctx, 24*time.Hour, nil)
 	if err != nil {
 		t.Fatalf("PurgeOlderThan: %v", err)
 	}
@@ -191,7 +188,7 @@ func TestStore_PurgeOlderThan_KeepsRecent(t *testing.T) {
 	}
 
 	// File should still be readable
-	if _, err := store.Read(relPath); err != nil {
+	if _, err := store.Read(ctx, relPath); err != nil {
 		t.Errorf("recent file should survive purge: %v", err)
 	}
 }
@@ -199,21 +196,21 @@ func TestStore_PurgeOlderThan_KeepsRecent(t *testing.T) {
 // TestStore_PurgeOlderThan_SkipsProtected verifies that paths in the protected set
 // (e.g. quarantined EML paths) are never deleted, even if they are old enough.
 func TestStore_PurgeOlderThan_SkipsProtected(t *testing.T) {
-	store, cleanup := newTestStore(t)
-	defer cleanup()
+	store, _ := newTestStore(t)
+	ctx := context.Background()
 
 	raw := []byte("quarantined evidence")
-	quarantinedPath, err := store.Write("acct1", "<quarantine@example.com>", 10, raw)
+	quarantinedPath, err := store.WriteKey(ctx, "acct1", "<quarantine@example.com>", "acct1:INBOX:10", raw)
 	if err != nil {
-		t.Fatalf("Write quarantined: %v", err)
+		t.Fatalf("WriteKey quarantined: %v", err)
 	}
-	normalPath, err := store.Write("acct1", "<normal@example.com>", 11, raw)
+	normalPath, err := store.WriteKey(ctx, "acct1", "<normal@example.com>", "acct1:INBOX:11", raw)
 	if err != nil {
-		t.Fatalf("Write normal: %v", err)
+		t.Fatalf("WriteKey normal: %v", err)
 	}
 
 	protected := map[string]struct{}{quarantinedPath: {}}
-	n, err := store.PurgeOlderThan(0, protected)
+	n, err := store.PurgeOlderThan(ctx, 0, protected)
 	if err != nil {
 		t.Fatalf("PurgeOlderThan: %v", err)
 	}
@@ -222,11 +219,11 @@ func TestStore_PurgeOlderThan_SkipsProtected(t *testing.T) {
 	}
 
 	// Quarantined file must survive
-	if _, err := store.Read(quarantinedPath); err != nil {
+	if _, err := store.Read(ctx, quarantinedPath); err != nil {
 		t.Errorf("quarantined file should not be purged: %v", err)
 	}
 	// Normal file must be gone
-	if _, err := store.Read(normalPath); err == nil {
+	if _, err := store.Read(ctx, normalPath); err == nil {
 		t.Error("normal file should have been purged")
 	}
 }
@@ -234,18 +231,18 @@ func TestStore_PurgeOlderThan_SkipsProtected(t *testing.T) {
 // TestStore_ReconcileOrphans_SkipsFreshFiles verifies that ReconcileOrphans does not
 // delete files that are less than 1 hour old (in-flight pipeline protection).
 func TestStore_ReconcileOrphans_SkipsFreshFiles(t *testing.T) {
-	store, cleanup := newTestStore(t)
-	defer cleanup()
+	store, _ := newTestStore(t)
+	ctx := context.Background()
 
 	raw := []byte("in-flight eml")
-	relPath, err := store.Write("acct1", "<inflight@example.com>", 99, raw)
+	relPath, err := store.WriteKey(ctx, "acct1", "<inflight@example.com>", "acct1:INBOX:99", raw)
 	if err != nil {
-		t.Fatalf("Write: %v", err)
+		t.Fatalf("WriteKey: %v", err)
 	}
 
 	// File is fresh (just written), not in knownPaths — should NOT be deleted.
 	known := map[string]struct{}{} // intentionally empty
-	n, err := store.ReconcileOrphans(known)
+	n, err := store.ReconcileOrphans(ctx, known)
 	if err != nil {
 		t.Fatalf("ReconcileOrphans: %v", err)
 	}
@@ -254,7 +251,7 @@ func TestStore_ReconcileOrphans_SkipsFreshFiles(t *testing.T) {
 	}
 
 	// File should still exist
-	if _, err := store.Read(relPath); err != nil {
+	if _, err := store.Read(ctx, relPath); err != nil {
 		t.Errorf("fresh file should not be deleted by orphan reaper: %v", err)
 	}
 }
@@ -262,24 +259,24 @@ func TestStore_ReconcileOrphans_SkipsFreshFiles(t *testing.T) {
 // TestStore_ReconcileOrphans_DeletesOldOrphans verifies that files older than 1 hour
 // that are not in knownPaths are removed.
 func TestStore_ReconcileOrphans_DeletesOldOrphans(t *testing.T) {
-	store, cleanup := newTestStore(t)
-	defer cleanup()
+	store, dir := newTestStore(t)
+	ctx := context.Background()
 
 	raw := []byte("old orphan")
-	relPath, err := store.Write("acct1", "<orphan@example.com>", 77, raw)
+	relPath, err := store.WriteKey(ctx, "acct1", "<orphan@example.com>", "acct1:INBOX:77", raw)
 	if err != nil {
-		t.Fatalf("Write: %v", err)
+		t.Fatalf("WriteKey: %v", err)
 	}
 
 	// Back-date the file by 2 hours to simulate an old orphan.
-	absPath := filepath.Join(store.dataDir, relPath)
+	absPath := filepath.Join(dir, filepath.FromSlash(relPath))
 	past := time.Now().Add(-2 * time.Hour)
 	if err := os.Chtimes(absPath, past, past); err != nil {
 		t.Fatalf("Chtimes: %v", err)
 	}
 
 	known := map[string]struct{}{} // not in DB
-	n, err := store.ReconcileOrphans(known)
+	n, err := store.ReconcileOrphans(ctx, known)
 	if err != nil {
 		t.Fatalf("ReconcileOrphans: %v", err)
 	}
@@ -288,7 +285,7 @@ func TestStore_ReconcileOrphans_DeletesOldOrphans(t *testing.T) {
 	}
 
 	// File should be gone
-	if _, err := store.Read(relPath); err == nil {
+	if _, err := store.Read(ctx, relPath); err == nil {
 		t.Error("old orphan should have been deleted")
 	}
 }
@@ -296,24 +293,24 @@ func TestStore_ReconcileOrphans_DeletesOldOrphans(t *testing.T) {
 // TestStore_ReconcileOrphans_KeepsKnownFiles verifies that files present in
 // knownPaths are never deleted, regardless of age.
 func TestStore_ReconcileOrphans_KeepsKnownFiles(t *testing.T) {
-	store, cleanup := newTestStore(t)
-	defer cleanup()
+	store, dir := newTestStore(t)
+	ctx := context.Background()
 
 	raw := []byte("known file")
-	relPath, err := store.Write("acct1", "<known@example.com>", 55, raw)
+	relPath, err := store.WriteKey(ctx, "acct1", "<known@example.com>", "acct1:INBOX:55", raw)
 	if err != nil {
-		t.Fatalf("Write: %v", err)
+		t.Fatalf("WriteKey: %v", err)
 	}
 
 	// Back-date to make it old enough for deletion if it were an orphan.
-	absPath := filepath.Join(store.dataDir, relPath)
+	absPath := filepath.Join(dir, filepath.FromSlash(relPath))
 	past := time.Now().Add(-2 * time.Hour)
 	if err := os.Chtimes(absPath, past, past); err != nil {
 		t.Fatalf("Chtimes: %v", err)
 	}
 
 	known := map[string]struct{}{relPath: {}}
-	n, err := store.ReconcileOrphans(known)
+	n, err := store.ReconcileOrphans(ctx, known)
 	if err != nil {
 		t.Fatalf("ReconcileOrphans: %v", err)
 	}
@@ -323,14 +320,14 @@ func TestStore_ReconcileOrphans_KeepsKnownFiles(t *testing.T) {
 }
 
 func TestStore_WriteCreatesOwnerOnlyFile(t *testing.T) {
-	store, cleanup := newTestStore(t)
-	defer cleanup()
+	store, dir := newTestStore(t)
+	ctx := context.Background()
 
-	relPath, err := store.Write("acct1", "<perms@example.com>", 1, []byte("permissions"))
+	relPath, err := store.WriteKey(ctx, "acct1", "<perms@example.com>", "acct1:INBOX:1", []byte("permissions"))
 	if err != nil {
-		t.Fatalf("Write: %v", err)
+		t.Fatalf("WriteKey: %v", err)
 	}
-	info, err := os.Stat(filepath.Join(store.dataDir, relPath))
+	info, err := os.Stat(filepath.Join(dir, filepath.FromSlash(relPath)))
 	if err != nil {
 		t.Fatalf("stat: %v", err)
 	}
@@ -342,14 +339,14 @@ func TestStore_WriteCreatesOwnerOnlyFile(t *testing.T) {
 // TestStore_WriteRejectsSymlinkedDirectoryEscape verifies that a date directory
 // replaced with a symlink cannot redirect EML writes outside the store.
 func TestStore_WriteRejectsSymlinkedDirectoryEscape(t *testing.T) {
-	store, cleanup := newTestStore(t)
-	defer cleanup()
+	store, dir := newTestStore(t)
+	ctx := context.Background()
 
-	if _, err := store.Write("acct1", "<seed@example.com>", 1, []byte("seed")); err != nil {
-		t.Fatalf("seed Write: %v", err)
+	if _, err := store.WriteKey(ctx, "acct1", "<seed@example.com>", "acct1:INBOX:1", []byte("seed")); err != nil {
+		t.Fatalf("seed WriteKey: %v", err)
 	}
 	now := time.Now()
-	dayDir := filepath.Join(store.dataDir, "emls", now.Format("2006"), now.Format("01"), now.Format("02"))
+	dayDir := filepath.Join(dir, "emls", now.Format("2006"), now.Format("01"), now.Format("02"))
 	if err := os.RemoveAll(dayDir); err != nil {
 		t.Fatalf("remove day dir: %v", err)
 	}
@@ -358,7 +355,7 @@ func TestStore_WriteRejectsSymlinkedDirectoryEscape(t *testing.T) {
 		t.Fatalf("symlink: %v", err)
 	}
 
-	if _, err := store.Write("acct1", "<escape@example.com>", 2, []byte("escape")); err == nil {
+	if _, err := store.WriteKey(ctx, "acct1", "<escape@example.com>", "acct1:INBOX:2", []byte("escape")); err == nil {
 		t.Fatal("expected symlink escape to be rejected")
 	}
 	entries, err := os.ReadDir(outside)
@@ -373,15 +370,15 @@ func TestStore_WriteRejectsSymlinkedDirectoryEscape(t *testing.T) {
 // TestStore_ReadRejectsSymlinkedFile verifies that a symlink placed in the store
 // cannot be used to read files outside it.
 func TestStore_ReadRejectsSymlinkedFile(t *testing.T) {
-	store, cleanup := newTestStore(t)
-	defer cleanup()
+	store, dir := newTestStore(t)
+	ctx := context.Background()
 
 	outside := filepath.Join(t.TempDir(), "outside.eml")
 	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
 		t.Fatalf("write outside file: %v", err)
 	}
 	relPath := filepath.Join("emls", "2026", "01", "02", "link.eml")
-	absPath := filepath.Join(store.dataDir, relPath)
+	absPath := filepath.Join(dir, relPath)
 	if err := os.MkdirAll(filepath.Dir(absPath), 0o750); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
@@ -389,7 +386,7 @@ func TestStore_ReadRejectsSymlinkedFile(t *testing.T) {
 		t.Fatalf("symlink: %v", err)
 	}
 
-	if _, err := store.Read(relPath); err == nil {
+	if _, err := store.Read(ctx, filepath.ToSlash(relPath)); err == nil {
 		t.Fatal("expected symlinked file read to be rejected")
 	}
 }

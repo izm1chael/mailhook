@@ -170,13 +170,28 @@ func (w *Worker) process(ctx context.Context, job db.SandboxJob) {
 		return
 	}
 
+	// Keep the claim alive while the detonation runs. Losing the lease (another
+	// worker reclaimed the expired job) cancels the job context, so the stale
+	// worker stops instead of completing a job it no longer owns.
+	leaseCtx, leaseCancel := context.WithCancel(ctx)
+	var heartbeat sync.WaitGroup
+	heartbeat.Add(1)
+	go func() {
+		defer heartbeat.Done()
+		w.heartbeat(leaseCtx, &job, leaseCancel)
+	}()
+	defer func() {
+		leaseCancel()
+		heartbeat.Wait()
+	}()
+
 	data, err := w.queue.ReadArtifact(job.ArtifactPath)
 	if err != nil {
 		w.fail(&job, fmt.Errorf("read artifact: %w", err))
 		return
 	}
 
-	jobCtx, cancel := context.WithTimeout(ctx, w.timeout)
+	jobCtx, cancel := context.WithTimeout(leaseCtx, w.timeout)
 	defer cancel()
 
 	taskID := job.SandboxTaskID
@@ -275,6 +290,32 @@ func (w *Worker) waitForVerdict(ctx context.Context, taskID string) (*scanners.S
 			delay *= 2
 			if delay > maxPollBackoff {
 				delay = maxPollBackoff
+			}
+		}
+	}
+}
+
+// heartbeat renews a claimed job's lease until ctx ends. A failed renewal
+// means the job is no longer ours, so lost cancels the detonation context.
+func (w *Worker) heartbeat(ctx context.Context, job *db.SandboxJob, lost context.CancelFunc) {
+	interval := w.queue.Lease() / 3
+	if interval > time.Minute {
+		interval = time.Minute
+	}
+	if interval < 10*time.Millisecond {
+		interval = 10 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := w.queue.Heartbeat(job); err != nil {
+				w.log.Warn("sandbox heartbeat failed; abandoning job", "sandbox_job", job.ID, "err", err)
+				lost()
+				return
 			}
 		}
 	}

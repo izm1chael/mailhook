@@ -103,6 +103,30 @@ var (
 		Name: "mailhook_campaign_members_added_total",
 		Help: "Total messages clustered into campaigns.",
 	})
+
+	// mailhook_eml_store_up — object-storage availability by backend
+	EMLStoreUp = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "mailhook_eml_store_up",
+			Help: "EML object storage availability (1=up, 0=down).",
+		},
+		[]string{"backend"},
+	)
+
+	// mailhook_eml_upload_queue_depth — EMLs waiting in the degraded-mode queue
+	EMLUploadQueueDepth = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "mailhook_eml_upload_queue_depth",
+		Help: "EML uploads waiting in the degraded-mode queue.",
+	})
+
+	// mailhook_eml_uploads_total — degraded-mode upload outcomes
+	EMLUploadsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "mailhook_eml_uploads_total",
+			Help: "EML upload queue outcomes (spooled, retry, uploaded, dead_letter).",
+		},
+		[]string{"result"},
+	)
 )
 
 func init() {
@@ -121,5 +145,8 @@ func init() {
 		ScannerErrors,
 		CampaignsCreated,
 		CampaignMembersAdded,
+		EMLStoreUp,
+		EMLUploadQueueDepth,
+		EMLUploadsTotal,
 	)
 }

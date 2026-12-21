@@ -75,17 +75,18 @@ func DefaultCaps() imap.CapSet {
 
 // Server is a minimal TLS IMAP server for testing.
 type Server struct {
-	mu          sync.RWMutex
-	mailboxes   map[string][]*Message
-	sessions    []*session
-	notify      chan struct{} // closed + replaced each time a message is delivered
-	nextUID     imap.UID
-	fetchHits   map[imap.UID]int // per-UID FETCH count, for loop/stall assertions
-	bodyHits    map[imap.UID]int // per-UID body FETCH count (RFC822.SIZE only doesn't count)
-	commands    []string         // client command lines, when RecordCommands is set
-	uidValidity uint32
-	copyFail    bool
-	copyNoUID   bool
+	mu           sync.RWMutex
+	mailboxes    map[string][]*Message
+	sessions     []*session
+	notify       chan struct{} // closed + replaced each time a message is delivered
+	nextUID      imap.UID
+	fetchHits    map[imap.UID]int // per-UID FETCH count, for loop/stall assertions
+	bodyHits     map[imap.UID]int // per-UID body FETCH count (RFC822.SIZE only doesn't count)
+	idleSessions int              // sessions currently blocked in IDLE
+	commands     []string         // client command lines, when RecordCommands is set
+	uidValidity  uint32
+	copyFail     bool
+	copyNoUID    bool
 
 	caps           imap.CapSet
 	onFetch        func(*Server)
@@ -401,6 +402,15 @@ func (fs *Server) Connections() int {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 	return len(fs.sessions)
+}
+
+// IdleSessions returns how many sessions are currently blocked in IDLE. It is
+// the assertion for "exactly one listener" when several replicas manage the
+// same account.
+func (fs *Server) IdleSessions() int {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	return fs.idleSessions
 }
 
 // SetUIDValidity changes the mailbox generation reported by SELECT, simulating
@@ -842,6 +852,14 @@ func (s *session) Poll(w *imapserver.UpdateWriter, _ bool) error {
 }
 
 func (s *session) Idle(w *imapserver.UpdateWriter, stop <-chan struct{}) error {
+	s.server.mu.Lock()
+	s.server.idleSessions++
+	s.server.mu.Unlock()
+	defer func() {
+		s.server.mu.Lock()
+		s.server.idleSessions--
+		s.server.mu.Unlock()
+	}()
 	for {
 		s.server.mu.RLock()
 		notifyCh := s.server.notify

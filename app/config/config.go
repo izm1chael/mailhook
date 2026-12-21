@@ -9,6 +9,7 @@ import (
 	netmail "net/mail"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -217,6 +218,43 @@ type Config struct {
 	// ReportFolder is the IMAP folder watched for abuse reports. Empty
 	// disables the report watcher.
 	ReportFolder string
+
+	// EML object storage. EMLStore is "local" (filesystem under DataDir/emls,
+	// the default) or "s3" (S3-compatible bucket). Keys are identical for both
+	// backends, so switching never rewrites the database.
+	EMLStore string
+	// S3Bucket is required for the s3 backend. S3Region is required for AWS,
+	// S3Endpoint for S3-compatible services (when neither region nor endpoint
+	// is set the AWS default endpoint is used with an empty region).
+	S3Bucket string
+	S3Region string
+	// S3Endpoint accepts "host:port", "https://host" or "http://host" (http
+	// requires S3Insecure).
+	S3Endpoint string
+	// S3Prefix namespaces every object key inside the bucket (default
+	// "mailhook").
+	S3Prefix string
+	// S3AccessKeyID/S3SecretAccessKey/S3SessionToken are optional: when the
+	// access key is empty the standard AWS credential chain (environment,
+	// shared credentials file, IAM role) is used.
+	S3AccessKeyID     string
+	S3SecretAccessKey string
+	S3SessionToken    string
+	S3ForcePathStyle  bool
+	// S3SSE is the server-side encryption mode: "AES256" (SSE-S3), "aws:kms"
+	// (SSE-KMS, needs S3KMSKeyID) or "none".
+	S3SSE      string
+	S3KMSKeyID string
+	// S3Insecure accepts http endpoints and self-signed TLS certificates.
+	S3Insecure bool
+	S3Timeout  time.Duration
+	// S3MaxRetries is the retry count after the first attempt (0 disables).
+	S3MaxRetries int
+	// S3SpoolDir holds EMLs whose upload failed; the worker retries them.
+	S3SpoolDir string
+	// S3PresignDownloads makes the EML download endpoint redirect to a
+	// short-lived presigned S3 URL instead of streaming through MailHook.
+	S3PresignDownloads bool
 
 	// Timing
 	ScanTimeout      time.Duration
@@ -572,6 +610,48 @@ func Load() (*Config, error) {
 		return nil, parseErr
 	}
 	if cfg.DBStatementTimeout, parseErr = getEnvDuration("MAILHOOK_DB_STATEMENT_TIMEOUT", defaultStatement); parseErr != nil {
+		return nil, parseErr
+	}
+
+	// EML object storage. Local filesystem stays the default so existing
+	// deployments keep working without any new configuration.
+	cfg.EMLStore = strings.ToLower(strings.TrimSpace(getEnv("MAILHOOK_EML_STORE", "local")))
+	cfg.S3Bucket = strings.TrimSpace(getEnv("MAILHOOK_S3_BUCKET", ""))
+	cfg.S3Region = strings.TrimSpace(getEnv("MAILHOOK_S3_REGION", ""))
+	cfg.S3Endpoint = strings.TrimRight(strings.TrimSpace(getEnv("MAILHOOK_S3_ENDPOINT", "")), "/")
+	cfg.S3Prefix = strings.Trim(strings.TrimSpace(getEnv("MAILHOOK_S3_PREFIX", "mailhook")), "/")
+	cfg.S3AccessKeyID = strings.TrimSpace(getEnv("MAILHOOK_S3_ACCESS_KEY_ID", ""))
+	cfg.S3SecretAccessKey = getEnv("MAILHOOK_S3_SECRET_ACCESS_KEY", "")
+	cfg.S3SessionToken = getEnv("MAILHOOK_S3_SESSION_TOKEN", "")
+	if cfg.S3ForcePathStyle, parseErr = getEnvBool("MAILHOOK_S3_FORCE_PATH_STYLE", false); parseErr != nil {
+		return nil, parseErr
+	}
+	cfg.S3SSE = "AES256"
+	switch strings.ToLower(strings.TrimSpace(getEnv("MAILHOOK_S3_SSE", "AES256"))) {
+	case "", "aes256":
+		cfg.S3SSE = "AES256"
+	case "aws:kms", "kms":
+		cfg.S3SSE = "aws:kms"
+	case "none":
+		cfg.S3SSE = "none"
+	default:
+		cfg.S3SSE = strings.ToLower(strings.TrimSpace(getEnv("MAILHOOK_S3_SSE", "")))
+	}
+	cfg.S3KMSKeyID = strings.TrimSpace(getEnv("MAILHOOK_S3_KMS_KEY_ID", ""))
+	if cfg.S3Insecure, parseErr = getEnvBool("MAILHOOK_S3_INSECURE", false); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.S3Timeout, parseErr = getEnvDuration("MAILHOOK_S3_TIMEOUT", 30*time.Second); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.S3MaxRetries, parseErr = getEnvInt("MAILHOOK_S3_MAX_RETRIES", 3); parseErr != nil {
+		return nil, parseErr
+	}
+	cfg.S3SpoolDir = strings.TrimSpace(getEnv("MAILHOOK_S3_SPOOL_DIR", ""))
+	if cfg.S3SpoolDir == "" {
+		cfg.S3SpoolDir = filepath.Join(cfg.DataDir, "s3-spool")
+	}
+	if cfg.S3PresignDownloads, parseErr = getEnvBool("MAILHOOK_S3_PRESIGN_DOWNLOADS", false); parseErr != nil {
 		return nil, parseErr
 	}
 	if hot.SpamScore, parseErr = getEnvFloat("MAILHOOK_SPAM_SCORE", 5.0); parseErr != nil {
@@ -1218,6 +1298,54 @@ func (c *Config) validate() error {
 	}
 	if c.DBStatementTimeout < 0 {
 		return fmt.Errorf("MAILHOOK_DB_STATEMENT_TIMEOUT must be greater than or equal to 0")
+	}
+
+	// EML object storage. S3 settings are validated even with the local
+	// backend selected so a typo surfaces at startup instead of on the day an
+	// operator flips MAILHOOK_EML_STORE=s3.
+	switch c.EMLStore {
+	case "local":
+	case "s3":
+		if c.S3Bucket == "" {
+			return fmt.Errorf("MAILHOOK_S3_BUCKET is required when MAILHOOK_EML_STORE=s3")
+		}
+	default:
+		return fmt.Errorf("MAILHOOK_EML_STORE must be local or s3")
+	}
+	if c.S3AccessKeyID != "" && c.S3SecretAccessKey == "" {
+		return fmt.Errorf("MAILHOOK_S3_SECRET_ACCESS_KEY is required when MAILHOOK_S3_ACCESS_KEY_ID is set")
+	}
+	if c.S3AccessKeyID == "" && c.S3SecretAccessKey != "" {
+		return fmt.Errorf("MAILHOOK_S3_ACCESS_KEY_ID is required when MAILHOOK_S3_SECRET_ACCESS_KEY is set")
+	}
+	if c.S3Endpoint != "" {
+		raw := c.S3Endpoint
+		if !strings.Contains(raw, "://") {
+			raw = "https://" + raw
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return fmt.Errorf("MAILHOOK_S3_ENDPOINT must be an http(s) URL or host:port")
+		}
+		if u.Scheme != "https" && !c.S3Insecure {
+			return fmt.Errorf("MAILHOOK_S3_ENDPOINT must use https unless MAILHOOK_S3_INSECURE=true")
+		}
+	} else if c.S3Region == "" && c.EMLStore == "s3" {
+		return fmt.Errorf("MAILHOOK_S3_REGION or MAILHOOK_S3_ENDPOINT is required when MAILHOOK_EML_STORE=s3")
+	}
+	switch c.S3SSE {
+	case "AES256", "aws:kms", "none":
+	default:
+		return fmt.Errorf("MAILHOOK_S3_SSE must be AES256, aws:kms or none")
+	}
+	if c.S3SSE == "aws:kms" && c.S3KMSKeyID == "" {
+		return fmt.Errorf("MAILHOOK_S3_KMS_KEY_ID is required when MAILHOOK_S3_SSE=aws:kms")
+	}
+	if c.S3Timeout <= 0 {
+		return fmt.Errorf("MAILHOOK_S3_TIMEOUT must be greater than zero")
+	}
+	if c.S3MaxRetries < 0 {
+		return fmt.Errorf("MAILHOOK_S3_MAX_RETRIES must be greater than or equal to 0")
 	}
 
 	if hot.NtfyURL != "" {

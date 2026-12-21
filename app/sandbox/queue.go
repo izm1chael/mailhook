@@ -57,7 +57,15 @@ type Queue struct {
 	maxAttempts  int
 	retryBase    time.Duration
 	log          *slog.Logger
+	// owner is this queue instance's lease identity. Every job write is
+	// fenced on it, so a worker whose lease expired and was reclaimed cannot
+	// overwrite the new owner's outcome.
+	owner string
 }
+
+// ErrLeaseLost means this worker no longer owns the job: its lease expired and
+// another worker reclaimed it. The stale worker must discard its result.
+var ErrLeaseLost = errors.New("sandbox job lease lost")
 
 // NewQueue creates the queue and its private artifact directory.
 func NewQueue(gdb *db.DB, dataDir string, maxFileBytes int64, log *slog.Logger) (*Queue, error) {
@@ -84,6 +92,7 @@ func NewQueue(gdb *db.DB, dataDir string, maxFileBytes int64, log *slog.Logger) 
 		maxAttempts:  5,
 		retryBase:    time.Minute,
 		log:          log,
+		owner:        db.WorkLeaseOwner(),
 	}, nil
 }
 
@@ -93,6 +102,17 @@ func (q *Queue) SetLease(d time.Duration) {
 		q.lease = d
 	}
 }
+
+// SetLeaseOwner overrides the worker identity stored on claimed jobs (tests
+// use two queues with distinct owners to simulate a reclaimed lease).
+func (q *Queue) SetLeaseOwner(owner string) {
+	if owner != "" {
+		q.owner = owner
+	}
+}
+
+// Lease returns the configured job lease duration.
+func (q *Queue) Lease() time.Duration { return q.lease }
 
 // SetRetryPolicy overrides the attempt limit and first retry delay.
 func (q *Queue) SetRetryPolicy(maxAttempts int, retryBase time.Duration) {
@@ -239,6 +259,7 @@ func (q *Queue) Claim(limit int) ([]db.SandboxJob, error) {
 			"status":      db.SandboxJobRunning,
 			"attempts":    gorm.Expr("attempts + 1"),
 			"lease_until": leaseUntil,
+			"lease_owner": q.owner,
 			"updated_at":  now,
 		}).Error; err != nil {
 			return err
@@ -247,18 +268,49 @@ func (q *Queue) Claim(limit int) ([]db.SandboxJob, error) {
 			jobs[i].Status = db.SandboxJobRunning
 			jobs[i].Attempts++
 			jobs[i].LeaseUntil = &leaseUntil
+			jobs[i].LeaseOwner = q.owner
 		}
 		return nil
 	})
 	return jobs, err
 }
 
+// Heartbeat extends a claimed job's lease. It returns ErrLeaseLost when the
+// job was reclaimed by another worker (or is no longer running), so the
+// worker can stop before it wastes a detonation.
+func (q *Queue) Heartbeat(job *db.SandboxJob) error {
+	if job == nil {
+		return errors.New("sandbox heartbeat: job is required")
+	}
+	now := time.Now()
+	leaseUntil := now.Add(q.lease)
+	res := q.gdb.Model(&db.SandboxJob{}).
+		Where("id = ? AND lease_owner = ? AND status = ?", job.ID, q.owner, db.SandboxJobRunning).
+		Updates(map[string]any{"lease_until": leaseUntil, "updated_at": now})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return ErrLeaseLost
+	}
+	job.LeaseUntil = &leaseUntil
+	return nil
+}
+
 // SetTaskID records the provider task id so a retry resumes polling instead of
-// submitting the sample a second time.
+// submitting the sample a second time. It is fenced on the lease owner: a
+// worker that lost the job must not rewrite its task id.
 func (q *Queue) SetTaskID(id uint, taskID string) error {
 	return q.gdb.Write(func(tx *gorm.DB) error {
-		return tx.Model(&db.SandboxJob{}).Where("id = ?", id).
-			Updates(map[string]any{"sandbox_task_id": taskID, "updated_at": time.Now()}).Error
+		res := tx.Model(&db.SandboxJob{}).Where("id = ? AND lease_owner = ?", id, q.owner).
+			Updates(map[string]any{"sandbox_task_id": taskID, "updated_at": time.Now()})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return ErrLeaseLost
+		}
+		return nil
 	})
 }
 
@@ -291,12 +343,12 @@ func (q *Queue) Complete(job *db.SandboxJob, verdict *scanners.SandboxVerdict) (
 		if verdict.ID != "" {
 			updates["sandbox_task_id"] = verdict.ID
 		}
-		res := tx.Model(&db.SandboxJob{}).Where("id = ?", job.ID).Updates(updates)
+		res := tx.Model(&db.SandboxJob{}).Where("id = ? AND lease_owner = ?", job.ID, q.owner).Updates(updates)
 		if res.Error != nil {
 			return res.Error
 		}
 		if res.RowsAffected == 0 {
-			return fmt.Errorf("sandbox job %d no longer exists", job.ID)
+			return ErrLeaseLost
 		}
 
 		var scan db.Scan
@@ -451,12 +503,19 @@ func (q *Queue) Fail(job *db.SandboxJob, cause error) error {
 		message = message[:2048]
 	}
 	return q.gdb.Write(func(tx *gorm.DB) error {
-		return tx.Model(&db.SandboxJob{}).Where("id = ?", job.ID).Updates(map[string]any{
+		res := tx.Model(&db.SandboxJob{}).Where("id = ? AND lease_owner = ?", job.ID, q.owner).Updates(map[string]any{
 			"status":      status,
 			"lease_until": retryAt,
 			"last_error":  message,
 			"updated_at":  time.Now(),
-		}).Error
+		})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return ErrLeaseLost
+		}
+		return nil
 	})
 }
 
@@ -468,13 +527,20 @@ func (q *Queue) Release(id uint, reason string) error {
 		reason = reason[:2048]
 	}
 	return q.gdb.Write(func(tx *gorm.DB) error {
-		return tx.Model(&db.SandboxJob{}).Where("id = ? AND status = ?", id, db.SandboxJobRunning).Updates(map[string]any{
+		res := tx.Model(&db.SandboxJob{}).Where("id = ? AND lease_owner = ? AND status = ?", id, q.owner, db.SandboxJobRunning).Updates(map[string]any{
 			"status":      db.SandboxJobPending,
 			"lease_until": nil,
 			"last_error":  reason,
 			"attempts":    gorm.Expr("CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END"),
 			"updated_at":  time.Now(),
-		}).Error
+		})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return ErrLeaseLost
+		}
+		return nil
 	})
 }
 

@@ -1,10 +1,12 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -71,6 +73,12 @@ func (sqliteDialect) LockXact(*gorm.DB, string) error { return nil }
 // already serializes writers inside this process.
 func (sqliteDialect) TryLockSession(*gorm.DB, string) (func() error, bool, error) {
 	return func() error { return nil }, true, nil
+}
+
+// AcquireLeader is a no-op as well: one process owns the embedded database, so
+// it is always the leader and the lease can never be lost before Release.
+func (sqliteDialect) AcquireLeader(context.Context, *gorm.DB, string, time.Duration) (*LeaderLock, bool, error) {
+	return newNoopLeaderLock(), true, nil
 }
 
 // secureSQLiteFiles restricts a SQLite database and its WAL/shared-memory

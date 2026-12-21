@@ -1,14 +1,16 @@
 # Default values for the MailHook Helm chart.
 #
-# ─── SINGLE-REPLICA WARNING ───────────────────────────────────────────────────
-# SQLite (the default) allows exactly ONE writer process. PostgreSQL can be
-# enabled with database.driver=postgres, but it does not lift the replica limit
-# yet: web sessions, SSE streams, leases and in-process caches are not shared
-# between MailHook processes. This chart therefore runs a single replica
-# (replicaCount must stay 1) and uses the Recreate deployment strategy. Never
-# enable an HPA, never scale the Deployment, and never point two pods at the
-# same SQLite volume: two writers can corrupt the database. Scale vertically
-# with resources. See docs/POSTGRES.md.
+# ─── REPLICA COUNT ───────────────────────────────────────────────────────────
+# The default is ONE replica: SQLite (the default database) allows exactly one
+# writer process. A multi-replica deployment is supported only when every piece
+# of shared state lives outside the pod:
+#   - database.driver=postgres (sessions, leader election, work leases, SSE
+#     delivery and login rate limits are stored in the database), and
+#   - a shared /data volume (persistence.accessMode=ReadWriteMany) or
+#     storage.s3.enabled=true for the EML archive.
+# Then set replicaCount > 1 and multiReplica.enabled=true. Never enable an HPA
+# blindly: read docs/HA.md, including the one-release Recreate transition.
+# Never point two pods at the same SQLite volume: two writers corrupt it.
 #
 # ─── SECRETS ─────────────────────────────────────────────────────────────────
 # Credentials are NOT rendered by this chart. Create a Secret (existingSecret
@@ -26,9 +28,23 @@
 # See docs/KUBERNETES.md for the full list and for key rotation, and
 # docs/POSTGRES.md for PostgreSQL.
 
-# Must be 1: SQLite is single-writer, and PostgreSQL does not yet share
-# sessions/SSE/leases. The chart fails to render with more.
+# Default 1. More than one is guarded: it requires multiReplica.enabled,
+# database.driver=postgres and shared storage (ReadWriteMany or S3). SQLite is
+# single-writer, so it can never run more than one replica.
 replicaCount: 1
+
+# Multi-replica mode. Enabling it switches the Deployment strategy from
+# Recreate to RollingUpdate (maxUnavailable 0, maxSurge 1) and is only allowed
+# together with PostgreSQL and shared storage (see the guard comments above).
+#
+# Transition rule for an existing installation: deploy the first release that
+# understands shared sessions and leases with THIS FLAG OFF and one replica
+# (Recreate), verify it is healthy, then set multiReplica.enabled=true and
+# raise replicaCount. An old pod does not participate in leases and can
+# rewrite the whole sessions table from memory on shutdown, logging every user
+# out (docs/HA.md "Upgrade procedure").
+multiReplica:
+  enabled: false
 
 image:
   repository: ghcr.io/izm1chael/mailhook
@@ -137,8 +153,9 @@ extraEnvFrom: []
 # /data is still required for EML files, sandbox artifacts, report EMLs and
 # audit anchors, so the persistence block below stays enabled either way.
 #
-# PostgreSQL does NOT make MailHook multi-replica: sessions, SSE streams and
-# leases are not shared yet. Keep replicaCount at 1.
+# PostgreSQL is REQUIRED for multi-replica mode: sessions, leases, SSE events
+# and login rate limits are shared through it. Alone it does not make MailHook
+# multi-replica - see multiReplica above.
 database:
   # sqlite or postgres.
   driver: sqlite
@@ -184,19 +201,50 @@ mailhookConfig:
 # /data holds the SQLite database, its WAL, the EML archive and the daily
 # VACUUM INTO database backups. With database.driver=postgres it no longer
 # holds the relational database, but it is STILL required for EML files,
-# sandbox artifacts, report EMLs and audit anchors - keep a real RWO volume
+# sandbox artifacts, report EMLs and audit anchors - keep a real volume
 # (and include it in your backup plan, the pg_dump job does not copy it).
+#
+# With more than one replica, /data must be shared: use ReadWriteMany, or
+# enable the S3 backend below for the EML archive. See docs/HA.md for exactly
+# what still lives on /data.
 persistence:
   enabled: true
   # Reuse an existing claim instead of creating one.
   existingClaim: ""
   storageClass: ""
+  # ReadWriteMany is required for multi-replica mode unless S3 is enabled.
   accessMode: ReadWriteOnce
   size: 20Gi
   # Keep the PVC when the release is uninstalled (avoids losing the database).
   keep: true
   annotations: {}
   labels: {}
+
+# EML archive backend. The filesystem (/data/emls) is the default and works for
+# one replica; S3 (AWS or any S3-compatible endpoint) lets every replica read
+# every message without a ReadWriteMany /data volume. Credentials are read
+# from existingSecret (below) unless you use workload identity.
+storage:
+  s3:
+    enabled: false
+    # Required when enabled.
+    bucket: ""
+    region: ""
+    # Empty means AWS S3; for MinIO/Ceph set the endpoint URL.
+    endpoint: ""
+    prefix: mailhook
+    forcePathStyle: false
+    # AES256 (SSE-S3) | aws:kms | none.
+    sse: AES256
+    kmsKeyID: ""
+    # Allow a plain-HTTP endpoint (self-signed test setups only).
+    insecure: false
+    # Issue short-lived presigned download URLs instead of proxying objects.
+    presignDownloads: false
+    # Defaults to the chart's existingSecret.
+    existingSecret: ""
+    accessKeyIDKey: MAILHOOK_S3_ACCESS_KEY_ID
+    secretAccessKeyKey: MAILHOOK_S3_SECRET_ACCESS_KEY
 
 # /feeds-cache stores downloaded threat-feed data. It is safe to lose: feeds
 # are re-downloaded after a restart. Enable persistence only to avoid that.
@@ -354,9 +402,10 @@ resources:
   limits:
     memory: 3Gi
 
-# Probes hit /healthz, which always returns 200 (it is a liveness endpoint with
-# no dependency checks). Readiness intentionally uses the same endpoint: a
-# scanner outage should not evict the pod, and MailHook degrades gracefully.
+# Probes: liveness hits /healthz, which always returns 200 (a liveness endpoint
+# with no dependency checks). Readiness hits /readyz, which turns 503 until
+# startup is complete, while the database is unavailable, or once shutdown has
+# begun - so a terminating pod stops receiving traffic instead of being killed.
 livenessProbe:
   httpGet:
     path: /healthz
@@ -368,7 +417,7 @@ livenessProbe:
 
 readinessProbe:
   httpGet:
-    path: /healthz
+    path: /readyz
     port: http
   initialDelaySeconds: 5
   periodSeconds: 10
@@ -383,11 +432,31 @@ startupProbe:
   periodSeconds: 5
 
 # MailHook handles IMAP/HTTP gracefully on SIGTERM; give in-flight scans time.
-terminationGracePeriodSeconds: 30
+# The preStop sleep lets the Service endpoint removal propagate before the
+# process starts shutting down, avoiding a burst of 502s.
+terminationGracePeriodSeconds: 60
+preStop:
+  sleepSeconds: 5
 
 nodeSelector: {}
 tolerations: []
+# Preferred pod anti-affinity keeps replicas on different nodes. With a
+# ReadWriteOnce /data volume and more than one replica that can prevent the
+# second pod from mounting the volume, so multi-replica deployments should use
+# ReadWriteMany (or S3 plus a per-pod /data). Override with your own affinity.
 affinity: {}
+podAntiAffinity:
+  enabled: true
+  topologyKey: kubernetes.io/hostname
+
+# Protect MailHook pods from voluntary disruptions like node drains.
+# maxUnavailable: 1 still lets an operator evict one pod deliberately; with two
+# replicas the other one keeps serving. Switch to minAvailable when you want to
+# keep a quorum running during drains.
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+
 priorityClassName: ""
 
 # ─── BACKUP ────────────────────────────────────────────────────────────────

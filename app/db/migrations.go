@@ -47,6 +47,10 @@ var migrations = []versionedMigration{
 	{26, "add SCIM provisioning tokens, groups and user identity indexes", migrateV26SCIM},
 	{27, "add users.locale for per-user UI language preference", nil},
 	{28, "add end-user self-service action tokens and release requests", nil},
+	{29, "add cluster_leases for leader election and singleton work", migrateV29ClusterLeases},
+	{30, "add work_leases for fenced account, connector and mailbox ownership", migrateV30WorkLeases},
+	{31, "add sse_events for cross-replica dashboard delivery", nil},
+	{32, "add auth_flows and rate_limit_buckets for replica-safe ceremonies and login throttling", nil},
 }
 
 // migrateV10EnterpriseSuite revokes pre-enterprise sessions. AutoMigrate runs
@@ -393,6 +397,34 @@ func migrateV26SCIM(tx *gorm.DB) error {
 	return nil
 }
 
+// migrateV29ClusterLeases creates the small lease table behind leader
+// election. It is not a GORM model: only leader.go touches it, and its epoch is
+// bumped with a single UPDATE ... RETURNING under the advisory lock. The other
+// singleton-work tables (maintenance_runs, key_rotation_state) are created by
+// AutoMigrate from their models. Idempotent: CREATE TABLE IF NOT EXISTS.
+func migrateV29ClusterLeases(tx *gorm.DB) error {
+	if err := tx.Exec(`CREATE TABLE IF NOT EXISTS cluster_leases (
+		"key" TEXT PRIMARY KEY,
+		epoch BIGINT NOT NULL DEFAULT 0,
+		holder TEXT NOT NULL DEFAULT '',
+		expires_at TIMESTAMP
+	)`).Error; err != nil {
+		return fmt.Errorf("create cluster_leases: %w", err)
+	}
+	return nil
+}
+
+// migrateV30WorkLeases records the work_leases table in the version history.
+// AutoMigrate creates it from the WorkLease model before versioned migrations
+// run, so this is idempotent and only guarantees the row exists (and the
+// expires_at/owner indexes) on databases created by an earlier binary.
+func migrateV30WorkLeases(tx *gorm.DB) error {
+	if err := tx.AutoMigrate(&WorkLease{}); err != nil {
+		return fmt.Errorf("create work_leases: %w", err)
+	}
+	return nil
+}
+
 // Migrate runs GORM AutoMigrate for all models (additive-only, safe on every startup),
 // then applies any versioned migrations that have not yet been recorded in SchemaVersion.
 // This replaces the standalone seedSchemaVersion call in main.go.
@@ -460,6 +492,13 @@ func (d *DB) Migrate() error {
 		&SCIMGroupMember{},
 		&UserActionToken{},
 		&ReleaseRequest{},
+		&EMLUpload{},
+		&MaintenanceRun{},
+		&KeyRotationState{},
+		&WorkLease{},
+		&SSEEvent{},
+		&AuthFlow{},
+		&RateLimitBucket{},
 	}
 	for _, m := range models {
 		if err := d.AutoMigrate(m); err != nil {

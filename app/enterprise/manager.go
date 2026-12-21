@@ -46,6 +46,9 @@ type Manager struct {
 	reconcileMu sync.Mutex
 	wg          sync.WaitGroup
 	runtimes    map[uint]*runtime
+	// owner is this replica's fenced work-lease identity for subscription
+	// renewal and mailbox sync.
+	owner string
 }
 
 type runtime struct {
@@ -66,8 +69,41 @@ func NewManager(gdb *db.DB, log *slog.Logger, cfg ManagerConfig) *Manager {
 	if cfg.SyncInterval <= 0 {
 		cfg.SyncInterval = time.Minute
 	}
-	return &Manager{gdb: gdb, log: log, cfg: cfg, wake: make(chan struct{}, 1), control: make(chan struct{}, 1), runtimes: map[uint]*runtime{}}
+	return &Manager{gdb: gdb, log: log, cfg: cfg, wake: make(chan struct{}, 1), control: make(chan struct{}, 1), runtimes: map[uint]*runtime{}, owner: db.WorkLeaseOwner()}
 }
+
+// SetLeaseOwner overrides the replica identity used for work leases (tests
+// simulate two replicas with distinct owners).
+func (m *Manager) SetLeaseOwner(owner string) {
+	if owner != "" {
+		m.owner = owner
+	}
+}
+
+// subscriptionLease guards the provider subscription rows of one connector:
+// creating, renewing and expiring them must not race between replicas.
+func subscriptionLease(connectorID uint) string {
+	return fmt.Sprintf("connector:%d:subs", connectorID)
+}
+
+// mailboxLease guards the sync of one managed mailbox: only its owner may
+// advance the mailbox's cursor.
+func mailboxLease(connectorID, mailboxID uint) string {
+	return fmt.Sprintf("connector:%d:mailbox:%d", connectorID, mailboxID)
+}
+
+// ErrMailboxBusy means another replica owns the mailbox sync lease; the caller
+// leaves the work for the owner instead of duplicating it.
+var errMailboxBusy = errors.New("mailbox sync is owned by another replica")
+
+// errCursorLost means the sync cursor moved underneath this worker (another
+// replica took over); the current page is aborted and reloaded next cycle.
+var errCursorLost = errors.New("mailbox sync cursor ownership lost")
+
+// errSubscriptionLost means the subscription row changed underneath this
+// worker (renewal race); reconciliation retries from fresh state.
+var errSubscriptionLost = errors.New("provider subscription ownership lost")
+
 func (m *Manager) Wake() {
 	select {
 	case m.wake <- struct{}{}:
@@ -193,7 +229,10 @@ func (m *Manager) startConnector(ctx context.Context, row *db.Connector) error {
 	if len(mailboxes) == 0 {
 		return errors.New("connector has no enabled managed mailboxes")
 	}
-	state, err := randomState()
+	// ClientState is stable per connector: reuse whatever an earlier runtime
+	// persisted with its subscriptions instead of regenerating it on every
+	// start, which would invalidate the provider's stored webhook secret.
+	state, err := connectorClientState(m.gdb, row.ID)
 	if err != nil {
 		return err
 	}
@@ -333,6 +372,16 @@ func (m *Manager) prepareMailbox(ctx context.Context, rt *runtime, mailbox *db.M
 func (m *Manager) ensureSubscription(ctx context.Context, rt *runtime, mailbox *db.ManagedMailbox, forceRenew bool) error {
 	rt.subscriptionMu.Lock()
 	defer rt.subscriptionMu.Unlock()
+	// One replica at a time owns a connector's subscription rows, so a
+	// renewal cannot be duplicated or race its own expiry handling.
+	lease, ok, err := m.gdb.AcquireWorkLease(ctx, subscriptionLease(rt.connector.ID), m.owner, db.WorkLeaseTTL)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return nil // another replica renews this round
+	}
+	defer lease.Release() //nolint:errcheck
 	switch rt.connector.Provider {
 	case connectors.ProviderMicrosoft365:
 		return m.ensureMicrosoftSubscription(ctx, rt, mailbox, forceRenew)
@@ -341,6 +390,18 @@ func (m *Manager) ensureSubscription(ctx context.Context, rt *runtime, mailbox *
 	default:
 		return nil
 	}
+}
+
+// connectorClientState returns the webhook client state persisted with an
+// earlier subscription, or a fresh random one when the connector has none yet.
+// The value is persisted by the first subscription created, so every later
+// runtime (and every provider subscription it creates) reuses it.
+func connectorClientState(gdb *db.DB, connectorID uint) (string, error) {
+	state, err := gdb.ConnectorClientState(connectorID)
+	if err != nil || state != "" {
+		return state, err
+	}
+	return randomState()
 }
 
 func (m *Manager) ensureMicrosoftSubscription(ctx context.Context, rt *runtime, mailbox *db.ManagedMailbox, forceRenew bool) error {
@@ -360,14 +421,20 @@ func (m *Manager) ensureMicrosoftSubscription(ctx context.Context, rt *runtime, 
 			if e != nil {
 				return fmt.Errorf("renew graph subscription: %w", e)
 			}
-			existing.ExpiresAt = renewed.ExpirationDateTime
-			existing.Resource = firstNonEmpty(renewed.Resource, existing.Resource)
-			existing.LastRenewedAt = &now
-			return m.gdb.SaveProviderSubscription(&existing)
+			// CAS on external_id+active: if another replica removed or
+			// replaced the row meanwhile, this renewal must not claim success.
+			updated, e := m.gdb.RenewProviderSubscription(existing.ExternalID, renewed.ExpirationDateTime, firstNonEmpty(renewed.Resource, existing.Resource), now)
+			if e != nil {
+				return fmt.Errorf("persist graph renewal: %w", e)
+			}
+			if !updated {
+				return errSubscriptionLost
+			}
+			return nil
 		}
-		_ = m.gdb.Write(func(tx *gorm.DB) error {
-			return tx.Model(&existing).Updates(map[string]any{"status": "expired", "updated_at": now}).Error
-		})
+		if _, e := m.gdb.UpdateProviderSubscriptionStatus(existing.ExternalID, "active", "expired"); e != nil {
+			return e
+		}
 	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 		return err
 	}
@@ -378,6 +445,8 @@ func (m *Manager) ensureMicrosoftSubscription(ctx context.Context, rt *runtime, 
 	if sub.ID == "" || sub.ExpirationDateTime.IsZero() {
 		return errors.New("graph subscription response is incomplete")
 	}
+	// Store the state the client actually sent: webhook validation compares it
+	// with the notification, so the row must never disagree with the provider.
 	return m.gdb.SaveProviderSubscription(&db.ProviderSubscription{ConnectorID: rt.connector.ID, MailboxID: mailbox.ID, ExternalID: sub.ID, Resource: sub.Resource, ClientState: db.EncryptedString(rt.clientState), ExpiresAt: sub.ExpirationDateTime, Status: "active", LastRenewedAt: &now})
 }
 
@@ -398,13 +467,20 @@ func (m *Manager) ensureGoogleWatch(ctx context.Context, rt *runtime, mailbox *d
 	if e != nil {
 		return fmt.Errorf("renew gmail watch: %w", e)
 	}
+	if err == nil {
+		// CAS on external_id+active: a concurrent removal must not be
+		// overwritten by this renewal.
+		updated, e := m.gdb.RenewProviderSubscription(existing.ExternalID, watch.Expiry(), "", now)
+		if e != nil {
+			return e
+		}
+		if !updated {
+			return errSubscriptionLost
+		}
+		return nil
+	}
 	externalID := fmt.Sprintf("gmail:%d:%s", rt.connector.ID, strings.ToLower(mailbox.Address))
 	row := db.ProviderSubscription{ConnectorID: rt.connector.ID, MailboxID: mailbox.ID, ExternalID: externalID, Resource: mailbox.Address, ExpiresAt: watch.Expiry(), Status: "active", LastRenewedAt: &now}
-	if err == nil {
-		row.ID = existing.ID
-		row.CreatedAt = existing.CreatedAt
-		row.ClientState = existing.ClientState
-	}
 	if saveErr := m.gdb.SaveProviderSubscription(&row); saveErr != nil {
 		return saveErr
 	}
@@ -463,11 +539,19 @@ func (m *Manager) eventLoop(ctx context.Context) {
 			continue
 		}
 		for i := range events {
-			if err := m.handleEvent(ctx, &events[i]); err != nil {
-				_ = m.gdb.FailIngestionEvent(events[i].ID, events[i].Attempts, err)
-				continue
+			handleErr := m.handleEvent(ctx, &events[i])
+			switch {
+			case handleErr == nil:
+				// Fenced on the claim identity: a stale worker whose lease was
+				// reclaimed gets ErrIngestionLeaseLost instead of overwriting.
+				_ = m.gdb.CompleteIngestionEvent(events[i].ID, events[i].UpdatedAt)
+			case errors.Is(handleErr, errMailboxBusy):
+				// Another replica owns the mailbox: hand the event back without
+				// consuming an attempt so the owner processes it.
+				_ = m.gdb.ReleaseIngestionEvent(events[i].ID, events[i].UpdatedAt)
+			default:
+				_ = m.gdb.FailIngestionEvent(events[i].ID, events[i].Attempts, events[i].UpdatedAt, handleErr)
 			}
-			_ = m.gdb.CompleteIngestionEvent(events[i].ID)
 		}
 	}
 }
@@ -492,9 +576,9 @@ func (m *Manager) handleEvent(ctx context.Context, event *db.IngestionEvent) err
 		switch strings.TrimPrefix(event.EventType, "lifecycle:") {
 		case "subscriptionRemoved":
 			if notification.SubscriptionID != "" {
-				_ = m.gdb.Write(func(tx *gorm.DB) error {
-					return tx.Model(&db.ProviderSubscription{}).Where("external_id = ?", notification.SubscriptionID).Updates(map[string]any{"status": "removed", "updated_at": time.Now()}).Error
-				})
+				// CAS on active: a renewal that already moved the row must not
+				// be marked removed by a stale lifecycle notification.
+				_, _ = m.gdb.UpdateProviderSubscriptionStatus(notification.SubscriptionID, "active", "removed")
 			}
 		case "reauthorizationRequired":
 			forceRenew = true
@@ -520,6 +604,9 @@ func (m *Manager) syncRuntime(ctx context.Context, rt *runtime) {
 	var syncErrors []error
 	for i := range rt.mailboxes {
 		if err := m.syncMailbox(ctx, rt, &rt.mailboxes[i]); err != nil {
+			if errors.Is(err, errMailboxBusy) {
+				continue // another replica owns this mailbox this round
+			}
 			m.log.Error("mailbox sync failed", "provider", rt.connector.Provider, "connector", rt.connector.Name, "mailbox", rt.mailboxes[i].Address, "err", err)
 			syncErrors = append(syncErrors, fmt.Errorf("%s: %w", rt.mailboxes[i].Address, err))
 		}
@@ -546,6 +633,9 @@ func (m *Manager) syncOneMailbox(ctx context.Context, rt *runtime, mailbox *db.M
 	rt.syncMu.Lock()
 	defer rt.syncMu.Unlock()
 	if err := m.syncMailbox(ctx, rt, mailbox); err != nil {
+		if errors.Is(err, errMailboxBusy) {
+			return err
+		}
 		_ = m.gdb.UpdateConnectorHealth(rt.connector.ID, db.ConnectorStatusDegraded, err.Error(), false, throttledUntil(rt.client))
 		return err
 	}
@@ -554,6 +644,16 @@ func (m *Manager) syncOneMailbox(ctx context.Context, rt *runtime, mailbox *db.M
 }
 
 func (m *Manager) syncMailbox(ctx context.Context, rt *runtime, mailbox *db.ManagedMailbox) error {
+	// Only the mailbox lease owner may read and advance this mailbox's cursor.
+	lease, ok, err := m.gdb.AcquireWorkLease(ctx, mailboxLease(rt.connector.ID, mailbox.ID), m.owner, db.WorkLeaseTTL)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errMailboxBusy
+	}
+	defer lease.Release() //nolint:errcheck
+
 	cursor, err := m.gdb.LoadSyncCursor(rt.connector.ID, mailbox.ID, "inbox")
 	if err != nil {
 		return err
@@ -561,13 +661,22 @@ func (m *Manager) syncMailbox(ctx context.Context, rt *runtime, mailbox *db.Mana
 	resetDone := false
 	cm := connectors.Mailbox{ID: mailbox.ID, OrganizationID: mailbox.OrganizationID, ConnectorID: mailbox.ConnectorID, ExternalID: mailbox.ExternalID, Address: mailbox.Address, DisplayName: mailbox.DisplayName, InboxFolderID: mailbox.InboxFolderID, QuarantineID: mailbox.QuarantineFolderID, SyncFrom: mailbox.SyncFrom}
 	for pageNo := 0; pageNo < 100; pageNo++ {
+		if !lease.IsHeld() {
+			return errMailboxBusy // lease lost mid-sync: another replica owns it
+		}
 		page, e := rt.client.Sync(ctx, cm, cursor)
 		if errors.Is(e, googleworkspace.ErrHistoryExpired) && !resetDone {
 			resetDone = true
-			cursor = ""
-			if saveErr := m.gdb.SaveSyncCursor(rt.connector.ID, mailbox.ID, "inbox", ""); saveErr != nil {
+			// CAS from the cursor we synced with: if another replica moved it,
+			// abort and reload instead of clobbering the newer position.
+			swapped, saveErr := m.gdb.CompareAndSwapSyncCursor(rt.connector.ID, mailbox.ID, "inbox", cursor, "")
+			if saveErr != nil {
 				return saveErr
 			}
+			if !swapped {
+				return fmt.Errorf("%w: history reset", errCursorLost)
+			}
+			cursor = ""
 			continue
 		}
 		if e != nil {
@@ -601,8 +710,16 @@ func (m *Manager) syncMailbox(ctx context.Context, rt *runtime, mailbox *db.Mana
 			}
 		}
 		if page.NextCursor != "" {
-			if e := m.gdb.SaveSyncCursor(rt.connector.ID, mailbox.ID, "inbox", page.NextCursor); e != nil {
+			// Optimistic CAS on the previous cursor value: 0 rows means
+			// another replica owns the mailbox now, so abort this page and
+			// reload from the stored cursor next cycle (receipts dedup any
+			// message reprocessed in between).
+			swapped, e := m.gdb.CompareAndSwapSyncCursor(rt.connector.ID, mailbox.ID, "inbox", cursor, page.NextCursor)
+			if e != nil {
 				return e
+			}
+			if !swapped {
+				return fmt.Errorf("%w: page %d", errCursorLost, pageNo)
 			}
 			cursor = page.NextCursor
 		}

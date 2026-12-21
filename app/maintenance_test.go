@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"os"
@@ -47,7 +48,7 @@ func newMaintenanceFixture(t *testing.T) (*config.Config, *db.DB, *storage.Store
 // sweep consider it eligible for deletion.
 func writeOldEML(t *testing.T, store *storage.Store, dir, key string) string {
 	t.Helper()
-	rel, err := store.WriteKey("acct", "<"+key+"@example.com>", "acct:INBOX:"+key, []byte("raw "+key))
+	rel, err := store.WriteKey(context.Background(), "acct", "<"+key+"@example.com>", "acct:INBOX:"+key, []byte("raw "+key))
 	if err != nil {
 		t.Fatalf("write eml %s: %v", key, err)
 	}
@@ -79,7 +80,7 @@ func TestDirSizeCacheReusesWalkWithinTTL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("storage.New: %v", err)
 	}
-	if _, err := store.WriteKey("acct", "<1@example.com>", "k1", []byte("1234")); err != nil {
+	if _, err := store.WriteKey(context.Background(), "acct", "<1@example.com>", "k1", []byte("1234")); err != nil {
 		t.Fatalf("write first eml: %v", err)
 	}
 
@@ -90,7 +91,7 @@ func TestDirSizeCacheReusesWalkWithinTTL(t *testing.T) {
 		t.Fatalf("first = (%d, %v), want (4, nil)", first, err)
 	}
 
-	if _, err := store.WriteKey("acct", "<2@example.com>", "k2", []byte("567890")); err != nil {
+	if _, err := store.WriteKey(context.Background(), "acct", "<2@example.com>", "k2", []byte("567890")); err != nil {
 		t.Fatalf("write second eml: %v", err)
 	}
 	cached, err := cache.get(store, now.Add(time.Second))
@@ -115,7 +116,7 @@ func TestRunDailyMaintenanceSkipsPurgeOnLookupError(t *testing.T) {
 		t.Fatalf("drop scans table: %v", err)
 	}
 
-	runDailyMaintenance(cfg, gdb, store, maintenanceTestLogger())
+	runDailyMaintenance(context.Background(), cfg, gdb, store, maintenanceTestLogger())
 
 	if !emlExists(t, dir, rel) {
 		t.Fatal("EML was deleted even though the protection-set lookup failed")
@@ -138,7 +139,7 @@ func TestRunDailyMaintenanceSkipsOrphanSweepWhenPathsMissing(t *testing.T) {
 		t.Fatalf("create scan: %v", err)
 	}
 
-	runDailyMaintenance(cfg, gdb, store, maintenanceTestLogger())
+	runDailyMaintenance(context.Background(), cfg, gdb, store, maintenanceTestLogger())
 
 	if !emlExists(t, dir, rel) {
 		t.Fatal("EML was deleted by the orphan sweep although scans exist with no loaded paths")
@@ -162,7 +163,7 @@ func TestRunDailyMaintenanceKeepsKnownEMLs(t *testing.T) {
 		t.Fatalf("create scan: %v", err)
 	}
 
-	runDailyMaintenance(cfg, gdb, store, maintenanceTestLogger())
+	runDailyMaintenance(context.Background(), cfg, gdb, store, maintenanceTestLogger())
 
 	if !emlExists(t, dir, known) {
 		t.Error("EML referenced by a scan was deleted")

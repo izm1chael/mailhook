@@ -120,6 +120,56 @@ func (d *DB) SaveSyncCursor(connectorID, mailboxID uint, scope, cursor string) e
 	})
 }
 
+// CompareAndSwapSyncCursor advances a mailbox cursor only while it still has
+// the expected value. It reports false when another replica already moved it:
+// the caller lost ownership of the mailbox and must abort the current page
+// and reload instead of overwriting the winner's cursor.
+//
+// The comparison happens on the decrypted value inside one transaction (the
+// row is locked with FOR UPDATE on Postgres, SQLite's write mutex serializes
+// writers), because EncryptedString ciphertext is salted and cannot be
+// compared in SQL.
+func (d *DB) CompareAndSwapSyncCursor(connectorID, mailboxID uint, scope, expected, next string) (bool, error) {
+	if connectorID == 0 || mailboxID == 0 || scope == "" {
+		return false, errors.New("sync cursor identity is incomplete")
+	}
+	swapped := false
+	err := d.Write(func(tx *gorm.DB) error {
+		var row SyncCursor
+		load := tx.Where("connector_id = ? AND mailbox_id = ? AND scope = ?", connectorID, mailboxID, scope)
+		if d.dialect.Name() == PostgresDriver {
+			load = load.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		err := load.First(&row).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			if expected != "" {
+				return nil // a cursor was expected: we are not the owner anymore
+			}
+			row = SyncCursor{ConnectorID: connectorID, MailboxID: mailboxID, Scope: scope, Cursor: EncryptedString(next), UpdatedAt: time.Now()}
+			res := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
+			if res.Error != nil {
+				return res.Error
+			}
+			swapped = res.RowsAffected == 1
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if string(row.Cursor) != expected {
+			return nil
+		}
+		res := tx.Model(&SyncCursor{}).Where("id = ? AND updated_at = ?", row.ID, row.UpdatedAt).
+			Updates(map[string]any{"cursor": EncryptedString(next), "updated_at": time.Now()})
+		if res.Error != nil {
+			return res.Error
+		}
+		swapped = res.RowsAffected == 1
+		return nil
+	})
+	return swapped, err
+}
+
 func (d *DB) LoadSyncCursor(connectorID, mailboxID uint, scope string) (string, error) {
 	var row SyncCursor
 	err := d.Where("connector_id = ? AND mailbox_id = ? AND scope = ?", connectorID, mailboxID, scope).First(&row).Error
@@ -142,6 +192,72 @@ func (d *DB) SaveProviderSubscription(s *ProviderSubscription) error {
 			DoUpdates: clause.AssignmentColumns([]string{"connector_id", "mailbox_id", "resource", "client_state", "expires_at", "status", "last_renewed_at", "updated_at"}),
 		}).Create(s).Error
 	})
+}
+
+// ConnectorClientState returns the webhook client state already persisted for
+// a connector, or "" when no subscription was ever stored. It keeps the state
+// stable across restarts: regenerating it per runtime would invalidate every
+// subscription created by an earlier process.
+func (d *DB) ConnectorClientState(connectorID uint) (string, error) {
+	if connectorID == 0 {
+		return "", nil
+	}
+	var row ProviderSubscription
+	err := d.Where("connector_id = ? AND client_state <> ''", connectorID).Order("id ASC").First(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return string(row.ClientState), nil
+}
+
+// RenewProviderSubscription updates an active subscription identified by its
+// external id. It reports false when the row is no longer active (another
+// replica renewed it into a different state or the provider removed it): the
+// caller lost the renewal race and must not assume its work was applied.
+func (d *DB) RenewProviderSubscription(externalID string, expiresAt time.Time, resource string, renewedAt time.Time) (bool, error) {
+	if externalID == "" {
+		return false, errors.New("provider subscription external id is required")
+	}
+	updated := false
+	err := d.Write(func(tx *gorm.DB) error {
+		updates := map[string]any{"expires_at": expiresAt, "last_renewed_at": renewedAt, "updated_at": time.Now()}
+		if resource != "" {
+			updates["resource"] = resource
+		}
+		res := tx.Model(&ProviderSubscription{}).
+			Where("external_id = ? AND status = ?", externalID, "active").
+			Updates(updates)
+		if res.Error != nil {
+			return res.Error
+		}
+		updated = res.RowsAffected == 1
+		return nil
+	})
+	return updated, err
+}
+
+// UpdateProviderSubscriptionStatus moves one subscription between states only
+// while it still has the expected status, so a concurrent renewal is never
+// overwritten. It reports whether this caller performed the transition.
+func (d *DB) UpdateProviderSubscriptionStatus(externalID, from, to string) (bool, error) {
+	if externalID == "" || to == "" {
+		return false, errors.New("provider subscription identity is incomplete")
+	}
+	updated := false
+	err := d.Write(func(tx *gorm.DB) error {
+		res := tx.Model(&ProviderSubscription{}).
+			Where("external_id = ? AND status = ?", externalID, from).
+			Updates(map[string]any{"status": to, "updated_at": time.Now()})
+		if res.Error != nil {
+			return res.Error
+		}
+		updated = res.RowsAffected == 1
+		return nil
+	})
+	return updated, err
 }
 
 func (d *DB) EnqueueIngestionEvent(event *IngestionEvent) (bool, error) {
@@ -178,7 +294,9 @@ func (d *DB) ClaimIngestionEvents(limit int) ([]IngestionEvent, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	now := time.Now()
+	// Microsecond precision is the finest both backends keep: the claim
+	// timestamp is the fence later completion/failure compares against.
+	now := time.Now().UTC().Truncate(time.Microsecond)
 	leaseCutoff := now.Add(-ingestionProcessingLease)
 	var events []IngestionEvent
 	err := d.Write(func(tx *gorm.DB) error {
@@ -205,20 +323,40 @@ func (d *DB) ClaimIngestionEvents(limit int) ([]IngestionEvent, error) {
 		for i := range events {
 			events[i].Status = EventStatusProcessing
 			events[i].Attempts++
+			events[i].UpdatedAt = now
 		}
 		return nil
 	})
 	return events, err
 }
 
-func (d *DB) CompleteIngestionEvent(id uint) error {
+// ErrIngestionLeaseLost means the claimed ingestion event was taken over (its
+// processing lease expired and another worker reclaimed it) or released. The
+// loser must not touch the event's outcome.
+var ErrIngestionLeaseLost = errors.New("ingestion event lease lost")
+
+// CompleteIngestionEvent marks a claimed event completed, fenced on the claim
+// identity (processing + claimedAt). A stale worker whose lease was reclaimed
+// gets ErrIngestionLeaseLost instead of overwriting the new owner's outcome.
+func (d *DB) CompleteIngestionEvent(id uint, claimedAt time.Time) error {
 	now := time.Now()
 	return d.Write(func(tx *gorm.DB) error {
-		return tx.Model(&IngestionEvent{}).Where("id = ?", id).Updates(map[string]any{"status": EventStatusCompleted, "completed_at": now, "last_error": "", "updated_at": now}).Error
+		res := tx.Model(&IngestionEvent{}).
+			Where("id = ? AND status = ? AND updated_at = ?", id, EventStatusProcessing, claimedAt).
+			Updates(map[string]any{"status": EventStatusCompleted, "completed_at": now, "last_error": "", "updated_at": now})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return ErrIngestionLeaseLost
+		}
+		return nil
 	})
 }
 
-func (d *DB) FailIngestionEvent(id uint, attempts int, cause error) error {
+// FailIngestionEvent records a failure for a claimed event, fenced on the
+// claim identity exactly like CompleteIngestionEvent.
+func (d *DB) FailIngestionEvent(id uint, attempts int, claimedAt time.Time, cause error) error {
 	if cause == nil {
 		cause = errors.New("unknown ingestion failure")
 	}
@@ -238,10 +376,48 @@ func (d *DB) FailIngestionEvent(id uint, attempts int, cause error) error {
 		updates["next_attempt_at"] = now.Add(delay)
 	}
 	return d.Write(func(tx *gorm.DB) error {
-		return tx.Model(&IngestionEvent{}).Where("id = ?", id).Updates(updates).Error
+		res := tx.Model(&IngestionEvent{}).
+			Where("id = ? AND status = ? AND updated_at = ?", id, EventStatusProcessing, claimedAt).
+			Updates(updates)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return ErrIngestionLeaseLost
+		}
+		return nil
 	})
 }
 
+// ReleaseIngestionEvent returns a claimed event to pending without consuming
+// an attempt. A replica that claimed an event but does not own the mailbox
+// work lease calls it so the owner can process the event instead of waiting
+// for the processing lease to expire.
+func (d *DB) ReleaseIngestionEvent(id uint, claimedAt time.Time) error {
+	now := time.Now()
+	return d.Write(func(tx *gorm.DB) error {
+		res := tx.Model(&IngestionEvent{}).
+			Where("id = ? AND status = ? AND updated_at = ?", id, EventStatusProcessing, claimedAt).
+			Updates(map[string]any{
+				"status":     EventStatusPending,
+				"attempts":   gorm.Expr("CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END"),
+				"updated_at": now,
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return ErrIngestionLeaseLost
+		}
+		return nil
+	})
+}
+
+// ReserveMessageReceipt claims one provider message for ingestion. The insert
+// is ON CONFLICT DO NOTHING: a conflict means another worker reserved it and
+// the answer is "not reserved", never an error. Only a failed receipt, or a
+// processing one whose 15 minute lease expired, may be retried, and that retry
+// is itself a conditional update so exactly one contender wins.
 func (d *DB) ReserveMessageReceipt(connectorID, mailboxID uint, providerMessageID, internetMessageID string) (bool, error) {
 	if connectorID == 0 || mailboxID == 0 || providerMessageID == "" {
 		return false, errors.New("message receipt identity is incomplete")
@@ -249,27 +425,24 @@ func (d *DB) ReserveMessageReceipt(connectorID, mailboxID uint, providerMessageI
 	reserved := false
 	now := time.Now()
 	err := d.Write(func(tx *gorm.DB) error {
-		var row MessageReceipt
-		err := tx.Where("connector_id = ? AND mailbox_id = ? AND provider_message_id = ?", connectorID, mailboxID, providerMessageID).First(&row).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			row = MessageReceipt{ConnectorID: connectorID, MailboxID: mailboxID, ProviderMessageID: providerMessageID, InternetMessageID: internetMessageID, Status: "processing", Attempts: 1, FirstSeenAt: now, LastSeenAt: now}
-			if err := tx.Create(&row).Error; err != nil {
-				return err
-			}
+		row := MessageReceipt{ConnectorID: connectorID, MailboxID: mailboxID, ProviderMessageID: providerMessageID, InternetMessageID: internetMessageID, Status: "processing", Attempts: 1, FirstSeenAt: now, LastSeenAt: now}
+		res := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 1 {
 			reserved = true
 			return nil
 		}
-		if err != nil {
-			return err
+		retry := tx.Model(&MessageReceipt{}).
+			Where("connector_id = ? AND mailbox_id = ? AND provider_message_id = ?", connectorID, mailboxID, providerMessageID).
+			Where("status = ? OR (status = ? AND last_seen_at < ?)", "failed", "processing", now.Add(-15*time.Minute)).
+			Updates(map[string]any{"status": "processing", "attempts": gorm.Expr("attempts + 1"), "internet_message_id": internetMessageID, "last_seen_at": now, "last_error": ""})
+		if retry.Error != nil {
+			return retry.Error
 		}
-		if row.Status == "completed" {
-			return nil
-		}
-		if row.Status == "processing" && now.Sub(row.LastSeenAt) < 15*time.Minute {
-			return nil
-		}
-		reserved = true
-		return tx.Model(&row).Updates(map[string]any{"status": "processing", "attempts": gorm.Expr("attempts + 1"), "internet_message_id": internetMessageID, "last_seen_at": now, "last_error": ""}).Error
+		reserved = retry.RowsAffected == 1
+		return nil
 	})
 	return reserved, err
 }

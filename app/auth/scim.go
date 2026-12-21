@@ -139,13 +139,18 @@ type SCIMTokenAuth struct {
 
 // NewSCIMTokenAuth creates an authenticator backed by gdb with its own failure
 // limiter (the login limiter is never shared, so a SCIM brute force cannot lock
-// operators out of the UI).
+// operators out of the UI). The limiter uses the shared database when one is
+// attached, so the budget is not multiplied by the replica count.
 func NewSCIMTokenAuth(gdb *db.DB) *SCIMTokenAuth {
+	failLimiter := NewLoginRateLimiter()
+	if gdb != nil {
+		failLimiter.AttachDB(gdb)
+	}
 	return &SCIMTokenAuth{
 		gdb:         gdb,
 		lastUsed:    make(map[uint]time.Time),
 		buckets:     make(map[uint]*rate.Limiter),
-		failLimiter: NewLoginRateLimiter(),
+		failLimiter: failLimiter,
 		tokenLimit:  defaultSCIMTokenRate,
 		tokenBurst:  defaultSCIMTokenBurst,
 	}

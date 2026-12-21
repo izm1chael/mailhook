@@ -91,7 +91,7 @@ type EmailProcessor interface {
 // ActionsHandler handles all state-changing operations on scan records.
 type ActionsHandler struct {
 	gdb      *db.DB
-	store    *storage.Store
+	store    storage.EMLStore
 	registry *AccountRegistry
 	rspamd   RspamdLearner
 	log      *slog.Logger
@@ -100,7 +100,7 @@ type ActionsHandler struct {
 // NewActionsHandler creates an ActionsHandler.
 func NewActionsHandler(
 	gdb *db.DB,
-	store *storage.Store,
+	store storage.EMLStore,
 	registry *AccountRegistry,
 	rspamd RspamdLearner,
 	log *slog.Logger,
@@ -189,7 +189,7 @@ func (h *ActionsHandler) ReleaseAndLearn(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		// Best-effort learn — don't fail the release if Rspamd is down
-		if raw, err := h.store.Read(scan.EMLPath); err == nil {
+		if raw, err := h.store.Read(r.Context(), scan.EMLPath); err == nil {
 			if lerr := h.rspamd.LearnHam(r.Context(), raw); lerr != nil {
 				h.log.Warn("learn ham failed", "scan_id", scan.ID, "err", lerr)
 			}
@@ -270,9 +270,9 @@ func (h *ActionsHandler) LearnSpam(w http.ResponseWriter, r *http.Request) {
 			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "no EML stored"})
 			return
 		}
-		raw, err := h.store.Read(scan.EMLPath)
+		raw, err := h.store.Read(r.Context(), scan.EMLPath)
 		if err != nil {
-			respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "read EML failed"})
+			h.respondEMLError(w, err, "read EML failed")
 			return
 		}
 		if err := h.rspamd.LearnSpam(r.Context(), raw); err != nil {
@@ -307,9 +307,9 @@ func (h *ActionsHandler) Rescan(w http.ResponseWriter, r *http.Request) {
 			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "no pipeline for account"})
 			return
 		}
-		raw, err := h.store.Read(scan.EMLPath)
+		raw, err := h.store.Read(r.Context(), scan.EMLPath)
 		if err != nil {
-			respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "read EML failed"})
+			h.respondEMLError(w, err, "read EML failed")
 			return
 		}
 		if err := h.gdb.AppendAudit(&db.AuditLog{
@@ -500,7 +500,7 @@ func (h *ActionsHandler) BulkAction(w http.ResponseWriter, r *http.Request) {
 						results <- result{id, fmt.Errorf("no EML stored")}
 						continue
 					}
-					raw, err := h.store.Read(scan.EMLPath)
+					raw, err := h.store.Read(r.Context(), scan.EMLPath)
 					if err != nil {
 						results <- result{id, err}
 						continue
@@ -558,6 +558,17 @@ func (h *ActionsHandler) BulkAction(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	respondJSON(w, http.StatusOK, map[string]interface{}{"succeeded": succeeded, "failed": failed, "errors": errs})
+}
+
+// respondEMLError returns 503 with Retry-After when the EML backend is down so
+// callers retry instead of assuming the message is missing.
+func (h *ActionsHandler) respondEMLError(w http.ResponseWriter, err error, fallback string) {
+	if errors.Is(err, storage.ErrUnavailable) {
+		w.Header().Set("Retry-After", "30")
+		respondJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "EML storage temporarily unavailable"})
+		return
+	}
+	respondJSON(w, http.StatusInternalServerError, map[string]string{"error": fallback})
 }
 
 // actorFromRequest extracts the authenticated username from the request context.

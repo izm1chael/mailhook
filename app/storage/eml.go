@@ -1,228 +1,316 @@
 package storage
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"log/slog"
-	"os"
-	"path/filepath"
-	"strings"
+	"path"
 	"time"
 
 	"github.com/izm1chael/mailhook/util"
 )
 
-// Store manages raw EML files on disk under a date-partitioned directory tree.
+// EMLStore is the raw-message store used by the pipeline, web handlers and
+// maintenance jobs. Keys are opaque, slash-separated strings as returned by
+// WriteKey ("emls/YYYY/MM/DD/<sha256>.eml"); they are identical for the local
+// filesystem and S3 backends, so a migration never rewrites the database.
+type EMLStore interface {
+	WriteKey(ctx context.Context, sourceName, messageID, dedupKey string, raw []byte) (string, error)
+	Read(ctx context.Context, key string) ([]byte, error)
+	Open(ctx context.Context, key string) (io.ReadCloser, error)
+	Delete(ctx context.Context, key string) error
+	Exists(ctx context.Context, key string) (bool, error)
+	Stat(ctx context.Context, key string) (ObjectInfo, error)
+	PurgeOlderThan(ctx context.Context, age time.Duration, protectedPaths map[string]struct{}) (int, error)
+	ReconcileOrphans(ctx context.Context, knownPaths map[string]struct{}) (int, error)
+	DirSize(ctx context.Context) (int64, error)
+}
+
+// Store is the EML store: it keeps the historical date-partitioned key scheme
+// and persistence rules on top of an ObjectStore. When a spool and upload queue
+// are configured (S3 backend), a failed object write is durably spooled instead
+// of losing the message; a background worker uploads it when the backend
+// recovers.
 type Store struct {
-	dataDir string
-	root    string // resolved dataDir/emls, used to contain symlinked subdirectories
+	objects ObjectStore
 	log     *slog.Logger
+	spool   *Spool
+	queue   UploadQueue
+
+	uploadInterval    time.Duration
+	uploadBackoff     time.Duration
+	uploadMaxAttempts int
 }
 
-// New creates a Store rooted at dataDir/emls. The directory is created if absent.
+// Option configures an EML store.
+type Option func(*Store)
+
+// WithSpool enables degraded-mode spooling of failed uploads.
+func WithSpool(spool *Spool) Option {
+	return func(s *Store) { s.spool = spool }
+}
+
+// WithUploadQueue enables the durable upload queue drained by RunUploadWorker.
+func WithUploadQueue(queue UploadQueue) Option {
+	return func(s *Store) { s.queue = queue }
+}
+
+// WithUploadTuning overrides the worker interval/backoff/attempt limit. It is
+// mainly for tests; the production defaults are one minute, 15s and 10 tries.
+func WithUploadTuning(interval, backoff time.Duration, maxAttempts int) Option {
+	return func(s *Store) {
+		if interval > 0 {
+			s.uploadInterval = interval
+		}
+		if backoff > 0 {
+			s.uploadBackoff = backoff
+		}
+		if maxAttempts > 0 {
+			s.uploadMaxAttempts = maxAttempts
+		}
+	}
+}
+
+// New creates a filesystem-backed EML store rooted at dataDir/emls.
 func New(dataDir string, log *slog.Logger) (*Store, error) {
-	root := filepath.Join(dataDir, "emls")
-	if err := os.MkdirAll(root, 0o750); err != nil {
-		return nil, fmt.Errorf("create eml store dir: %w", err)
-	}
-	resolvedRoot, err := filepath.EvalSymlinks(root)
+	objects, err := NewFSObjectStore(dataDir, log)
 	if err != nil {
-		return nil, fmt.Errorf("resolve eml store dir: %w", err)
+		return nil, err
 	}
-	return &Store{dataDir: dataDir, root: resolvedRoot, log: log}, nil
+	return NewEMLStore(objects, log), nil
 }
 
-// Write persists raw EML bytes using legacy IMAP identity.
-func (s *Store) Write(accountName, messageID string, uid uint32, raw []byte) (string, error) {
-	return s.WriteKey(accountName, messageID, fmt.Sprintf("%s:%d", accountName, uid), raw)
+// NewEMLStore wraps an ObjectStore with the EML key scheme and retention
+// helpers.
+func NewEMLStore(objects ObjectStore, log *slog.Logger, opts ...Option) *Store {
+	s := &Store{
+		objects:           objects,
+		log:               log,
+		uploadInterval:    time.Minute,
+		uploadBackoff:     15 * time.Second,
+		uploadMaxAttempts: 10,
+	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
 }
+
+// Backend returns a short name for the object backend ("local" or "s3") for
+// health output.
+func (s *Store) Backend() string {
+	if _, ok := s.objects.(*S3ObjectStore); ok {
+		return "s3"
+	}
+	return "local"
+}
+
+// Objects exposes the underlying object store (used by the migration command
+// and health probe).
+func (s *Store) Objects() ObjectStore { return s.objects }
 
 // WriteKey persists raw EML bytes using a provider-neutral dedup key.
-// Path scheme: emls/YYYY/MM/DD/<sha256-of-source:messageID:dedupKey>.eml.
-func (s *Store) WriteKey(sourceName, messageID, dedupKey string, raw []byte) (string, error) {
-	now := time.Now()
-	dir := filepath.Join(s.dataDir, "emls",
-		now.Format("2006"), now.Format("01"), now.Format("02"))
-
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return "", fmt.Errorf("create date dir: %w", err)
+// Key scheme: emls/YYYY/MM/DD/<sha256-of-source:messageID:dedupKey>.eml.
+//
+// The key is identity addressed: the same message always maps to the same key,
+// so an existing object is never overwritten. Content addressing (hash of the
+// raw bytes) is a documented phase 2 migration.
+func (s *Store) WriteKey(ctx context.Context, sourceName, messageID, dedupKey string, raw []byte) (string, error) {
+	key := EMLKey(sourceName, messageID, dedupKey, time.Now())
+	err := s.objects.Put(ctx, key, bytes.NewReader(raw), int64(len(raw)), PutOptions{
+		ContentType: "message/rfc822",
+		IfAbsent:    true,
+	})
+	if err == nil {
+		return key, nil
 	}
-
-	filename := util.SHA256Hex([]byte(fmt.Sprintf("%s:%s:%s", sourceName, messageID, dedupKey))) + ".eml"
-	relPath := filepath.Join("emls", now.Format("2006"), now.Format("01"), now.Format("02"), filename)
-
-	// Re-validate after MkdirAll: a symlinked date directory must not redirect
-	// writes outside the store.
-	absPath, err := s.safeAbs(relPath)
-	if err != nil {
-		return "", err
-	}
-
-	// O_EXCL keeps an existing EML immutable (same identity ⇒ same path); the
-	// explicit Sync makes the write durable before the DB references it.
-	f, err := os.OpenFile(absPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		if errors.Is(err, fs.ErrExist) {
-			return relPath, nil
+	// Degraded mode: keep the message durable on local disk and let the upload
+	// worker retry the object write. Reads fall back to the spool meanwhile.
+	if s.spool != nil && s.queue != nil {
+		if spoolErr := s.spool.Write(key, raw); spoolErr != nil {
+			return "", fmt.Errorf("eml write failed (%v) and spooling failed: %w", err, spoolErr)
 		}
-		return "", fmt.Errorf("write eml: %w", err)
+		if queueErr := s.queue.Enqueue(ctx, key); queueErr != nil {
+			return "", fmt.Errorf("eml write failed (%v) and queueing failed: %w", err, queueErr)
+		}
+		s.metricUpload("spooled")
+		if s.log != nil {
+			s.log.Debug("eml write degraded; spooled for upload", "key", key, "err", err)
+		}
+		return key, nil
 	}
-	if _, err := f.Write(raw); err != nil {
-		f.Close()
-		return "", fmt.Errorf("write eml: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return "", fmt.Errorf("sync eml: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return "", fmt.Errorf("close eml: %w", err)
-	}
-	return relPath, nil
+	return "", err
+}
+
+// EMLKey returns the stable object key for one message identity.
+func EMLKey(sourceName, messageID, dedupKey string, now time.Time) string {
+	filename := util.SHA256Hex([]byte(fmt.Sprintf("%s:%s:%s", sourceName, messageID, dedupKey))) + ".eml"
+	return path.Join("emls", now.Format("2006"), now.Format("01"), now.Format("02"), filename)
 }
 
 // Read returns the raw EML bytes for the stored message.
-func (s *Store) Read(relPath string) ([]byte, error) {
-	absPath, err := s.safeAbs(relPath)
+func (s *Store) Read(ctx context.Context, key string) ([]byte, error) {
+	rc, err := s.Open(ctx, key)
 	if err != nil {
 		return nil, err
 	}
-	return os.ReadFile(absPath) // #nosec G304 -- absPath comes from safeAbs() which rejects traversal outside dataDir
+	defer rc.Close() //nolint:errcheck
+	return io.ReadAll(rc)
 }
 
-// Open returns the stored EML as a streaming reader. Backfill callers use it
-// so a large message is parsed incrementally instead of being loaded whole.
-// The caller must close the returned reader.
-func (s *Store) Open(relPath string) (io.ReadCloser, error) {
-	absPath, err := s.safeAbs(relPath)
-	if err != nil {
-		return nil, err
+// Open returns the stored EML as a streaming reader: object storage first,
+// then the degraded-mode spool. The caller must close the reader.
+func (s *Store) Open(ctx context.Context, key string) (io.ReadCloser, error) {
+	rc, err := s.objects.Get(ctx, key)
+	if err == nil {
+		return rc, nil
 	}
-	return os.Open(absPath) // #nosec G304 -- absPath comes from safeAbs() which rejects traversal outside dataDir
+	if s.spool != nil {
+		if rc, spoolErr := s.spool.Open(key); spoolErr == nil {
+			return rc, nil
+		}
+	}
+	return nil, err
 }
 
-// Delete removes the EML file at relPath.
-func (s *Store) Delete(relPath string) error {
-	absPath, err := s.safeAbs(relPath)
-	if err != nil {
+// Delete removes the EML and any pending spool copy.
+func (s *Store) Delete(ctx context.Context, key string) error {
+	err := s.objects.Delete(ctx, key)
+	if s.spool != nil {
+		if spoolErr := s.spool.Remove(key); spoolErr != nil && s.log != nil {
+			s.log.Warn("spool delete failed", "key", key, "err", spoolErr)
+		}
+	}
+	if s.queue != nil {
+		if qErr := s.queue.Complete(ctx, key); qErr != nil && s.log != nil {
+			s.log.Debug("upload queue cleanup failed", "key", key, "err", qErr)
+		}
+	}
+	if err != nil && !errors.Is(err, ErrObjectNotFound) {
 		return err
-	}
-	if err := os.Remove(absPath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("delete eml: %w", err)
 	}
 	return nil
 }
 
-// PurgeOlderThan removes EML files whose modification time is older than age,
-// skipping any path present in protectedPaths (e.g. quarantined scan EMLs that
-// have their own longer retention policy). protectedPaths keys are relative paths
-// as returned by Write (e.g. "emls/2024/01/02/<hash>.eml").
-// Returns the number of files deleted and any non-fatal error encountered.
-func (s *Store) PurgeOlderThan(age time.Duration, protectedPaths map[string]struct{}) (int, error) {
-	root := filepath.Join(s.dataDir, "emls")
-	cutoff := time.Now().Add(-age)
-	var deleted int
-
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil // skip unreadable entries
+// Exists reports whether the EML is readable from the backend or the spool.
+func (s *Store) Exists(ctx context.Context, key string) (bool, error) {
+	ok, err := s.objects.Exists(ctx, key)
+	if err == nil && ok {
+		return true, nil
+	}
+	if s.spool != nil {
+		if spoolOK, _ := s.spool.Exists(key); spoolOK {
+			return true, nil
 		}
-		if d.IsDir() || !strings.HasSuffix(path, ".eml") {
-			return nil
-		}
-		rel, relErr := filepath.Rel(s.dataDir, path)
-		if relErr != nil {
-			return nil
-		}
-		if _, protected := protectedPaths[rel]; protected {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			return nil
-		}
-		if info.ModTime().Before(cutoff) {
-			if removeErr := os.Remove(path); removeErr == nil { // #nosec G122 -- walking app-owned dataDir, not attacker-controlled paths
-				deleted++
-				s.log.Debug("purged eml", "path", path, "age", time.Since(info.ModTime()).Round(time.Hour))
-			}
-		}
-		return nil
-	})
-
-	return deleted, err
+	}
+	return ok, err
 }
 
-// ReconcileOrphans removes .eml files on disk that are not present in knownPaths.
-// knownPaths should contain all eml_path values from the scans table. This catches
-// files written before a DB insert that failed or was interrupted by a crash.
+// Stat returns metadata for the EML, falling back to the spool.
+func (s *Store) Stat(ctx context.Context, key string) (ObjectInfo, error) {
+	info, err := s.objects.Stat(ctx, key)
+	if err == nil {
+		return info, nil
+	}
+	if s.spool != nil {
+		if spoolInfo, spoolErr := s.spool.Stat(key); spoolErr == nil {
+			return spoolInfo, nil
+		}
+	}
+	return ObjectInfo{}, err
+}
+
+// PurgeOlderThan removes EML files whose modification time is older than age,
+// skipping any path present in protectedPaths (e.g. quarantined scan EMLs that
+// have their own longer retention policy). A failed List aborts the whole
+// purge: an empty listing must never be mistaken for "nothing is protected".
+// Returns the number of files deleted and any non-fatal error encountered.
+func (s *Store) PurgeOlderThan(ctx context.Context, age time.Duration, protectedPaths map[string]struct{}) (int, error) {
+	objects, err := s.objects.List(ctx, "emls/")
+	if err != nil {
+		return 0, err
+	}
+	cutoff := time.Now().Add(-age)
+	var deleted int
+	for _, obj := range objects {
+		if _, protected := protectedPaths[obj.Key]; protected {
+			continue
+		}
+		if !obj.ModTime.Before(cutoff) {
+			continue
+		}
+		if err := s.objects.Delete(ctx, obj.Key); err == nil {
+			deleted++
+			if s.log != nil {
+				s.log.Debug("purged eml", "path", obj.Key, "age", time.Since(obj.ModTime).Round(time.Hour))
+			}
+		}
+	}
+	return deleted, nil
+}
+
+// ReconcileOrphans removes .eml objects that are not present in knownPaths.
+// knownPaths should contain all eml_path values from the scans table. This
+// catches files written before a DB insert that failed or was interrupted by a
+// crash.
 //
 // Files younger than 1 hour are never deleted: a pipeline may have written the
 // file but not yet committed the DB record (the scan + all scanners can take up
 // to ~10 s). Deleting a fresh file would corrupt an in-flight pipeline run.
-func (s *Store) ReconcileOrphans(knownPaths map[string]struct{}) (int, error) {
-	root := filepath.Join(s.dataDir, "emls")
+// A failed List returns the error without deleting anything.
+func (s *Store) ReconcileOrphans(ctx context.Context, knownPaths map[string]struct{}) (int, error) {
+	objects, err := s.objects.List(ctx, "emls/")
+	if err != nil {
+		return 0, err
+	}
 	var deleted int
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".eml") {
-			return nil
+	for _, obj := range objects {
+		if time.Since(obj.ModTime) < time.Hour {
+			continue // too fresh: possibly an in-flight pipeline run
 		}
-		info, infoErr := d.Info()
-		if infoErr != nil || time.Since(info.ModTime()) < time.Hour {
-			return nil // skip unreadable or too-fresh entries
+		if _, ok := knownPaths[obj.Key]; ok {
+			continue
 		}
-		rel, relErr := filepath.Rel(s.dataDir, path)
-		if relErr != nil {
-			return nil
-		}
-		if _, ok := knownPaths[rel]; !ok {
-			if os.Remove(path) == nil { // #nosec G122 -- walking app-owned dataDir, not attacker-controlled paths
-				deleted++
-				s.log.Debug("orphaned eml removed", "path", rel)
+		if err := s.objects.Delete(ctx, obj.Key); err == nil {
+			deleted++
+			if s.log != nil {
+				s.log.Debug("orphaned eml removed", "path", obj.Key)
 			}
 		}
-		return nil
-	})
-	return deleted, err
+	}
+	return deleted, nil
 }
 
-// DirSize returns the total size in bytes of all files in the EML store.
-func (s *Store) DirSize() (int64, error) {
-	root := filepath.Join(s.dataDir, "emls")
+// DirSize returns the total size in bytes of all objects in the EML store.
+func (s *Store) DirSize(ctx context.Context) (int64, error) {
+	objects, err := s.objects.List(ctx, "emls/")
+	if err != nil {
+		return 0, err
+	}
 	var total int64
-	err := filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil {
-			return nil
-		}
-		total += info.Size()
-		return nil
-	})
-	return total, err
+	for _, obj := range objects {
+		total += obj.Size
+	}
+	return total, nil
 }
 
-// safeAbs resolves relPath under dataDir and guards against path traversal.
-// The lexical check is followed by a symlink resolution of the parent
-// directory so a symlinked subdirectory cannot escape the EML store.
-func (s *Store) safeAbs(relPath string) (string, error) {
-	abs := filepath.Join(s.dataDir, relPath)
-	clean := filepath.Clean(abs)
-	root := filepath.Clean(s.dataDir)
-	if clean != root && !strings.HasPrefix(clean, root+string(filepath.Separator)) {
-		return "", fmt.Errorf("path traversal attempt: %q", relPath)
+// HealthCheck probes the backend when it supports a health check.
+func (s *Store) HealthCheck(ctx context.Context) error {
+	if hc, ok := s.objects.(HealthChecker); ok {
+		return hc.CheckHealth(ctx)
 	}
-	if parent, err := filepath.EvalSymlinks(filepath.Dir(clean)); err == nil {
-		if parent != s.root && !strings.HasPrefix(parent, s.root+string(filepath.Separator)) {
-			return "", fmt.Errorf("path escapes eml store: %q", relPath)
-		}
-	}
-	if info, err := os.Lstat(clean); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Errorf("path is a symlink: %q", relPath)
-	}
-	return clean, nil
+	return nil
 }
+
+// PresignGet returns a presigned download URL when the backend supports it.
+func (s *Store) PresignGet(ctx context.Context, key string, expiry time.Duration) (string, error) {
+	if p, ok := s.objects.(Presigner); ok {
+		return p.PresignGet(ctx, key, expiry)
+	}
+	return "", errors.New("storage: backend does not support presigned downloads")
+}
+
+var _ EMLStore = (*Store)(nil)

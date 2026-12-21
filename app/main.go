@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -135,7 +137,9 @@ func main() {
 	// Rewrite plaintext, legacy enc:<base64>, and previous-key envelopes using
 	// the active versioned key. The protected row set is deliberately small, so
 	// doing this on startup also completes upgrades without a separate command.
-	if err := rotateEncryptedData(gdb); err != nil {
+	// Only the cluster leader rotates (see rotateEncryptedData), and the
+	// completed-key marker makes a restart resume an interrupted pass.
+	if err := rotateEncryptedData(context.Background(), gdb, log); err != nil {
 		log.Error("database encryption migration/rotation failed", "err", err)
 		os.Exit(1)
 	}
@@ -185,16 +189,18 @@ func main() {
 		os.Exit(1)
 	}
 
-	store, err := storage.New(cfg.DataDir, log)
+	store, err := newEMLStore(cfg, gdb, log)
 	if err != nil {
 		log.Error("storage init failed", "err", err)
 		os.Exit(1)
 	}
 
+	// The sessions table is the authority shared by every replica: creates,
+	// reads and revocations all go through it, so nothing is loaded into or
+	// persisted from process memory. See auth.Store for the rollout hazard
+	// while an old replica that still rewrites the table on shutdown may run.
 	sessions := auth.NewStore(24 * time.Hour)
-	// Persist revocations as they happen so restarts cannot resurrect them.
 	sessions.AttachDB(gdb)
-	sessions.LoadFromDB(gdb)
 
 	// CSRFSecret is required (enforced by config.validate()).
 	csrfSecret := []byte(cfg.CSRFSecret)
@@ -204,13 +210,21 @@ func main() {
 	// writes are throttled and failures share the login limiter under a
 	// separate key space.
 	authMiddleware.SetAPITokenAuth(auth.NewAPITokenAuth(gdb))
+	// Shared ceremony state and throttling counters: every replica reads and
+	// writes the same rows, so a limit or a login begun on one holds on all.
+	flowStore := db.NewAuthFlowStore(gdb)
 	rateLimiter := auth.NewLoginRateLimiter()
+	rateLimiter.AttachDB(gdb)
 	authMiddleware.SetTokenRateLimiter(rateLimiter)
 	// SCIM provisioning tokens have their own bearer-only authentication and
 	// rate-limit namespace, independent of session cookies and API tokens.
 	scimTokenAuth := auth.NewSCIMTokenAuth(gdb)
 
 	hub := web.NewSSEHub()
+	// The bus is what producers broadcast through: on Postgres it queues each
+	// event once and every replica's listener feeds its local hub, on SQLite it
+	// is the hub itself (one process).
+	sseBus := db.NewSSEBus(gdb, hub, log)
 	notifier := notify.New(cfg, log)
 	notifier.SetMaxConcurrentNotifications(cfg.Hot().MaxConcurrentNotifications)
 	notifier.SetAllowedPrivateHosts(cfg.Hot().NtfyAllowedPrivateHosts...)
@@ -355,6 +369,14 @@ func main() {
 	defer bgCancel()
 
 	var wg sync.WaitGroup
+	// Dashboard delivery listener: one per replica, feeding this replica's hub
+	// from events published by any replica. It exits on bgCtx cancellation, so
+	// shutdown waits for it before the database closes.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		sseBus.Run(bgCtx)
+	}()
 	// pipelineGate tracks in-flight p.Process() calls so shutdown waits for them
 	// to finish writing to the DB before sqlDB.Close() fires. Unlike a bare
 	// WaitGroup it can be closed first, so untracked IMAP dispatch goroutines
@@ -389,12 +411,12 @@ func main() {
 		log.Error("sandbox queue init failed", "err", err)
 		os.Exit(1)
 	}
-	sandboxWorker := sandbox.NewWorker(sandboxQueue, sandboxProvider, siemHub{inner: hub, exporter: siemExporter}, notifier, cfg, log)
+	sandboxWorker := sandbox.NewWorker(sandboxQueue, sandboxProvider, siemHub{inner: sseBus, exporter: siemExporter}, notifier, cfg, log)
 
 	// newPipeline centralises construction so every pipeline instance (live
 	// IMAP, backfill, enterprise connectors) shares the same sandbox wiring.
 	newPipeline := func(actions connectors.Actions) *pipeline.Pipeline {
-		p := pipeline.New(allScanners, store, gdb, actions, siemHub{inner: hub, exporter: siemExporter}, notifier, cfg, log, globalScanSem)
+		p := pipeline.New(allScanners, store, gdb, actions, siemHub{inner: sseBus, exporter: siemExporter}, notifier, cfg, log, globalScanSem)
 		if sandboxProvider.Enabled() {
 			p.SetSandboxEnqueuer(sandboxQueue)
 		}
@@ -403,7 +425,7 @@ func main() {
 		}
 		if cfg.ATOEnabled {
 			p.SetATOAlert(func(ctx context.Context, event *db.ATOEvent, scan *db.Scan, reason string) {
-				announceATOAlert(hub, notifier, siemExporter, event, scan, reason)
+				announceATOAlert(sseBus, notifier, siemExporter, event, scan, reason)
 			})
 		}
 		return p
@@ -477,7 +499,7 @@ func main() {
 		CorrelationWindow: cfg.ATOCorrelationWindow,
 		SecurityAlerts:    cfg.ATOSecurityAlerts,
 		Alert: func(ctx context.Context, event *db.ATOEvent, scan *db.Scan, reason string) {
-			announceATOAlert(hub, notifier, siemExporter, event, scan, reason)
+			announceATOAlert(sseBus, notifier, siemExporter, event, scan, reason)
 		},
 	})
 
@@ -515,18 +537,14 @@ func main() {
 		if err := act.EnsureFolderExists(ctx); err != nil {
 			log.Warn("could not verify quarantine folder", "account", a.Name, "err", err)
 		}
-		if err := accountMgr.Start(acfg, makeOnEmail(acfg)); err != nil {
-			log.Warn("imap listener failed to start", "account", a.Name, "err", err)
-		}
+		// Report intake and backfill are leased work: they run only on the
+		// replica that owns the account, like the listener and recovery.
+		var tasks []imaplib.AccountTask
 		if reportFolder != "" {
 			watcher := imaplib.NewReportWatcher(acfg, reportFolder,
 				&imapReportSink{intake: reportIntake, gdb: gdb, log: log}, log,
 				imaplib.WithLimits(imapLimits))
-			wg.Add(1)
-			go func(w *imaplib.ReportWatcher) {
-				defer wg.Done()
-				w.Run(bgCtx)
-			}(watcher)
+			tasks = append(tasks, watcher.Run)
 		}
 		if acfg.BackfillDays != 0 {
 			makeBackfillEmail := func(account config.AccountConfig) imaplib.OnEmailFn {
@@ -545,17 +563,22 @@ func main() {
 				}
 			}
 			bf := imaplib.NewBackfillScanner(acfg, gdb, makeBackfillEmail(acfg), log, imaplib.WithLimits(imapLimits))
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				bf.Run(bgCtx)
-			}()
+			tasks = append(tasks, bf.Run)
+		}
+		// makeOnEmail registers this replica's action handler and processor
+		// before the lease decision: HTTP release/delete/rescan must work on
+		// every replica, while only the lease owner starts the listeners.
+		if err := accountMgr.StartWithTasks(acfg, makeOnEmail(acfg), tasks...); err != nil {
+			log.Warn("imap listener failed to start", "account", a.Name, "err", err)
 		}
 	}
 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		// Feed refresh intentionally stays per-replica: each replica downloads
+		// into its own cache and the database writes are idempotent upserts, so
+		// duplicate work is harmless (unlike maintenance or rotation).
 		// The refresh interval is hot: re-read it every cycle instead of
 		// fixing the ticker at startup.
 		for {
@@ -601,7 +624,11 @@ func main() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		pipeline.NewRetroScanner(gdb, feedManager, notifier, siemHub{inner: hub, exporter: siemExporter}, cfg, log, registry).Run(bgCtx)
+		// One retro sweep at a time across replicas: duplicate sweeps would
+		// re-evaluate the same scans and send the same notifications twice.
+		runSingletonLoop(bgCtx, gdb, "mailhook:retro-scan", log, func(ctx context.Context) {
+			pipeline.NewRetroScanner(gdb, feedManager, notifier, siemHub{inner: sseBus, exporter: siemExporter}, cfg, log, registry).Run(ctx)
+		})
 	}()
 
 	wg.Add(1)
@@ -619,20 +646,37 @@ func main() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		t := time.NewTicker(5 * time.Minute)
-		defer t.Stop()
+		fast := time.NewTicker(5 * time.Minute)
+		defer fast.Stop()
+		hourly := time.NewTicker(time.Hour)
+		defer hourly.Stop()
 		for {
 			select {
-			case <-t.C:
+			case <-fast.C:
 				rateLimiter.Sweep()
 				scimTokenAuth.Sweep()
+			case <-hourly.C:
+				// Both sweeps are idempotent and safe from every replica: they
+				// only remove expired ceremony rows and finished limiter windows.
+				if n, err := flowStore.SweepExpired(ctx); err != nil {
+					log.Warn("auth flow sweep failed", "err", err)
+				} else if n > 0 {
+					log.Debug("swept expired auth flows", "rows", n)
+				}
+				if n, err := gdb.SweepRateLimits(time.Now()); err != nil {
+					log.Warn("rate limit sweep failed", "err", err)
+				} else if n > 0 {
+					log.Debug("swept rate limit windows", "rows", n)
+				}
 			case <-ctx.Done():
 				return
 			}
 		}
 	}()
 
-	// Daily maintenance at 03:00 local time
+	// Daily maintenance at 03:00 local time. Leadership and the once-per-day
+	// marker are checked inside runDailyMaintenance, so every replica may
+	// schedule the timer while only one actually runs the work.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -640,7 +684,7 @@ func main() {
 			delay := durationUntilHour(3)
 			select {
 			case <-time.After(delay):
-				runDailyMaintenance(cfg, gdb, store, log)
+				runDailyMaintenance(bgCtx, cfg, gdb, store, log)
 			case <-bgCtx.Done():
 				return
 			}
@@ -674,35 +718,49 @@ func main() {
 		}()
 	}
 
-	// ATO configuration polling. Each cycle holds the shutdown gate so a poll
-	// in flight finishes (or is cancelled by bgCtx) before the DB closes.
+	// Degraded-mode EML upload worker: drains the spool/queue left behind by
+	// failed S3 writes. It returns immediately for the local backend.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		store.RunUploadWorker(bgCtx)
+	}()
+
+	// ATO configuration polling. One replica at a time polls (provider APIs are
+	// rate-limited and events must not be emitted twice); each cycle holds the
+	// shutdown gate so a poll in flight finishes (or is cancelled) before the
+	// DB closes.
 	if cfg.ATOEnabled {
 		log.Info("ato polling enabled", "interval", cfg.ATOInterval, "correlation_window", cfg.ATOCorrelationWindow)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ticker := time.NewTicker(cfg.ATOInterval)
-			defer ticker.Stop()
-			for {
-				func() {
-					if !pipelineGate.begin() {
+			runSingletonLoop(bgCtx, gdb, "mailhook:ato-poll", log, func(ctx context.Context) {
+				ticker := time.NewTicker(cfg.ATOInterval)
+				defer ticker.Stop()
+				for {
+					func() {
+						if !pipelineGate.begin() {
+							return
+						}
+						defer pipelineGate.done()
+						if err := atoRunner.PollOnce(ctx); err != nil && ctx.Err() == nil {
+							log.Warn("ato poll cycle failed", "err", err)
+						}
+					}()
+					select {
+					case <-ticker.C:
+					case <-ctx.Done():
 						return
 					}
-					defer pipelineGate.done()
-					if err := atoRunner.PollOnce(bgCtx); err != nil && bgCtx.Err() == nil {
-						log.Warn("ato poll cycle failed", "err", err)
-					}
-				}()
-				select {
-				case <-ticker.C:
-				case <-bgCtx.Done():
-					return
 				}
-			}
+			})
 		}()
 	}
 
 	healthHandler := handlers.NewHealthHandler(gdb, rspamd, clamav, feedManager, yaraScanner, version, log)
+	healthHandler.SetEMLStore(store)
+	healthHandler.SetSSEBus(sseBus)
 	metricsHandler, err := handlers.NewMetricsHandler(cfg.MetricsAllowedCIDRs, authMiddleware)
 	if err != nil {
 		log.Error("metrics handler init failed", "err", err)
@@ -724,6 +782,7 @@ func main() {
 			AutoCreateUsers: cfg.OIDCAutoCreateUsers,
 			GroupRoleClaim:  cfg.OIDCGroupRoleClaim,
 			RoleMap:         cfg.OIDCRoleMap,
+			Flows:           flowStore,
 		})
 		if err != nil {
 			log.Error("OIDC provider init failed", "err", err)
@@ -736,6 +795,7 @@ func main() {
 			RPID:          cfg.WebAuthnRPID,
 			RPOrigins:     cfg.WebAuthnRPOrigins,
 			RPDisplayName: cfg.WebAuthnRPDisplayName,
+			Flows:         flowStore,
 		}, gdb)
 		if err != nil {
 			log.Error("WebAuthn init failed", "err", err)
@@ -751,6 +811,7 @@ func main() {
 	savedSearchHandler := handlers.NewSavedSearchHandler(gdb, authMiddleware, log)
 	emailsHandler := handlers.NewEmailsHandler(gdb, store)
 	emailsHandler.SetSIEM(siemExporter)
+	emailsHandler.SetPresignDownloads(cfg.S3PresignDownloads)
 	actionsHandler := handlers.NewActionsHandler(gdb, store, registry, rspamd, log)
 	reportsHandler := handlers.NewReportsHandler(gdb, store, registry, rspamd, reportIntake, log)
 	campaignHandler := handlers.NewCampaignHandler(gdb, registry, log)
@@ -931,11 +992,16 @@ func main() {
 
 	mux := http.NewServeMux()
 
+	// Readiness is distinct from liveness: /readyz answers 200 only once
+	// startup is complete, the database responds, and shutdown has not begun.
+	readiness := &readinessHandler{gdb: gdb}
+
 	// Static assets (embedded JS/CSS — no CDN)
 	mux.Handle("GET /static/", http.StripPrefix("/static/", web.StaticHandler()))
 
 	// Public routes
 	mux.HandleFunc("GET /healthz", healthHandler.GetLiveness)
+	mux.HandleFunc("GET /readyz", readiness.ServeHTTP)
 	mux.HandleFunc("GET /health", authMiddleware.Require(healthHandler.GetHealth))
 	mux.HandleFunc("GET /metrics", metricsHandler.GetMetrics)
 	mux.HandleFunc("GET /login", authHandler.GetLogin)
@@ -977,7 +1043,13 @@ func main() {
 
 	// SCIM 2.0 provisioning. The handler mounts its own authenticated
 	// sub-mux under /scim (bearer-only), and answers SCIM 404 when disabled.
-	mux.Handle("/scim/", http.StripPrefix("/scim", scimHandler.Routes(scimTokenAuth)))
+	// SCIM is mounted per method: a method-less "/scim/" pattern conflicts with
+	// the "GET /" dashboard catch-all in Go's ServeMux (GET / is more general in
+	// path but more specific in method, so neither pattern is more specific).
+	scimRoutes := http.StripPrefix("/scim", scimHandler.Routes(scimTokenAuth))
+	for _, method := range []string{"GET ", "POST ", "PUT ", "PATCH ", "DELETE "} {
+		mux.Handle(method+"/scim/", scimRoutes)
+	}
 
 	// Protected pages
 	mux.HandleFunc("GET /", authMiddleware.Require(dashHandler.GetDashboard))
@@ -1198,17 +1270,16 @@ func main() {
 	go func() {
 		defer wg.Done()
 		<-ctx.Done()
+		readiness.shuttingDown.Store(true)
 		log.Info("shutdown: stopping HTTP")
 		// Stage 1: close the pipeline gate before anything waits. begin() and
 		// close() share a mutex, so no Add can race with the Wait in stage 4.
 		pipelineGate.close()
 		// Drain HTTP (RegisterOnShutdown cancels SSE request contexts) so no
-		// new sessions or IMAP workers can be created, then persist.
+		// new sessions or IMAP workers can be created.
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		srv.Shutdown(shutCtx) //nolint:errcheck
-		// Persist sessions after the HTTP drain — no new logins can land at this point.
-		sessions.PersistToDB(gdb) //nolint:errcheck
 		// Stage 2: cancel background tasks immediately; they honour their own contexts.
 		log.Info("shutdown: cancelling background tasks")
 		bodyIndexer.Stop()
@@ -1223,6 +1294,9 @@ func main() {
 		pipelineGate.wait()
 	}()
 
+	// Startup is complete: the listener is bound and every subsystem that can
+	// fail fast has been initialized, so readiness may start answering 200.
+	readiness.ready.Store(true)
 	log.Info("HTTP server listening", "addr", cfg.ListenAddr)
 	if err := srv.Serve(listener); err != nil && err != http.ErrServerClosed {
 		log.Error("server error", "err", err)
@@ -1232,9 +1306,23 @@ func main() {
 	go func() { wg.Wait(); close(waitCh) }()
 	select {
 	case <-waitCh:
+		// All workers have stopped; hand their leases back immediately so a
+		// successor replica does not have to wait for the TTL to expire.
+		releaseWorkLeases(gdb, log)
 		log.Info("MailHook shutdown complete")
 	case <-time.After(30 * time.Second):
 		log.Warn("MailHook shutdown timed out — forcing exit")
+	}
+}
+
+// releaseWorkLeases deletes every work lease owned by this process. It runs
+// after the workers stopped and before the database is closed; readiness has
+// been false since shutdown began.
+func releaseWorkLeases(gdb *db.DB, log *slog.Logger) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := gdb.ReleaseAllWorkLeases(ctx, db.WorkLeaseOwner()); err != nil {
+		log.Warn("shutdown: releasing work leases failed", "err", err)
 	}
 }
 
@@ -1465,13 +1553,13 @@ func siemAction(exporter *siem.Exporter, gdb *db.DB, action, status string, next
 // SIEM exporter and the existing notifier. The ATO_SUSPECTED audit row is
 // written by the ato package before this runs, so a notifier failure can never
 // lose the trail.
-func announceATOAlert(hub *web.SSEHub, notifier *notify.Notifier, exporter *siem.Exporter, event *db.ATOEvent, scan *db.Scan, reason string) {
+func announceATOAlert(bus pipeline.SSEBroadcaster, notifier *notify.Notifier, exporter *siem.Exporter, event *db.ATOEvent, scan *db.Scan, reason string) {
 	// Emit is nil-safe and never blocks: a disabled exporter or a full queue
 	// cannot delay the alert path.
 	exporter.Emit(siem.ATOEventFrom(event, reason))
-	if hub != nil {
+	if bus != nil {
 		if data, err := json.Marshal(map[string]any{"type": "ato", "event": event, "scan_id": scan.ID}); err == nil {
-			hub.Broadcast(data)
+			bus.Broadcast(data)
 		}
 	}
 	if notifier == nil {
@@ -1507,6 +1595,86 @@ func durationUntilHour(hour int) time.Duration {
 		next = next.Add(24 * time.Hour)
 	}
 	return time.Until(next)
+}
+
+// leaderLeaseTTL is how long a leader lease row stays fresh without a
+// heartbeat. The session advisory lock is authoritative; the TTL only bounds
+// how stale an abandoned lease row can look to operators.
+const leaderLeaseTTL = 30 * time.Second
+
+// singletonRetryDelay is the base wait before retrying leader acquisition for
+// long-lived loops; a random extra delay of up to the same amount spreads
+// replicas out so they do not all retry on the same tick.
+const singletonRetryDelay = 10 * time.Second
+
+// contextWithLeader derives a context that is cancelled when the leader lock is
+// lost (or when ctx ends). The returned cancel must be called to stop the
+// watcher goroutine.
+func contextWithLeader(ctx context.Context, lock *db.LeaderLock) (context.Context, context.CancelFunc) {
+	runCtx, cancel := context.WithCancel(ctx)
+	go func() {
+		select {
+		case <-lock.Lost():
+			cancel()
+		case <-runCtx.Done():
+		}
+	}()
+	return runCtx, cancel
+}
+
+// runSingletonLoop runs fn only while this replica holds the named leader
+// lease. While another replica leads it retries with jitter; when the lease is
+// lost mid-run fn's context is cancelled (aborting the cycle) and the loop
+// reacquires before starting a fresh one. On SQLite the lock is a no-op, so fn
+// simply runs.
+func runSingletonLoop(ctx context.Context, gdb *db.DB, key string, log *slog.Logger, fn func(context.Context)) {
+	for ctx.Err() == nil {
+		lock, ok, err := gdb.AcquireLeader(ctx, key, leaderLeaseTTL)
+		switch {
+		case err != nil:
+			log.Warn("singleton leader lock failed", "key", key, "err", err)
+		case ok:
+			runCtx, cancel := contextWithLeader(ctx, lock)
+			fn(runCtx)
+			cancel()
+			if err := lock.Release(); err != nil {
+				log.Warn("singleton leader lock release failed", "key", key, "err", err)
+			}
+			continue // still want to lead: reacquire immediately
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(singletonRetryDelay + rand.N(singletonRetryDelay)):
+		}
+	}
+}
+
+// readinessHandler serves /readyz. Liveness (/healthz) answers as long as the
+// process runs; readiness additionally requires startup to be complete, the
+// database to answer, and shutdown not to have begun, so a load balancer stops
+// routing to a starting or terminating replica instead of restarting it.
+type readinessHandler struct {
+	gdb          *db.DB
+	ready        atomic.Bool
+	shuttingDown atomic.Bool
+}
+
+func (h *readinessHandler) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	switch {
+	case h.shuttingDown.Load():
+		w.WriteHeader(http.StatusServiceUnavailable)
+		w.Write([]byte(`{"status":"shutting down"}`)) // nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
+	case !h.ready.Load():
+		w.WriteHeader(http.StatusServiceUnavailable)
+		w.Write([]byte(`{"status":"starting"}`)) // nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
+	case h.gdb == nil || h.gdb.QuickCheck() != nil:
+		w.WriteHeader(http.StatusServiceUnavailable)
+		w.Write([]byte(`{"status":"database unavailable"}`)) // nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
+	default:
+		w.Write([]byte(`{"status":"ready"}`)) // nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
+	}
 }
 
 // purgeBodyIndex deletes scan_bodies rows once their EML would have been
@@ -1575,33 +1743,160 @@ func purgeSelfServiceArtifacts(cfg *config.Config, gdb *db.DB, log *slog.Logger)
 	}
 }
 
-// runDailyMaintenance runs all scheduled DB/EML/backup tasks.
-func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, log *slog.Logger) {
+// newEMLStore builds the raw-message store for the configured backend. The S3
+// backend keeps the historical key layout and adds the degraded-mode spool and
+// upload queue; the local backend is the original filesystem store.
+func newEMLStore(cfg *config.Config, gdb *db.DB, log *slog.Logger) (*storage.Store, error) {
+	if cfg.EMLStore != "s3" {
+		return storage.New(cfg.DataDir, log)
+	}
+	spool, err := storage.NewSpool(cfg.S3SpoolDir, log)
+	if err != nil {
+		return nil, err
+	}
+	objects, err := storage.NewS3ObjectStore(storage.S3Config{
+		Endpoint:        cfg.S3Endpoint,
+		Region:          cfg.S3Region,
+		Bucket:          cfg.S3Bucket,
+		Prefix:          cfg.S3Prefix,
+		AccessKeyID:     cfg.S3AccessKeyID,
+		SecretAccessKey: cfg.S3SecretAccessKey,
+		SessionToken:    cfg.S3SessionToken,
+		ForcePathStyle:  cfg.S3ForcePathStyle,
+		SSE:             cfg.S3SSE,
+		KMSKeyID:        cfg.S3KMSKeyID,
+		Insecure:        cfg.S3Insecure,
+		Timeout:         cfg.S3Timeout,
+		MaxRetries:      cfg.S3MaxRetries,
+	}, log)
+	if err != nil {
+		return nil, err
+	}
+	return storage.NewEMLStore(objects, log,
+		storage.WithSpool(spool),
+		storage.WithUploadQueue(db.NewEMLUploadQueue(gdb)),
+	), nil
+}
+
+// maintenanceStepHook, when set by tests, runs after each maintenance step so
+// a test can cancel the run's context deterministically between steps.
+var maintenanceStepHook func(step string)
+
+// claimMaintenanceDay reserves today's maintenance run. It returns the
+// database's date and whether this process owns the run: a finished run is
+// skipped, a run started less than two hours ago is treated as still in
+// progress, and an older row is taken over (a crashed instance left it behind).
+func claimMaintenanceDay(gdb *db.DB, epoch int64) (string, bool, error) {
+	var day string
+	if err := gdb.Raw("SELECT CAST(CURRENT_DATE AS TEXT)").Scan(&day).Error; err != nil {
+		return "", false, err
+	}
+	res := gdb.Exec(`INSERT INTO maintenance_runs (day, started_at, epoch)
+		VALUES (CAST(CURRENT_DATE AS TEXT), CURRENT_TIMESTAMP, ?)
+		ON CONFLICT (day) DO NOTHING`, epoch)
+	if res.Error != nil {
+		return "", false, res.Error
+	}
+	if res.RowsAffected == 1 {
+		return day, true, nil
+	}
+	takeover := gdb.Model(&db.MaintenanceRun{}).
+		Where("day = ? AND finished_at IS NULL", day)
+	if db.IsPostgres(gdb.DB) {
+		takeover = takeover.Where("started_at < CURRENT_TIMESTAMP - INTERVAL '2 hours'")
+	} else {
+		// Same database clock as the writer (CURRENT_TIMESTAMP is UTC text).
+		takeover = takeover.Where("started_at < datetime('now', '-2 hours')")
+	}
+	res = takeover.Updates(map[string]any{
+		"started_at": gorm.Expr("CURRENT_TIMESTAMP"),
+		"epoch":      epoch,
+	})
+	if res.Error != nil {
+		return "", false, res.Error
+	}
+	return day, res.RowsAffected == 1, nil
+}
+
+// finishMaintenanceDay marks the run complete. Only a successful run calls it:
+// an interrupted or failed run keeps finished_at NULL so it is retried.
+func finishMaintenanceDay(gdb *db.DB, day string) error {
+	return gdb.Model(&db.MaintenanceRun{}).Where("day = ?", day).
+		Update("finished_at", gorm.Expr("CURRENT_TIMESTAMP")).Error
+}
+
+// runDailyMaintenance runs all scheduled DB/EML/backup tasks once per day.
+// Leader election admits one replica and the maintenance_runs marker keeps the
+// work once-per-day across restarts.
+func runDailyMaintenance(ctx context.Context, cfg *config.Config, gdb *db.DB, store *storage.Store, log *slog.Logger) {
+	lock, ok, err := gdb.AcquireLeader(ctx, "mailhook:maintenance", leaderLeaseTTL)
+	if err != nil {
+		log.Error("daily maintenance aborted: leader lock failed", "err", err)
+		return
+	}
+	if !ok {
+		log.Info("daily maintenance is running on another instance; skipping")
+		return
+	}
+	defer lock.Release() //nolint:errcheck
+	runCtx, cancel := contextWithLeader(ctx, lock)
+	defer cancel()
+
+	day, claimed, err := claimMaintenanceDay(gdb, lock.Epoch())
+	if err != nil {
+		log.Error("daily maintenance aborted: could not claim the day", "err", err)
+		return
+	}
+	if !claimed {
+		log.Info("daily maintenance already finished or in progress today", "day", day)
+		return
+	}
+	log.Info("daily maintenance starting", "day", day, "epoch", lock.Epoch())
+	if !runMaintenanceSteps(runCtx, cfg, gdb, store, log) {
+		log.Warn("daily maintenance aborted before completion; it will retry", "day", day)
+		return
+	}
+	if err := finishMaintenanceDay(gdb, day); err != nil {
+		log.Error("daily maintenance completed but could not be marked finished", "day", day, "err", err)
+		return
+	}
+	log.Info("daily maintenance complete", "day", day)
+}
+
+// runMaintenanceSteps performs the integrity check and every destructive
+// maintenance step. It returns false when the run was aborted (leadership lost
+// or integrity check failed), in which case the day marker stays unfinished.
+func runMaintenanceSteps(ctx context.Context, cfg *config.Config, gdb *db.DB, store *storage.Store, log *slog.Logger) bool {
 	// One snapshot for the whole maintenance run: retention limits stay
 	// consistent even if an operator reloads the config mid-run.
 	hot := cfg.Hot()
-	log.Info("daily maintenance starting")
 
-	// Only one instance may run maintenance against a shared Postgres
-	// database; the lock is a no-op on SQLite.
-	release, locked, err := gdb.TryLockSession("mailhook:maintenance")
-	if err != nil {
-		log.Error("daily maintenance aborted: lock failed", "err", err)
-		return
+	// proceed is checked before each destructive step: once the leader lease
+	// is lost another replica may already be running, so this one must stop.
+	proceed := func(step string) bool {
+		if err := ctx.Err(); err != nil {
+			log.Warn("daily maintenance aborting: leader lease lost", "step", step, "err", err)
+			return false
+		}
+		return true
 	}
-	if !locked {
-		log.Info("daily maintenance already running elsewhere; skipping")
-		return
+	stepDone := func(step string) {
+		if maintenanceStepHook != nil {
+			maintenanceStepHook(step)
+		}
 	}
-	defer release() //nolint:errcheck
 
 	// Full integrity check before any destructive step (retention deletes,
 	// backup rotation, vacuum). On corruption, stop: continuing could destroy
 	// the only recoverable copy of the data.
+	if !proceed("integrity") {
+		return false
+	}
 	if err := gdb.IntegrityCheck(); err != nil {
 		log.Error("daily maintenance aborted: database integrity check failed", "err", err)
-		return
+		return false
 	}
+	stepDone("integrity")
 
 	// EML retention for clean mail (only stored when EMLCleanRetain=true).
 	// Quarantined EML paths are excluded — they have their own longer retention below.
@@ -1619,15 +1914,19 @@ func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, l
 				quarantineSet[p] = struct{}{}
 			}
 			age := time.Duration(hot.RetentionDays) * 24 * time.Hour
-			if n, err := store.PurgeOlderThan(age, quarantineSet); err != nil {
+			if n, err := store.PurgeOlderThan(context.Background(), age, quarantineSet); err != nil {
 				log.Warn("eml clean retention error", "err", err)
 			} else if n > 0 {
 				log.Info("eml clean retention", "deleted", n, "retention_days", hot.RetentionDays)
 			}
 		}
 	}
+	stepDone("eml-clean-retention")
 
 	// EML retention for quarantined mail (longer retention)
+	if !proceed("eml-quarantine-retention") {
+		return false
+	}
 	if hot.EMLQuarantineRetentionDays > 0 {
 		cutoff := time.Now().AddDate(0, 0, -hot.EMLQuarantineRetentionDays)
 		var oldScans []db.Scan
@@ -1638,7 +1937,10 @@ func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, l
 		} else {
 			deleted := 0
 			for _, s := range oldScans {
-				if err := store.Delete(s.EMLPath); err == nil {
+				if !proceed("eml-quarantine-retention") {
+					return false
+				}
+				if err := store.Delete(context.Background(), s.EMLPath); err == nil {
 					gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
 						// The body index exists only as long as its EML: drop it
 						// in the same transaction that clears eml_path.
@@ -1657,14 +1959,39 @@ func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, l
 			}
 		}
 	}
+	stepDone("eml-quarantine-retention")
 
 	// Body-content index retention follows EML retention: clean mail bodies
 	// use the short cutoff, quarantined evidence the longer one. The rows are
 	// deleted by scan age so a purged EML never leaves its body text behind.
+	if !proceed("body-index-retention") {
+		return false
+	}
 	purgeBodyIndex(cfg, gdb, log)
+	stepDone("body-index-retention")
+
+	if !proceed("self-service-retention") {
+		return false
+	}
 	purgeSelfServiceArtifacts(cfg, gdb, log)
+	stepDone("self-service-retention")
+
+	// Dashboard event buffer: rows only have to outlive a listener outage, so
+	// the leader drops everything past the retention window.
+	if !proceed("sse-events-retention") {
+		return false
+	}
+	if n, err := db.PurgeOldSSEEvents(gdb, time.Now().Add(-db.SSEEventRetention)); err != nil {
+		log.Warn("sse event retention failed", "err", err)
+	} else if n > 0 {
+		log.Info("sse event retention", "deleted", n)
+	}
+	stepDone("sse-events-retention")
 
 	// IP reputation cache 7-day sweep
+	if !proceed("cache-sweep") {
+		return false
+	}
 	cutoff7d := time.Now().Add(-7 * 24 * time.Hour)
 	gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
 		return tx.Where("fetched_at < ?", cutoff7d).Delete(&db.IPReputationCache{}).Error
@@ -1680,6 +2007,7 @@ func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, l
 	gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
 		return tx.Where("fetched_at < ?", time.Now().Add(-7*24*time.Hour)).Delete(&db.VTHashCache{}).Error
 	})
+	stepDone("cache-sweep")
 
 	// Daily backup via VACUUM INTO into the backup store. VacuumInto verifies
 	// the snapshot, and rotation only runs after a verified replacement, so a
@@ -1687,6 +2015,9 @@ func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, l
 	// backup creation: the pending file is the operator's chosen target.
 	// Postgres backups are produced by the deployment's pg_dump/pg_basebackup
 	// tooling, not by the gateway.
+	if !proceed("backup") {
+		return false
+	}
 	if gdb.Dialect().Name() == db.SQLiteDriver && !handlers.HasPendingRestore(cfg.DataDir) {
 		backupStore := handlers.NewBackupStore(cfg.DataDir)
 		backupName := fmt.Sprintf("mailhook-backup-%s.db", time.Now().Format("2006-01-02"))
@@ -1699,12 +2030,16 @@ func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, l
 			backupStore.Rotate(7*24*time.Hour, time.Now(), log)
 		}
 	}
+	stepDone("backup")
 
 	// Orphan EML sweep: remove files on disk with no matching DB record.
 	// Catches EMLs written before a DB insert that then failed/panicked.
 	// The known-path set is the only protection against deleting live evidence:
 	// on a lookup error (or an empty set while scans exist) skip the sweep
 	// rather than treating every stored EML as an orphan.
+	if !proceed("orphan-eml-sweep") {
+		return false
+	}
 	var emlPaths []string
 	pluckErr := gdb.Model(&db.Scan{}).Where("eml_path != ''").Pluck("eml_path", &emlPaths).Error
 	var scanCount int64
@@ -1722,12 +2057,13 @@ func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, l
 		for _, p := range emlPaths {
 			known[p] = struct{}{}
 		}
-		if n, err := store.ReconcileOrphans(known); err != nil {
+		if n, err := store.ReconcileOrphans(context.Background(), known); err != nil {
 			log.Warn("orphan reconciliation error", "err", err)
 		} else if n > 0 {
 			log.Info("orphaned eml files removed", "count", n)
 		}
 	}
+	stepDone("orphan-eml-sweep")
 
 	// External audit anchor: export each organization's verified chain head so
 	// truncating the newest audit rows (which in-database chain alone cannot
@@ -1735,6 +2071,9 @@ func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, l
 	// After a restore the anchors are deliberately stale until an administrator
 	// acknowledges them in the audit UI, so maintenance must not silently
 	// re-anchor the restored chain.
+	if !proceed("audit-anchor") {
+		return false
+	}
 	if stale, err := handlers.ReadAuditAnchorStale(cfg.DataDir); err != nil {
 		log.Error("audit anchor stale marker read failed", "err", err)
 	} else if stale != nil {
@@ -1744,6 +2083,7 @@ func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, l
 	} else if len(anchors) > 0 {
 		log.Info("audit chain anchored", "organizations", len(anchors))
 	}
+	stepDone("audit-anchor")
 
 	// Incremental page reclaim — releases a small batch of free pages without
 	// acquiring an exclusive lock. A full VACUUM can take 15–30 s on large DBs
@@ -1752,13 +2092,16 @@ func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, l
 	// auto_vacuum=INCREMENTAL is set in the DSN; if a legacy DB still has
 	// auto_vacuum=NONE the pragma is silently a no-op — no harm done. Postgres
 	// reclaims through autovacuum, so this is SQLite-only.
+	if !proceed("incremental-vacuum") {
+		return false
+	}
 	if gdb.Dialect().Name() == db.SQLiteDriver {
 		if err := gdb.DB.Exec("PRAGMA incremental_vacuum(1000)").Error; err != nil {
 			log.Warn("incremental vacuum failed", "err", err)
 		}
 	}
-
-	log.Info("daily maintenance complete")
+	stepDone("incremental-vacuum")
+	return true
 }
 
 // dirSizeCache rate-limits full walks of the EML store. The gauge is sampled
@@ -1773,13 +2116,13 @@ type dirSizeCache struct {
 	valid bool
 }
 
-func (c *dirSizeCache) get(store *storage.Store, now time.Time) (int64, error) {
+func (c *dirSizeCache) get(store storage.EMLStore, now time.Time) (int64, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.valid && now.Sub(c.at) < c.ttl {
 		return c.size, nil
 	}
-	size, err := store.DirSize()
+	size, err := store.DirSize(context.Background())
 	if err != nil {
 		return 0, err
 	}
@@ -1795,6 +2138,16 @@ var emlSizeCache = &dirSizeCache{ttl: 5 * time.Minute}
 func updateMetricGauges(gdb *db.DB, store *storage.Store, yara *scanners.YARA, feedMgr *feeds.Manager) {
 	if n, err := emlSizeCache.get(store, time.Now()); err == nil {
 		metrics.EMLStoreSizeBytes.Set(float64(n))
+	}
+	backend := store.Backend()
+	up := 1.0
+	if err := store.HealthCheck(context.Background()); err != nil {
+		up = 0
+	}
+	metrics.EMLStoreUp.WithLabelValues(backend).Set(up)
+	var queued int64
+	if err := gdb.Model(&db.EMLUpload{}).Count(&queued).Error; err == nil {
+		metrics.EMLUploadQueueDepth.Set(float64(queued))
 	}
 	if n, err := gdb.Size(); err == nil {
 		metrics.DBSizeBytes.Set(float64(n))
@@ -1825,84 +2178,187 @@ var encryptedSettingKeys = []string{
 	"webhook_url",
 }
 
-// rotateEncryptedData rewrites every encrypted account credential and secret
-// setting using the currently active key. Running it at startup migrates legacy
-// plaintext/envelopes and makes configured key rotation restart-safe.
-func rotateEncryptedData(gdb *db.DB) error {
-	return gdb.Write(func(tx *gorm.DB) error {
-		var accounts []db.Account
-		if err := tx.Find(&accounts).Error; err != nil {
-			return fmt.Errorf("load encrypted accounts: %w", err)
+// keyRotationBatchSize bounds one re-encryption transaction: 500 rows keeps
+// Postgres row locks and the SQLite write lock short. An interrupted pass
+// resumes from the first page; re-encrypting an already-rotated row is
+// idempotent.
+const keyRotationBatchSize = 500
+
+// rotationBatchHook, when set by tests, runs after each committed batch.
+var rotationBatchHook func(table string)
+
+// rotateInBatches re-encrypts one table page by page. batch loads and saves one
+// page inside tx and returns the cursor for the next page (or done). The cursor
+// is the table's primary key, so pages never overlap.
+func rotateInBatches[C comparable](ctx context.Context, gdb *db.DB, table string, batch func(tx *gorm.DB, after C, limit int) (C, bool, error)) error {
+	var after C
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		for i := range accounts {
-			if err := tx.Save(&accounts[i]).Error; err != nil {
-				return fmt.Errorf("re-encrypt account %q: %w", accounts[i].Name, err)
+		var next C
+		var done bool
+		err := gdb.Write(func(tx *gorm.DB) error {
+			var err error
+			next, done, err = batch(tx, after, keyRotationBatchSize)
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("rotate %s: %w", table, err)
+		}
+		if done {
+			return nil
+		}
+		after = next
+		if rotationBatchHook != nil {
+			rotationBatchHook(table)
+		}
+	}
+}
+
+// rotateByID rotates a table keyed by an auto-increment id column.
+func rotateByID[T any](ctx context.Context, gdb *db.DB, table string, id func(*T) uint) error {
+	return rotateInBatches(ctx, gdb, table, func(tx *gorm.DB, after uint, limit int) (uint, bool, error) {
+		var rows []T
+		if err := tx.Where("id > ?", after).Order("id").Limit(limit).Find(&rows).Error; err != nil {
+			return 0, false, err
+		}
+		if len(rows) == 0 {
+			return 0, true, nil
+		}
+		for i := range rows {
+			if err := tx.Save(&rows[i]).Error; err != nil {
+				return 0, false, err
 			}
 		}
+		return id(&rows[len(rows)-1]), false, nil
+	})
+}
 
-		var oauth []db.OAuthCredential
-		if err := tx.Find(&oauth).Error; err != nil {
-			return fmt.Errorf("load encrypted oauth credentials: %w", err)
+// rotateEncryptedTables re-wraps every encrypted column with the active key,
+// one bounded batch per transaction. It stops at the first error (including
+// leadership loss), leaving the state marker untouched so the next run retries.
+func rotateEncryptedTables(ctx context.Context, gdb *db.DB) error {
+	if err := rotateInBatches(ctx, gdb, "accounts", func(tx *gorm.DB, after string, limit int) (string, bool, error) {
+		var rows []db.Account
+		if err := tx.Where("name > ?", after).Order("name").Limit(limit).Find(&rows).Error; err != nil {
+			return "", false, err
 		}
-		for i := range oauth {
-			if err := tx.Save(&oauth[i]).Error; err != nil {
-				return fmt.Errorf("re-encrypt oauth credential %d: %w", oauth[i].ConnectorID, err)
+		if len(rows) == 0 {
+			return "", true, nil
+		}
+		for i := range rows {
+			if err := tx.Save(&rows[i]).Error; err != nil {
+				return "", false, err
 			}
 		}
+		return rows[len(rows)-1].Name, false, nil
+	}); err != nil {
+		return err
+	}
 
-		var cursors []db.SyncCursor
-		if err := tx.Find(&cursors).Error; err != nil {
-			return fmt.Errorf("load encrypted sync cursors: %w", err)
+	if err := rotateInBatches(ctx, gdb, "oauth_credentials", func(tx *gorm.DB, after uint, limit int) (uint, bool, error) {
+		var rows []db.OAuthCredential
+		if err := tx.Where("connector_id > ?", after).Order("connector_id").Limit(limit).Find(&rows).Error; err != nil {
+			return 0, false, err
 		}
-		for i := range cursors {
-			if err := tx.Save(&cursors[i]).Error; err != nil {
-				return fmt.Errorf("re-encrypt sync cursor %d: %w", cursors[i].ID, err)
+		if len(rows) == 0 {
+			return 0, true, nil
+		}
+		for i := range rows {
+			if err := tx.Save(&rows[i]).Error; err != nil {
+				return 0, false, err
 			}
 		}
+		return rows[len(rows)-1].ConnectorID, false, nil
+	}); err != nil {
+		return err
+	}
 
-		var subscriptions []db.ProviderSubscription
-		if err := tx.Find(&subscriptions).Error; err != nil {
-			return fmt.Errorf("load encrypted provider subscriptions: %w", err)
-		}
-		for i := range subscriptions {
-			if err := tx.Save(&subscriptions[i]).Error; err != nil {
-				return fmt.Errorf("re-encrypt provider subscription %d: %w", subscriptions[i].ID, err)
-			}
-		}
+	if err := rotateByID(ctx, gdb, "sync_cursors", func(c *db.SyncCursor) uint { return c.ID }); err != nil {
+		return err
+	}
+	if err := rotateByID(ctx, gdb, "provider_subscriptions", func(s *db.ProviderSubscription) uint { return s.ID }); err != nil {
+		return err
+	}
+	if err := rotateByID(ctx, gdb, "users", func(u *db.User) uint { return u.ID }); err != nil {
+		return err
+	}
+	if err := rotateByID(ctx, gdb, "notification_channels", func(c *db.NotificationChannel) uint { return c.ID }); err != nil {
+		return err
+	}
 
-		var users []db.User
-		if err := tx.Find(&users).Error; err != nil {
-			return fmt.Errorf("load encrypted users: %w", err)
+	return rotateInBatches(ctx, gdb, "app_settings", func(tx *gorm.DB, after string, limit int) (string, bool, error) {
+		var rows []db.AppSetting
+		if err := tx.Where("key IN ? AND key > ?", encryptedSettingKeys, after).
+			Order("key").Limit(limit).Find(&rows).Error; err != nil {
+			return "", false, err
 		}
-		for i := range users {
-			if err := tx.Save(&users[i]).Error; err != nil {
-				return fmt.Errorf("re-encrypt user %d: %w", users[i].ID, err)
-			}
+		if len(rows) == 0 {
+			return "", true, nil
 		}
-
-		var channels []db.NotificationChannel
-		if err := tx.Find(&channels).Error; err != nil {
-			return fmt.Errorf("load encrypted notification channels: %w", err)
-		}
-		for i := range channels {
-			if err := tx.Save(&channels[i]).Error; err != nil {
-				return fmt.Errorf("re-encrypt notification channel %d: %w", channels[i].ID, err)
-			}
-		}
-
-		var settings []db.AppSetting
-		if err := tx.Where("key IN ?", encryptedSettingKeys).Find(&settings).Error; err != nil {
-			return fmt.Errorf("load encrypted settings: %w", err)
-		}
-		for i := range settings {
-			rotated, err := db.ReencryptValue(settings[i].Value)
+		for i := range rows {
+			rotated, err := db.ReencryptValue(rows[i].Value)
 			if err != nil {
-				return fmt.Errorf("re-encrypt setting %q: %w", settings[i].Key, err)
+				return "", false, err
 			}
-			settings[i].Value = rotated
-			if err := tx.Save(&settings[i]).Error; err != nil {
-				return fmt.Errorf("save re-encrypted setting %q: %w", settings[i].Key, err)
+			rows[i].Value = rotated
+			if err := tx.Save(&rows[i]).Error; err != nil {
+				return "", false, err
 			}
+		}
+		return rows[len(rows)-1].Key, false, nil
+	})
+}
+
+// rotateEncryptedData rewrites every encrypted credential and secret setting
+// with the currently active key. It runs only on the cluster leader, in
+// bounded batches, and records the completed key id in key_rotation_state: a
+// restart does not repeat a finished rotation and an interrupted one resumes.
+func rotateEncryptedData(ctx context.Context, gdb *db.DB, log *slog.Logger) error {
+	lock, ok, err := gdb.AcquireLeader(ctx, "mailhook:key-rotation", leaderLeaseTTL)
+	if err != nil {
+		return fmt.Errorf("key rotation leader lock: %w", err)
+	}
+	if !ok {
+		log.Info("key rotation is running on another instance; skipping")
+		return nil
+	}
+	defer lock.Release() //nolint:errcheck
+	runCtx, cancel := contextWithLeader(ctx, lock)
+	defer cancel()
+
+	activeID := db.ActiveEncryptionKeyID()
+	var state db.KeyRotationState
+	err = gdb.First(&state).Error
+	switch {
+	case err == nil && state.ActiveKeyID == activeID:
+		return nil
+	case err != nil && !errors.Is(err, gorm.ErrRecordNotFound):
+		return fmt.Errorf("read key rotation state: %w", err)
+	}
+	log.Info("re-encrypting database secrets with active key",
+		"key_id", activeID, "previous_key_id", state.ActiveKeyID)
+	if err := rotateEncryptedTables(runCtx, gdb); err != nil {
+		return fmt.Errorf("re-encrypt database secrets: %w", err)
+	}
+	if err := runCtx.Err(); err != nil {
+		return fmt.Errorf("re-encrypt database secrets: %w", err)
+	}
+	// Only a fully completed pass records the key: a crash mid-rotation leaves
+	// the previous marker so the next startup resumes.
+	next := db.KeyRotationState{ID: 1, ActiveKeyID: activeID, Epoch: lock.Epoch(), UpdatedAt: time.Now()}
+	return gdb.Write(func(tx *gorm.DB) error {
+		res := tx.Model(&db.KeyRotationState{}).Where("id = ?", next.ID).Updates(map[string]any{
+			"active_key_id": next.ActiveKeyID,
+			"epoch":         next.Epoch,
+			"updated_at":    next.UpdatedAt,
+		})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return tx.Create(&next).Error
 		}
 		return nil
 	})

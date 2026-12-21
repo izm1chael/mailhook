@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -49,6 +50,9 @@ type Dialect interface {
 	// returned release function must be called to unlock (it is a no-op when
 	// locked is false). It lets a single instance run migrations or maintenance.
 	TryLockSession(gdb *gorm.DB, key string) (release func() error, locked bool, err error)
+	// AcquireLeader attempts a long-lived cluster-wide singleton lease for
+	// key (see LeaderLock). It reports whether this process is the leader.
+	AcquireLeader(ctx context.Context, gdb *gorm.DB, key string, ttl time.Duration) (*LeaderLock, bool, error)
 	// LikeClause returns the case-insensitive contains-match fragment for
 	// column, including its placeholder: `col ILIKE ?` on Postgres and
 	// `col LIKE ?` on SQLite (whose LIKE is already case-insensitive for

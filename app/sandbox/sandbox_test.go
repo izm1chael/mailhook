@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -41,6 +42,79 @@ func newTestQueue(t *testing.T) (*Queue, *db.DB) {
 		t.Fatalf("NewQueue: %v", err)
 	}
 	return q, gdb
+}
+
+// TestStaleWorkerCannotCompleteOrHeartbeat: once the lease expired and another
+// worker reclaimed the job, the old worker's writes are rejected by the
+// lease_owner fence instead of overwriting the new owner's result.
+func TestStaleWorkerCannotCompleteOrHeartbeat(t *testing.T) {
+	q, gdb := newTestQueue(t)
+	q.SetLeaseOwner("worker-a")
+	q.SetLease(20 * time.Millisecond)
+
+	scan := newScan(t, gdb, db.StatusInbox, db.VerdictClean)
+	if n := enqueue(t, q, scan, "sample.bin", []byte("stale-lease")); n != 1 {
+		t.Fatalf("enqueued = %d, want 1", n)
+	}
+	job := claimOne(t, q)
+	if job.LeaseOwner != "worker-a" {
+		t.Fatalf("claimed LeaseOwner = %q, want worker-a", job.LeaseOwner)
+	}
+
+	// Let the lease expire and reclaim the job as a second worker.
+	time.Sleep(60 * time.Millisecond)
+	q2, err := NewQueue(gdb, filepath.Dir(q.ArtifactDir()), 1<<20, testLogger())
+	if err != nil {
+		t.Fatalf("NewQueue: %v", err)
+	}
+	q2.SetLeaseOwner("worker-b")
+	reclaimed := claimOne(t, q2)
+	if reclaimed.ID != job.ID {
+		t.Fatalf("reclaimed job %d, want %d", reclaimed.ID, job.ID)
+	}
+
+	if err := q.Heartbeat(&job); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stale heartbeat err = %v, want ErrLeaseLost", err)
+	}
+	verdict := &scanners.SandboxVerdict{Status: "reported", Verdict: "clean", Score: 0}
+	if _, err := q.Complete(&job, verdict); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stale complete err = %v, want ErrLeaseLost", err)
+	}
+	if err := q.Fail(&job, errors.New("stale")); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stale fail err = %v, want ErrLeaseLost", err)
+	}
+	if err := q.Release(job.ID, "stale"); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stale release err = %v, want ErrLeaseLost", err)
+	}
+	// The new owner still completes normally.
+	if _, err := q2.Complete(&reclaimed, verdict); err != nil {
+		t.Fatalf("new owner complete: %v", err)
+	}
+}
+
+// TestHeartbeatExtendsLease: a live owner renews lease_until, so its job is not
+// reclaimable while it is working.
+func TestHeartbeatExtendsLease(t *testing.T) {
+	q, gdb := newTestQueue(t)
+	q.SetLeaseOwner("worker-a")
+	q.SetLease(150 * time.Millisecond)
+
+	scan := newScan(t, gdb, db.StatusInbox, db.VerdictClean)
+	if n := enqueue(t, q, scan, "sample.bin", []byte("heartbeat")); n != 1 {
+		t.Fatalf("enqueued = %d, want 1", n)
+	}
+	job := claimOne(t, q)
+	before := *job.LeaseUntil
+	time.Sleep(100 * time.Millisecond)
+	if err := q.Heartbeat(&job); err != nil {
+		t.Fatalf("Heartbeat: %v", err)
+	}
+	if !job.LeaseUntil.After(before) {
+		t.Fatalf("lease_until = %v, want after %v", job.LeaseUntil, before)
+	}
+	if jobs, err := q.Claim(10); err != nil || len(jobs) != 0 {
+		t.Fatalf("renewed job reclaimed: jobs=%v err=%v", jobs, err)
+	}
 }
 
 func newScan(t *testing.T, gdb *db.DB, status, verdict string) *db.Scan {

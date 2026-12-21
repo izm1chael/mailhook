@@ -58,7 +58,7 @@ func seedStoredScan(t *testing.T, gdb *db.DB, store *storage.Store, raw []byte) 
 	bodyTestUID++
 	uid := bodyTestUID
 	dedup := fmt.Sprintf("acct:INBOX:%d", uid)
-	path, err := store.WriteKey("acct", fmt.Sprintf("<stored%d@test>", uid), dedup, raw)
+	path, err := store.WriteKey(context.Background(), "acct", fmt.Sprintf("<stored%d@test>", uid), dedup, raw)
 	if err != nil {
 		t.Fatalf("write eml: %v", err)
 	}
@@ -157,6 +157,36 @@ func TestIndexScanBodyHookEnabledAndDisabled(t *testing.T) {
 	gdb.Model(&db.ScanBody{}).Where("scan_id = ?", noEML.ID).Count(&n)
 	if n != 0 {
 		t.Error("body index wrote a row for a scan without an EML")
+	}
+}
+
+// unavailableBodyStore fails every read like an S3 outage.
+type unavailableBodyStore struct{ storage.EMLStore }
+
+func (unavailableBodyStore) Open(context.Context, string) (io.ReadCloser, error) {
+	return nil, storage.ErrUnavailable
+}
+
+// TestBodyIndexerStopsOnUnavailableStore proves an outage is not recorded as a
+// permanent "missing EML" marker: the run stops with an error and the scan is
+// retried once the backend is back.
+func TestBodyIndexerStopsOnUnavailableStore(t *testing.T) {
+	gdb, store, cfg := newBodyTestEnv(t)
+	scan := seedScanRow(t, gdb, "emls/2026/01/02/a.eml", 10)
+
+	indexer := NewBodyIndexer(gdb, unavailableBodyStore{EMLStore: store}, cfg, bodyTestLogger())
+	indexer.pause = 0
+	if _, err := indexer.Start(context.Background()); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	status := waitBodyIndex(t, indexer)
+	if status.LastError == "" || !strings.Contains(status.LastError, "unavailable") {
+		t.Fatalf("status.LastError = %q, want an unavailable error", status.LastError)
+	}
+	var n int64
+	gdb.Model(&db.ScanBody{}).Where("scan_id = ?", scan.ID).Count(&n)
+	if n != 0 {
+		t.Error("an outage wrote a permanent missing marker")
 	}
 }
 

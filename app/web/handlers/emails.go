@@ -3,8 +3,10 @@ package handlers
 import (
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -19,14 +21,20 @@ import (
 // EmailsHandler serves the email scan API endpoints.
 type EmailsHandler struct {
 	gdb   *db.DB
-	store *storage.Store
+	store storage.EMLStore
 	siem  *siem.Exporter
+	// presignDownloads redirects EML downloads to a short-lived S3 URL when
+	// the operator opts in (MAILHOOK_S3_PRESIGN_DOWNLOADS).
+	presignDownloads bool
 }
 
 // NewEmailsHandler creates an EmailsHandler.
-func NewEmailsHandler(gdb *db.DB, store *storage.Store) *EmailsHandler {
+func NewEmailsHandler(gdb *db.DB, store storage.EMLStore) *EmailsHandler {
 	return &EmailsHandler{gdb: gdb, store: store}
 }
+
+// SetPresignDownloads enables presigned EML download redirects.
+func (h *EmailsHandler) SetPresignDownloads(enabled bool) { h.presignDownloads = enabled }
 
 // SetSIEM wires the optional SIEM exporter. A nil exporter disables the hook.
 func (h *EmailsHandler) SetSIEM(exporter *siem.Exporter) { h.siem = exporter }
@@ -163,11 +171,35 @@ func (h *EmailsHandler) DownloadEML(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	raw, err := h.store.Read(scan.EMLPath)
+	ctx := r.Context()
+	// Optional S3 presigned redirect: the audit entry is still written before
+	// the client is sent to the bucket.
+	if h.presignDownloads {
+		if presigner, ok := h.store.(storage.Presigner); ok {
+			if target, err := presigner.PresignGet(ctx, scan.EMLPath, 5*time.Minute); err == nil {
+				if err := h.auditEMLAccess(r, &scan, AuditActionEMLDownload); err != nil {
+					http.Error(w, "audit write failed", http.StatusInternalServerError)
+					return
+				}
+				http.Redirect(w, r, target, http.StatusFound)
+				return
+			}
+		}
+	}
+
+	// Stat first so Content-Length is known without buffering the message,
+	// then stream it: a 100 MB EML never sits in memory.
+	info, err := h.store.Stat(ctx, scan.EMLPath)
 	if err != nil {
-		http.Error(w, "EML read error", http.StatusInternalServerError)
+		h.emlError(w, err)
 		return
 	}
+	rc, err := h.store.Open(ctx, scan.EMLPath)
+	if err != nil {
+		h.emlError(w, err)
+		return
+	}
+	defer rc.Close() //nolint:errcheck
 	if err := h.auditEMLAccess(r, &scan, AuditActionEMLDownload); err != nil {
 		http.Error(w, "audit write failed", http.StatusInternalServerError)
 		return
@@ -176,9 +208,24 @@ func (h *EmailsHandler) DownloadEML(w http.ResponseWriter, r *http.Request) {
 	filename := util.SHA256Hex([]byte(scan.MessageID)) + ".eml"
 	w.Header().Set("Content-Type", "message/rfc822")
 	w.Header().Set("Content-Disposition", "attachment; filename=\""+filename+"\"")
-	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+	w.Header().Set("Content-Length", strconv.FormatInt(info.Size, 10))
 	w.WriteHeader(http.StatusOK)
-	w.Write(raw) // nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
+	io.Copy(w, rc) //nolint:errcheck // headers are already sent; nothing left to report
+}
+
+// emlError maps storage failures to HTTP: an unreachable backend is a
+// retryable 503 (with Retry-After), never a 404 that would suggest the message
+// is gone.
+func (h *EmailsHandler) emlError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, storage.ErrUnavailable):
+		w.Header().Set("Retry-After", "30")
+		http.Error(w, "EML storage temporarily unavailable", http.StatusServiceUnavailable)
+	case errors.Is(err, storage.ErrObjectNotFound):
+		http.Error(w, "EML not found", http.StatusNotFound)
+	default:
+		http.Error(w, "EML read error", http.StatusInternalServerError)
+	}
 }
 
 // previewTmpl wraps already-sanitized HTML in a minimal sandboxed page.
@@ -188,6 +235,11 @@ var previewTmpl = template.Must(template.New("preview").Parse(`<!DOCTYPE html>
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline'">
 <style>body{font-family:sans-serif;font-size:14px;padding:8px;word-break:break-word}</style>
 </head><body>{{.Body}}</body></html>`))
+
+// maxPreviewBytes bounds the EML buffered for HTML extraction. Sanitising needs
+// the whole message, but a hostile multi-hundred-MB file must not exhaust the
+// gateway's memory.
+const maxPreviewBytes = 32 << 20
 
 // PreviewHTML handles GET /api/preview/{id} — returns sanitized HTML for iframe display.
 func (h *EmailsHandler) PreviewHTML(w http.ResponseWriter, r *http.Request) {
@@ -204,14 +256,26 @@ func (h *EmailsHandler) PreviewHTML(w http.ResponseWriter, r *http.Request) {
 
 	var body template.HTML
 	if scan.EMLPath != "" {
-		raw, err := h.store.Read(scan.EMLPath)
+		ctx := r.Context()
+		if _, err := h.store.Stat(ctx, scan.EMLPath); err != nil && errors.Is(err, storage.ErrUnavailable) {
+			h.emlError(w, err)
+			return
+		}
+		rc, err := h.store.Open(ctx, scan.EMLPath)
 		if err == nil {
-			if err := h.auditEMLAccess(r, &scan, AuditActionEMLPreview); err != nil {
-				http.Error(w, "audit write failed", http.StatusInternalServerError)
-				return
+			raw, readErr := io.ReadAll(io.LimitReader(rc, maxPreviewBytes))
+			rc.Close() //nolint:errcheck
+			if readErr == nil {
+				if err := h.auditEMLAccess(r, &scan, AuditActionEMLPreview); err != nil {
+					http.Error(w, "audit write failed", http.StatusInternalServerError)
+					return
+				}
+				// ExtractAndSanitizeHTML sanitizes with bluemonday UGCPolicy (allows common formatting tags; strips scripts, iframes, and event handlers).
+				body = template.HTML(util.ExtractAndSanitizeHTML(raw)) // #nosec G203 -- input sanitized by bluemonday UGCPolicy (scripts/iframes/handlers stripped). nosemgrep: go.lang.security.audit.xss.template-html-does-not-escape.unsafe-template-type
 			}
-			// ExtractAndSanitizeHTML sanitizes with bluemonday UGCPolicy (allows common formatting tags; strips scripts, iframes, and event handlers).
-			body = template.HTML(util.ExtractAndSanitizeHTML(raw)) // #nosec G203 -- input sanitized by bluemonday UGCPolicy (scripts/iframes/handlers stripped). nosemgrep: go.lang.security.audit.xss.template-html-does-not-escape.unsafe-template-type
+		} else if errors.Is(err, storage.ErrUnavailable) {
+			h.emlError(w, err)
+			return
 		}
 	}
 	if body == "" {
@@ -224,7 +288,7 @@ func (h *EmailsHandler) PreviewHTML(w http.ResponseWriter, r *http.Request) {
 	// with no external resources; inline styles are required for email rendering.
 	w.Header().Set("Content-Security-Policy",
 		"default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src 'none';")
-	previewTmpl.Execute(w, map[string]interface{}{"Body": body})
+	previewTmpl.Execute(w, map[string]interface{}{"Body": body}) //nolint:errcheck
 }
 
 // Export handles GET /api/export — streams matching scans as a CSV download.

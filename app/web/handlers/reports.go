@@ -50,7 +50,7 @@ var errReportGone = errors.New("report is no longer in an actionable state")
 // manual quarantine/delete.
 type ReportsHandler struct {
 	gdb      *db.DB
-	store    *storage.Store
+	store    storage.EMLStore
 	registry *AccountRegistry
 	rspamd   RspamdLearner
 	intake   *db.ReportIntake
@@ -64,7 +64,7 @@ type ReportsHandler struct {
 // used by the IMAP abuse mailbox so deduplication spans both entry points.
 func NewReportsHandler(
 	gdb *db.DB,
-	store *storage.Store,
+	store storage.EMLStore,
 	registry *AccountRegistry,
 	rspamd RspamdLearner,
 	intake *db.ReportIntake,
@@ -570,8 +570,13 @@ func (h *ReportsHandler) DownloadReportEML(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	raw, err := h.rawEML(&report)
+	raw, err := h.rawEML(r.Context(), &report)
 	if err != nil || len(raw) == 0 {
+		if err != nil && errors.Is(err, storage.ErrUnavailable) {
+			w.Header().Set("Retry-After", "30")
+			http.Error(w, "EML storage temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
 		http.Error(w, "EML not stored", http.StatusNotFound)
 		return
 	}
@@ -599,7 +604,7 @@ func (h *ReportsHandler) DownloadReportEML(w http.ResponseWriter, r *http.Reques
 
 // rawEML returns the best available raw message: the stored report copy first,
 // then the linked scan's EML.
-func (h *ReportsHandler) rawEML(report *db.UserReport) ([]byte, error) {
+func (h *ReportsHandler) rawEML(ctx context.Context, report *db.UserReport) ([]byte, error) {
 	if report.RawEMLPath != "" {
 		return h.intake.ReadRawEML(report.RawEMLPath)
 	}
@@ -613,7 +618,7 @@ func (h *ReportsHandler) rawEML(report *db.UserReport) ([]byte, error) {
 	if scan.EMLPath == "" {
 		return nil, db.ErrReportNoEML
 	}
-	return h.store.Read(scan.EMLPath)
+	return h.store.Read(ctx, scan.EMLPath)
 }
 
 // reportActionRequest is the triage action body.
@@ -846,7 +851,7 @@ func (h *ReportsHandler) reportFalsePositive(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	learned := false
-	if raw, readErr := h.rawEML(report); readErr == nil && len(raw) > 0 && h.rspamd != nil {
+	if raw, readErr := h.rawEML(r.Context(), report); readErr == nil && len(raw) > 0 && h.rspamd != nil {
 		if learnErr := h.rspamd.LearnHam(r.Context(), raw); learnErr != nil {
 			h.log.Warn("report learn ham failed", "report_id", report.ID, "err", learnErr)
 		} else {

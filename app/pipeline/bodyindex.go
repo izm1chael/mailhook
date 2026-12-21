@@ -71,7 +71,7 @@ type BodyIndexStatus struct {
 // lock on Postgres and the in-process guard on SQLite.
 type BodyIndexer struct {
 	gdb   *db.DB
-	store *storage.Store
+	store storage.EMLStore
 	cfg   *config.Config
 	log   *slog.Logger
 
@@ -88,7 +88,7 @@ type BodyIndexer struct {
 }
 
 // NewBodyIndexer creates a body-index backfill worker.
-func NewBodyIndexer(gdb *db.DB, store *storage.Store, cfg *config.Config, log *slog.Logger) *BodyIndexer {
+func NewBodyIndexer(gdb *db.DB, store storage.EMLStore, cfg *config.Config, log *slog.Logger) *BodyIndexer {
 	return &BodyIndexer{
 		gdb: gdb, store: store, cfg: cfg, log: log,
 		pause:       bodyIndexPause,
@@ -223,7 +223,7 @@ func (b *BodyIndexer) run(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			if err := b.indexOne(row); err != nil {
+			if err := b.indexOne(ctx, row); err != nil {
 				b.recordError(err)
 				return
 			}
@@ -258,14 +258,19 @@ func (b *BodyIndexer) pending() ([]pendingBody, error) {
 // indexOne extracts one stored EML and persists its body row. A file that
 // cannot be opened becomes a "missing" marker, an unreadable body an "empty"
 // marker: both stop the row from being retried forever.
-func (b *BodyIndexer) indexOne(row pendingBody) error {
+func (b *BodyIndexer) indexOne(ctx context.Context, row pendingBody) error {
 	body := &db.ScanBody{
 		ScanID:         row.ID,
 		OrganizationID: row.OrganizationID,
 		IndexedAt:      time.Now().UTC(),
 	}
-	rc, err := b.store.Open(row.EMLPath)
+	rc, err := b.store.Open(ctx, row.EMLPath)
 	if err != nil {
+		// An unreachable backend must not be recorded as a permanently
+		// missing EML: abort the run and resume when S3 is back.
+		if errors.Is(err, storage.ErrUnavailable) {
+			return fmt.Errorf("open scan %d eml: %w", row.ID, err)
+		}
 		body.Extractor = db.BodyExtractorMissing
 		if err := b.persist(body); err != nil {
 			return err

@@ -1,9 +1,21 @@
 # MailHook deployment.
 #
-# SINGLE REPLICA: MailHook stores state in SQLite by default, which allows one
-# writer process. PostgreSQL is opt-in, but it does not yet share sessions, SSE
-# streams or leases, so keep replicas at 1 on a ReadWriteOnce volume with the
-# Recreate strategy in both modes. Never add an HPA or scale this Deployment.
+# DEFAULT: ONE replica. SQLite (the default database) allows a single writer
+# process, so a second pod on the same data volume can corrupt it. Never add an
+# HPA or scale this Deployment while using SQLite.
+#
+# MULTI-REPLICA (opt-in, see docs/HA.md) is supported only when ALL of these
+# hold:
+#   - MAILHOOK_DB_DRIVER=postgres: sessions, leader election, work leases, SSE
+#     delivery and login rate limits are shared through the database;
+#   - /data is ReadWriteMany, OR the EML archive is on S3
+#     (MAILHOOK_EML_STORE=s3 plus the MAILHOOK_S3_* settings), so every replica
+#     reads what the others wrote;
+#   - every replica already runs a release that understands shared sessions and
+#     leases. The first release with that code must roll out as a SINGLE
+#     replica with the Recreate strategy (an old pod can rewrite the sessions
+#     table from memory on shutdown), and only then may you scale out.
+# Without all three, keep replicas: 1 and the Recreate strategy below.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -14,8 +26,19 @@ metadata:
     app.kubernetes.io/instance: mailhook
     app.kubernetes.io/component: gateway
 spec:
+  # Single replica by default. Raise this only after meeting every condition in
+  # the header (PostgreSQL + RWX /data or S3 + the Recreate transition done).
   replicas: 1
-  # The old pod must terminate before the new one starts: no two SQLite writers.
+  # Recreate: the old pod must terminate before the new one starts, so there
+  # are never two SQLite writers and the ReadWriteOnce volume is released.
+  #
+  # Multi-replica example - replace the strategy block below with this once
+  # replicas > 1, MAILHOOK_DB_DRIVER=postgres and RWX (or S3) are configured:
+  # strategy:
+  #   type: RollingUpdate
+  #   rollingUpdate:
+  #     maxUnavailable: 0
+  #     maxSurge: 1
   strategy:
     type: Recreate
   selector:
@@ -34,7 +57,9 @@ spec:
     spec:
       # MailHook never talks to the Kubernetes API.
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: 30
+      # Shutdown drains in-flight scans; the preStop sleep below lets the
+      # Service endpoint removal propagate first.
+      terminationGracePeriodSeconds: 60
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000
@@ -44,6 +69,18 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
+      # Preferred anti-affinity: harmless at replicas: 1, spreads future
+      # replicas across nodes instead of stacking them.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: mailhook
+                    app.kubernetes.io/instance: mailhook
       containers:
         - name: mailhook
           # Pin a release tag or digest in production.
@@ -81,8 +118,9 @@ spec:
             # - name: rules
             #   mountPath: /rules
             #   readOnly: true
-          # /healthz always returns 200 (liveness endpoint without dependency
-          # checks), so it is safe for liveness and readiness.
+          # Liveness stays on /healthz (always 200, no dependency checks).
+          # Readiness uses /readyz, which is 503 while starting, while the
+          # database is unavailable, and during shutdown.
           livenessProbe:
             httpGet:
               path: /healthz
@@ -93,7 +131,7 @@ spec:
             failureThreshold: 3
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: http
             initialDelaySeconds: 5
             periodSeconds: 10
@@ -105,6 +143,11 @@ spec:
               port: http
             failureThreshold: 30
             periodSeconds: 5
+          lifecycle:
+            preStop:
+              exec:
+                # Give endpoint removal time to propagate before SIGTERM.
+                command: ["/bin/sh", "-c", "sleep 5"]
           # Peak ≈ MAX_CONCURRENT_SCANS (20) × MAX_EMAIL_SIZE_MB (100 MiB)
           # plus feed buffers and SQLite page cache.
           resources:
@@ -125,6 +168,9 @@ spec:
       volumes:
         - name: data
           persistentVolumeClaim:
+            # Multi-replica: pvc.yaml must be ReadWriteMany, or put EMLs on S3
+            # and use an emptyDir here (artifacts/report EMLs/anchor files are
+            # then per-replica - see docs/HA.md).
             claimName: mailhook-data
         - name: feeds-cache
           # Swap for a PVC (mailhook-feeds) to keep downloaded feeds.

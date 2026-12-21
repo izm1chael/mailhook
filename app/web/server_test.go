@@ -8,9 +8,58 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/izm1chael/mailhook/web/i18n"
 )
+
+// TestSSEHubSlowClientDoesNotBlock: a subscriber that stops reading must be
+// skipped, not block the broadcast for everyone else.
+func TestSSEHubSlowClientDoesNotBlock(t *testing.T) {
+	hub := NewSSEHub()
+	slow := hub.Subscribe()
+	fast := hub.Subscribe()
+	defer hub.Unsubscribe(slow)
+	defer hub.Unsubscribe(fast)
+
+	// Fill the slow client's buffer while keeping the fast one drained.
+	for i := 0; i < cap(slow); i++ {
+		hub.Broadcast([]byte("fill"))
+		<-fast
+	}
+
+	done := make(chan struct{})
+	go func() {
+		hub.Broadcast([]byte("overflow"))
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Broadcast blocked on a slow client")
+	}
+
+	select {
+	case got := <-fast:
+		if string(got) != "overflow" {
+			t.Fatalf("fast client got %q, want overflow", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("fast client missed the event")
+	}
+	// The slow client keeps exactly the buffered frames; the overflow was
+	// dropped instead of blocking the broadcast.
+	for i := 0; i < cap(slow); i++ {
+		if got := <-slow; string(got) != "fill" {
+			t.Fatalf("slow client frame %d = %q, want fill", i, got)
+		}
+	}
+	select {
+	case got := <-slow:
+		t.Fatalf("slow client received %q; its full buffer should have dropped it", got)
+	default:
+	}
+}
 
 func TestSecurityHeadersHardening(t *testing.T) {
 	handler := SecurityHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

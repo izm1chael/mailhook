@@ -32,6 +32,19 @@ type YARARuleProvider interface {
 	LastLoaded() time.Time
 }
 
+// EMLHealthProvider probes the raw-message object store (S3 HeadBucket, cached)
+// and names the backend for the health payload.
+type EMLHealthProvider interface {
+	HealthCheck(ctx context.Context) error
+	Backend() string
+}
+
+// SSEBusHealthProvider reports the cross-replica dashboard event bus state:
+// whether the LISTEN connection is up and the last delivered event id.
+type SSEBusHealthProvider interface {
+	Health() db.SSEBusHealth
+}
+
 // HealthHandler returns full component health as JSON (spec §17).
 type HealthHandler struct {
 	gdb     *db.DB
@@ -39,6 +52,8 @@ type HealthHandler struct {
 	clamav  Pinger
 	feeds   FeedStatsProvider
 	yara    YARARuleProvider
+	eml     EMLHealthProvider
+	sseBus  SSEBusHealthProvider
 	version string
 	startAt time.Time
 	log     *slog.Logger
@@ -72,9 +87,21 @@ func NewHealthHandler(
 	}
 }
 
+// SetEMLStore adds the optional EML object-storage component to /health.
+func (h *HealthHandler) SetEMLStore(eml EMLHealthProvider) { h.eml = eml }
+
+// SetSSEBus adds the cross-replica dashboard bus state to /health.
+func (h *HealthHandler) SetSSEBus(bus SSEBusHealthProvider) { h.sseBus = bus }
+
 type healthComponent struct {
 	Status string `json:"status"`
 	Error  string `json:"error,omitempty"`
+}
+
+type emlStorageHealthComponent struct {
+	Status  string `json:"status"`
+	Backend string `json:"backend,omitempty"`
+	Error   string `json:"error,omitempty"`
 }
 
 type yaraHealthComponent struct {
@@ -88,12 +115,20 @@ type feedsHealthComponent struct {
 	Counts map[string]int `json:"counts"`
 }
 
+type sseBusHealthComponent struct {
+	Status            string `json:"status"`
+	ListenerConnected bool   `json:"listener_connected"`
+	LastEventID       uint64 `json:"last_event_id"`
+}
+
 type healthComponents struct {
-	Database healthComponent      `json:"database"`
-	Rspamd   healthComponent      `json:"rspamd"`
-	ClamAV   healthComponent      `json:"clamav"`
-	YARA     yaraHealthComponent  `json:"yara"`
-	Feeds    feedsHealthComponent `json:"feeds"`
+	Database   healthComponent            `json:"database"`
+	Rspamd     healthComponent            `json:"rspamd"`
+	ClamAV     healthComponent            `json:"clamav"`
+	YARA       yaraHealthComponent        `json:"yara"`
+	Feeds      feedsHealthComponent       `json:"feeds"`
+	EMLStorage *emlStorageHealthComponent `json:"eml_storage,omitempty"`
+	SSEBus     *sseBusHealthComponent     `json:"sse_bus,omitempty"`
 }
 
 type statsToday struct {
@@ -188,6 +223,37 @@ func (h *HealthHandler) GetHealth(w http.ResponseWriter, r *http.Request) {
 		feedCounts = map[string]int{}
 	}
 	components.Feeds = feedsHealthComponent{Status: "healthy", Counts: feedCounts}
+
+	// EML object storage (S3) is probed with a cached HeadBucket. A failure is
+	// reported as degraded: mail keeps flowing into the spool, but downloads
+	// and rescans may answer 503 until the backend recovers.
+	if h.eml != nil {
+		comp := &emlStorageHealthComponent{Status: "healthy", Backend: h.eml.Backend()}
+		if err := h.eml.HealthCheck(ctx); err != nil {
+			h.log.Error("health check failed", "component", "eml_storage", "err", err)
+			comp.Status = "unhealthy"
+			comp.Error = "component unreachable"
+			mu.Lock()
+			allHealthy = false
+			mu.Unlock()
+		}
+		components.EMLStorage = comp
+	}
+
+	// Dashboard bus state is informational: without LISTEN the bus falls back
+	// to polling, so a dropped listener degrades latency but not delivery.
+	if h.sseBus != nil {
+		info := h.sseBus.Health()
+		comp := &sseBusHealthComponent{
+			Status:            "healthy",
+			ListenerConnected: info.ListenerConnected,
+			LastEventID:       info.LastEventID,
+		}
+		if !info.ListenerConnected {
+			comp.Status = "degraded"
+		}
+		components.SSEBus = comp
+	}
 
 	today := time.Now().Format("2006-01-02")
 	// Daily stats are per organization; the public health endpoint has no

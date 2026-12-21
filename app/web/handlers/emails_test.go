@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
@@ -181,7 +182,7 @@ func TestDownloadEMLWritesAuditLog(t *testing.T) {
 	h := NewEmailsHandler(gdb, store)
 
 	raw := []byte("From: sender@example.com\r\nSubject: hi\r\n\r\nbody")
-	path, err := store.WriteKey("alice@example.com", "<a1@evil.test>", "alice@example.com:INBOX:7", raw)
+	path, err := store.WriteKey(context.Background(), "alice@example.com", "<a1@evil.test>", "alice@example.com:INBOX:7", raw)
 	if err != nil {
 		t.Fatalf("store eml: %v", err)
 	}
@@ -209,7 +210,7 @@ func TestPreviewEMLWritesAuditLog(t *testing.T) {
 	h := NewEmailsHandler(gdb, store)
 
 	raw := []byte("From: sender@example.com\r\nSubject: hi\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hello <b>world</b></p>")
-	path, err := store.WriteKey("alice@example.com", "<a1@evil.test>", "alice@example.com:INBOX:7", raw)
+	path, err := store.WriteKey(context.Background(), "alice@example.com", "<a1@evil.test>", "alice@example.com:INBOX:7", raw)
 	if err != nil {
 		t.Fatalf("store eml: %v", err)
 	}

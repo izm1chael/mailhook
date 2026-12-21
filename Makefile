@@ -14,7 +14,7 @@ ONNX_LIB     ?= /usr/local/lib
         package-deb package-rpm package-deb-ai package-rpm-ai \
         models-dl models-bert models-dga bench bench-ai \
         simulate simulate-assert simulate-json setup-password \
-        bench-live bench-live-up bench-live-down
+        bench-live bench-live-up bench-live-down ha-chaos
 
 build:
 	@mkdir -p bin
@@ -189,6 +189,12 @@ bench-live-up:
 
 bench-live-down:
 	docker compose -f docker-compose.bench.yml down
+
+# Two-replica HA chaos test: shared PostgreSQL + one IMAP account, SIGKILL of
+# the lease owner, takeover, exactly-once scans and graceful lease release.
+# Requires Docker, PostgreSQL and GreenMail; see docs/HA.md.
+ha-chaos:
+	bash scripts/ha-chaos.sh
 
 # Generate a bcrypt hash for MAILHOOK_ADMIN_PASSWORD_BCRYPT.
 # Portable /bin/sh: the password is read without echo where the terminal

@@ -2,6 +2,7 @@ package auth
 
 import (
 	"encoding/base64"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -187,9 +188,8 @@ func TestSCIMBearerOnly(t *testing.T) {
 		{"missing", func(r *http.Request) {}, http.StatusUnauthorized},
 		{"basic scheme", func(r *http.Request) { r.Header.Set("Authorization", "Basic "+raw) }, http.StatusUnauthorized},
 	}
-	for _, tc := range cases {
+	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			// A fresh authenticator per case keeps failure buckets independent.
 			handler := NewSCIMTokenAuth(gdb).Require(nil, func(w http.ResponseWriter, r *http.Request) {
 				if SCIMPrincipalFromContext(r) == nil {
 					t.Error("principal missing from context")
@@ -197,6 +197,9 @@ func TestSCIMBearerOnly(t *testing.T) {
 				w.WriteHeader(http.StatusNoContent)
 			})
 			req := httptest.NewRequest(http.MethodGet, "/scim/Users", nil)
+			// The failure limiter is shared through the database, so each case
+			// uses its own client IP to stay independent of the others.
+			req.RemoteAddr = fmt.Sprintf("192.0.2.%d:1234", i+10)
 			tc.set(req)
 			rec := httptest.NewRecorder()
 			handler(rec, req)

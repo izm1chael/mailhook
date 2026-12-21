@@ -4,9 +4,13 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/izm1chael/mailhook/db"
+	"github.com/izm1chael/mailhook/testdb"
 )
 
 // TestShutdownGateWaitsForInFlightWork verifies close() prevents new work and
@@ -71,6 +75,41 @@ func TestShutdownGateConcurrentBeginClose(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatal("wait did not return after concurrent callers finished")
 		}
+	}
+}
+
+// TestReleaseWorkLeasesAtShutdown: the final shutdown step deletes every lease
+// owned by this process (so successors take over immediately) and leaves other
+// replicas' leases alone.
+func TestReleaseWorkLeasesAtShutdown(t *testing.T) {
+	gdb, err := testdb.OpenPath(t, filepath.Join(t.TempDir(), "shutdown-leases.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = gdb.Close() })
+	if err := gdb.Migrate(); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	ctx := context.Background()
+	for _, name := range []string{"imap:account-a", "connector:1:subs", "connector:1:mailbox:2"} {
+		if _, ok, err := gdb.ClaimWorkLease(ctx, name, db.WorkLeaseOwner(), time.Minute); err != nil || !ok {
+			t.Fatalf("claim %s: ok=%v err=%v", name, ok, err)
+		}
+	}
+	if _, ok, err := gdb.ClaimWorkLease(ctx, "imap:account-b", "other-replica", time.Minute); err != nil || !ok {
+		t.Fatalf("claim other replica: ok=%v err=%v", ok, err)
+	}
+
+	releaseWorkLeases(gdb, testLogger())
+
+	var count int64
+	gdb.Model(&db.WorkLease{}).Where("owner = ?", db.WorkLeaseOwner()).Count(&count)
+	if count != 0 {
+		t.Errorf("this process still owns %d leases after shutdown cleanup", count)
+	}
+	gdb.Model(&db.WorkLease{}).Where("owner = ?", "other-replica").Count(&count)
+	if count != 1 {
+		t.Errorf("other replica's leases = %d, want 1 untouched", count)
 	}
 }
 

@@ -105,7 +105,7 @@ type SSEBroadcaster interface {
 // for a single email message.
 type Pipeline struct {
 	scanners  []Scanner
-	store     *storage.Store
+	store     storage.EMLStore
 	gdb       *db.DB
 	actions   connectors.Actions
 	hub       SSEBroadcaster
@@ -136,7 +136,7 @@ func (p *Pipeline) SetMISPEnqueuer(e MISPEnqueuer) { p.misp = e }
 // pipeline instances; pass nil to create a per-instance semaphore (useful in tests).
 func New(
 	scanners []Scanner,
-	store *storage.Store,
+	store storage.EMLStore,
 	gdb *db.DB,
 	actions connectors.Actions,
 	hub SSEBroadcaster,
@@ -339,7 +339,7 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 	// by a whitelist entry. Immediate quarantine without scanning.
 	if bl := p.matchBlocklist(email); bl != nil {
 		vd := decided("quarantine", "SPAM", "blocklisted: "+bl.Entry, 1.0, nil)
-		emlPath, _ := p.store.WriteKey(accountName, email.MessageID, ref.DedupKey(), raw)
+		emlPath, _ := p.store.WriteKey(ctx, accountName, email.MessageID, ref.DedupKey(), raw)
 		rec := p.buildScanRecord(email, vd, emlPath)
 		rec.Source = source
 		rec.DMARCReportCount = dmarcReports
@@ -385,9 +385,9 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 	if wl := p.matchWhitelist(email); wl != nil {
 		if wl.BypassScan && senderAuthAligned(email) {
 			vd := decided("pass", "CLEAN", "whitelisted (bypass): "+wl.Entry, 1.0, nil)
-			emlPath, _ := p.store.WriteKey(accountName, email.MessageID, ref.DedupKey(), raw)
+			emlPath, _ := p.store.WriteKey(ctx, accountName, email.MessageID, ref.DedupKey(), raw)
 			if !hot.EMLCleanRetain && emlPath != "" {
-				p.store.Delete(emlPath) //nolint:errcheck
+				p.store.Delete(ctx, emlPath) //nolint:errcheck
 				emlPath = ""
 			}
 			rec := p.buildScanRecord(email, vd, emlPath)
@@ -437,7 +437,7 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 	}
 
 	// Persist EML before scanning so we have it even if the scan panics
-	emlPath, err := p.store.WriteKey(accountName, email.MessageID, ref.DedupKey(), raw)
+	emlPath, err := p.store.WriteKey(ctx, accountName, email.MessageID, ref.DedupKey(), raw)
 	if err != nil {
 		log.Warn("eml store failed", "err", err)
 	}
@@ -542,7 +542,7 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 
 	// EML clean-retain: delete EML for CLEAN mail if not configured to keep it
 	if !hot.EMLCleanRetain && vd.Verdict == db.VerdictClean && emlPath != "" {
-		if err := p.store.Delete(emlPath); err == nil {
+		if err := p.store.Delete(ctx, emlPath); err == nil {
 			emlPath = ""
 		}
 	}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"testing"
 	"time"
@@ -35,7 +36,7 @@ func TestRunDailyMaintenanceSkipsAnchorWhileRestoreStale(t *testing.T) {
 		t.Fatalf("mark stale: %v", err)
 	}
 
-	runDailyMaintenance(cfg, gdb, store, maintenanceTestLogger())
+	runDailyMaintenance(context.Background(), cfg, gdb, store, maintenanceTestLogger())
 	if data, _ := os.ReadFile(anchorPath); string(data) != sentinel {
 		t.Error("maintenance re-anchored the chain while the restore was unacknowledged")
 	}
@@ -43,7 +44,12 @@ func TestRunDailyMaintenanceSkipsAnchorWhileRestoreStale(t *testing.T) {
 	if err := handlers.ClearAuditAnchorStale(dir); err != nil {
 		t.Fatalf("clear stale: %v", err)
 	}
-	runDailyMaintenance(cfg, gdb, store, maintenanceTestLogger())
+	// The second run is a separate day's worth of work for this test: clear the
+	// once-per-day marker so maintenance executes again.
+	if err := gdb.Exec("DELETE FROM maintenance_runs").Error; err != nil {
+		t.Fatalf("reset maintenance marker: %v", err)
+	}
+	runDailyMaintenance(context.Background(), cfg, gdb, store, maintenanceTestLogger())
 	if data, _ := os.ReadFile(anchorPath); string(data) == sentinel {
 		t.Error("maintenance did not re-anchor after acknowledgement")
 	}

@@ -42,6 +42,13 @@ data:
   # Ingress controller / reverse proxy CIDRs so X-Forwarded-For is trusted.
   MAILHOOK_TRUSTED_PROXIES: ""
   MAILHOOK_INSECURE_COOKIES: "false"
+  # Multi-replica EML archive on S3 (optional; see docs/HA.md). Credentials
+  # belong in mailhook-secrets, never here.
+  # MAILHOOK_EML_STORE: "s3"
+  # MAILHOOK_S3_BUCKET: "mailhook-eml"
+  # MAILHOOK_S3_REGION: "eu-west-1"
+  # MAILHOOK_S3_ENDPOINT: "http://minio:9000"
+  # MAILHOOK_S3_FORCE_PATH_STYLE: "true"
 ---
 # IMAP accounts. Leave "accounts: []" to manage mailboxes from the web UI,
 # or fill it in following config.example.yaml in the repository.

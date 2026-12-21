@@ -236,3 +236,91 @@ func TestRecoveryIgnoresStoredUIDsAfterUIDValidityChange(t *testing.T) {
 		t.Fatalf("persisted UIDValidity = %d, want 1", stored.UIDValidity)
 	}
 }
+
+// TestManagerSeedsUIDValidityOnStandby: a replica that does not own the
+// account lease still seeds the UIDVALIDITY baseline so its action handlers
+// can detect a mailbox rebuild.
+func TestManagerSeedsUIDValidityOnStandby(t *testing.T) {
+	if !testdb.Postgres(t) {
+		t.Skip("standby replicas need real Postgres exclusivity")
+	}
+	gdb := newInternalTestDB(t)
+
+	org, err := gdb.EnsureOrganization("standby-org", "Standby")
+	if err != nil {
+		t.Fatalf("ensure organization: %v", err)
+	}
+	conn := db.Connector{OrganizationID: org.ID, Provider: connectors.ProviderIMAP, Name: "standby-account", Mode: "legacy", Enabled: true, Status: db.ConnectorStatusActive}
+	if err := gdb.UpsertConnector(&conn); err != nil {
+		t.Fatalf("upsert connector: %v", err)
+	}
+	if err := gdb.UpsertManagedMailbox(&db.ManagedMailbox{
+		OrganizationID: org.ID, ConnectorID: conn.ID, ExternalID: "standby-account",
+		Address: "user@example.com", InboxFolderID: "INBOX", Enabled: true, UIDValidity: 4242,
+	}); err != nil {
+		t.Fatalf("upsert mailbox: %v", err)
+	}
+
+	acfg := config.AccountConfig{Name: "standby-account", Host: "127.0.0.1", Port: 1, User: "u", Pass: "p", Mailbox: "INBOX", Quarantine: "Quarantine"}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	noop := func(context.Context, string, []byte, uint32, string) {}
+
+	owner := NewManager(ctx, gdb, discardLogger())
+	owner.SetLeaseOwner("owner")
+	owner.SetLeaseRetry(50 * time.Millisecond)
+	if err := owner.Start(acfg, noop); err != nil {
+		t.Fatalf("owner Start: %v", err)
+	}
+	waitForOwner := func() {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			var lease db.WorkLease
+			if err := gdb.Where("name = ?", "imap:"+acfg.Name).First(&lease).Error; err == nil && lease.Owner == "owner" {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("owner never acquired the account lease")
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+	waitForOwner()
+
+	// Forget the baseline the owner seeded: only the standby can restore it.
+	key := uidValidityKey(acfg.Name, acfg.Mailbox)
+	uidValidity.mu.Lock()
+	delete(uidValidity.values, key)
+	uidValidity.mu.Unlock()
+
+	standby := NewManager(ctx, gdb, discardLogger())
+	standby.SetLeaseOwner("standby")
+	standby.SetLeaseRetry(50 * time.Millisecond)
+	if err := standby.Start(acfg, noop); err != nil {
+		t.Fatalf("standby Start: %v", err)
+	}
+	if !standby.IsRunning(acfg.Name) {
+		t.Fatal("standby does not manage the account")
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		uidValidity.mu.Lock()
+		seeded := uidValidity.values[key]
+		uidValidity.mu.Unlock()
+		if seeded == 4242 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("standby did not seed UIDVALIDITY (got %d, want 4242)", seeded)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	var lease db.WorkLease
+	if err := gdb.Where("name = ?", "imap:"+acfg.Name).First(&lease).Error; err != nil {
+		t.Fatalf("load account lease: %v", err)
+	}
+	if lease.Owner != "owner" {
+		t.Fatalf("account lease owner = %q, want owner", lease.Owner)
+	}
+}

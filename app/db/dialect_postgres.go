@@ -88,14 +88,21 @@ func (postgresDialect) LikeClause(column string) string { return column + " ILIK
 
 // ── locking ────────────────────────────────────────────────────────────────
 
+// advisoryLockExpr renders the advisory-lock key for one placeholder: the
+// logical lock name hashed together with the current schema. The schema is part
+// of the key so independent databases (or per-test schemas in one cluster)
+// never contend, and every lock site uses the same expression.
+func advisoryLockExpr(placeholder string) string {
+	return "hashtextextended(" + placeholder + " || ':' || current_schema(), 0)"
+}
+
 // LockXact takes a transaction-scoped advisory lock keyed by the logical lock
-// name and the current schema. The schema is part of the key so independent
-// databases (or per-test schemas in one cluster) never contend.
+// name and the current schema.
 func (postgresDialect) LockXact(tx *gorm.DB, key string) error {
 	if tx == nil {
 		return errors.New("advisory lock requires a transaction")
 	}
-	if err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtextextended(? || ':' || current_schema(), 0))`, key).Error; err != nil {
+	if err := tx.Exec(`SELECT pg_advisory_xact_lock(`+advisoryLockExpr("?")+`)`, key).Error; err != nil {
 		return fmt.Errorf("acquire advisory lock %q: %w", key, err)
 	}
 	return nil
@@ -125,7 +132,7 @@ func (postgresDialect) TryLockSession(gdb *gorm.DB, key string) (func() error, b
 	}
 	var locked bool
 	if err := conn.QueryRowContext(ctx,
-		`SELECT pg_try_advisory_lock(hashtextextended($1 || ':' || current_schema(), 0))`, key).Scan(&locked); err != nil {
+		`SELECT pg_try_advisory_lock(`+advisoryLockExpr("$1")+`)`, key).Scan(&locked); err != nil {
 		conn.Close()
 		lockDB.Close()
 		return nil, false, err
@@ -138,7 +145,7 @@ func (postgresDialect) TryLockSession(gdb *gorm.DB, key string) (func() error, b
 	release := func() error {
 		var unlocked bool
 		unlockErr := conn.QueryRowContext(ctx,
-			`SELECT pg_advisory_unlock(hashtextextended($1 || ':' || current_schema(), 0))`, key).Scan(&unlocked)
+			`SELECT pg_advisory_unlock(`+advisoryLockExpr("$1")+`)`, key).Scan(&unlocked)
 		closeErr := conn.Close()
 		dbCloseErr := lockDB.Close()
 		if unlockErr != nil {
@@ -156,6 +163,65 @@ func (postgresDialect) TryLockSession(gdb *gorm.DB, key string) (func() error, b
 		return nil
 	}
 	return release, true, nil
+}
+
+// AcquireLeader takes a long-lived singleton lease on a dedicated connection.
+// The session advisory lock (schema-scoped like every other lock) is the
+// authority; the epoch in cluster_leases is bumped only while holding it, so it
+// is a monotonic fencing token across leader changes.
+func (postgresDialect) AcquireLeader(ctx context.Context, gdb *gorm.DB, key string, ttl time.Duration) (*LeaderLock, bool, error) {
+	dialector, ok := gdb.Dialector.(*postgres.Dialector)
+	if !ok || dialector.Config == nil {
+		return nil, false, errors.New("leader lock requires the Postgres driver")
+	}
+	if ttl <= 0 {
+		ttl = defaultLeaderTTL
+	}
+	lockDB, err := sql.Open("pgx", dialector.DSN)
+	if err != nil {
+		return nil, false, err
+	}
+	lockDB.SetMaxOpenConns(1)
+	lockDB.SetMaxIdleConns(1)
+	conn, err := lockDB.Conn(ctx)
+	if err != nil {
+		lockDB.Close()
+		return nil, false, err
+	}
+	var locked bool
+	if err := conn.QueryRowContext(ctx,
+		`SELECT pg_try_advisory_lock(`+advisoryLockExpr("$1")+`)`, key).Scan(&locked); err != nil {
+		conn.Close()
+		lockDB.Close()
+		return nil, false, fmt.Errorf("try leader lock %q: %w", key, err)
+	}
+	if !locked {
+		conn.Close()
+		lockDB.Close()
+		return nil, false, nil
+	}
+	epoch, err := bumpLeaseEpoch(ctx, conn, key, ttl)
+	if err != nil {
+		// Best effort: give the lock back immediately instead of waiting for
+		// this connection to be garbage collected.
+		_, _ = conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock(`+advisoryLockExpr("$1")+`)`, key)
+		conn.Close()
+		lockDB.Close()
+		return nil, false, err
+	}
+	l := &LeaderLock{
+		key:    key,
+		epoch:  epoch,
+		conn:   conn,
+		sqlDB:  lockDB,
+		lost:   make(chan struct{}),
+		stopCh: make(chan struct{}),
+		done:   make(chan struct{}),
+		leader: true,
+	}
+	l.ctx, l.cancel = context.WithCancel(context.Background())
+	go l.heartbeatLoop(ttl)
+	return l, true, nil
 }
 
 // ── search (tsvector) ──────────────────────────────────────────────────────
