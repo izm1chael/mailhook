@@ -123,7 +123,7 @@ func runExport(args []string, stdout, stderr io.Writer) error {
 			return fmt.Errorf("-until: %w", err)
 		}
 	}
-	gdb, err := db.Open(*dbPath)
+	gdb, err := openDatabase(*dbPath)
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
 	}
@@ -270,7 +270,7 @@ func runTrain(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	if *dbPath != "" {
-		gdb, err := db.Open(*dbPath)
+		gdb, err := openDatabase(*dbPath)
 		if err != nil {
 			return fmt.Errorf("open database: %w", err)
 		}
@@ -612,7 +612,16 @@ func openOptionalDatabase(path string) (*db.DB, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, nil
 	}
-	return db.Open(path)
+	return openDatabase(path)
+}
+
+// openDatabase opens a MailHook database from a SQLite file path or a
+// Postgres DSN (postgres:// or postgresql://), matching app/db's dialect seam.
+func openDatabase(target string) (*db.DB, error) {
+	if strings.HasPrefix(target, "postgres://") || strings.HasPrefix(target, "postgresql://") {
+		return db.OpenConfig(db.DBConfig{Driver: db.PostgresDriver, DSN: target})
+	}
+	return db.Open(target)
 }
 
 // auditIfDatabase records the enterprise audit entry when a database is open.

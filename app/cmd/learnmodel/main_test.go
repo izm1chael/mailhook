@@ -44,7 +44,7 @@ func TestRunUsageAndExitCodes(t *testing.T) {
 func seedLearningDB(t *testing.T) (string, *db.DB) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "mailhook.db")
-	gdb, err := testdb.OpenPath(t, path)
+	target, gdb, err := testdb.OpenPathWithTarget(t, path)
 	if err != nil {
 		t.Fatalf("open db: %v", err)
 	}
@@ -85,7 +85,7 @@ func seedLearningDB(t *testing.T) (string, *db.DB) {
 			t.Fatalf("feedback: %v", err)
 		}
 	}
-	return path, gdb
+	return target, gdb
 }
 
 func TestExportTrainEvalFixtureAndStore(t *testing.T) {

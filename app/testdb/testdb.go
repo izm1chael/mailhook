@@ -34,9 +34,20 @@ func Postgres(t *testing.T) bool {
 // ignored; the schema is dropped when the test ends.
 func OpenPath(t *testing.T, sqlitePath string) (*db.DB, error) {
 	t.Helper()
+	_, gdb, err := OpenPathWithTarget(t, sqlitePath)
+	return gdb, err
+}
+
+// OpenPathWithTarget is OpenPath plus the CLI target for the same database:
+// the SQLite path, or the Postgres DSN pinned to the freshly created test
+// schema. Commands that open the database themselves (cmd/learnmodel) use it so
+// their tests run on both backends.
+func OpenPathWithTarget(t *testing.T, sqlitePath string) (string, *db.DB, error) {
+	t.Helper()
 	driver := strings.ToLower(strings.TrimSpace(os.Getenv(DriverEnv)))
 	if driver == "" || driver == db.SQLiteDriver {
-		return db.Open(sqlitePath)
+		gdb, err := db.Open(sqlitePath)
+		return sqlitePath, gdb, err
 	}
 	if driver != db.PostgresDriver {
 		t.Fatalf("%s=%q is not supported (want sqlite or postgres)", DriverEnv, driver)
@@ -48,16 +59,16 @@ func OpenPath(t *testing.T, sqlitePath string) (*db.DB, error) {
 
 	raw := make([]byte, 6)
 	if _, err := rand.Read(raw); err != nil {
-		return nil, fmt.Errorf("random schema name: %w", err)
+		return "", nil, fmt.Errorf("random schema name: %w", err)
 	}
 	schema := "mailhook_test_" + hex.EncodeToString(raw)
 
 	admin, err := db.OpenConfig(db.DBConfig{Driver: db.PostgresDriver, DSN: dsn, MaxOpenConns: 2, MaxIdleConns: 1})
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	if err := admin.Exec(fmt.Sprintf("CREATE SCHEMA %q", schema)).Error; err != nil { // #nosec G201 -- schema is generated hex, never user input
-		return nil, fmt.Errorf("create test schema %s: %w", schema, err)
+		return "", nil, fmt.Errorf("create test schema %s: %w", schema, err)
 	}
 	t.Cleanup(func() {
 		if err := admin.Exec(fmt.Sprintf("DROP SCHEMA IF EXISTS %q CASCADE", schema)).Error; err != nil { // #nosec G201 -- schema is generated hex, never user input
@@ -68,21 +79,22 @@ func OpenPath(t *testing.T, sqlitePath string) (*db.DB, error) {
 		}
 	})
 
+	target := withSearchPath(dsn, schema)
 	gdb, err := db.OpenConfig(db.DBConfig{
 		Driver:       db.PostgresDriver,
-		DSN:          withSearchPath(dsn, schema),
+		DSN:          target,
 		MaxOpenConns: 4,
 		MaxIdleConns: 2,
 	})
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	t.Cleanup(func() {
 		if sqlDB, err := gdb.DB.DB(); err == nil {
 			sqlDB.Close()
 		}
 	})
-	return gdb, nil
+	return target, gdb, nil
 }
 
 // withSearchPath points a Postgres DSN at one test schema. pgx forwards the

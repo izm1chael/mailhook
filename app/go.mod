@@ -1,6 +1,6 @@
 module github.com/izm1chael/mailhook
 
-go 1.26.3
+go 1.26.12
 
 require (
 	blitiri.com.ar/go/spf v1.6.0
