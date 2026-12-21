@@ -182,7 +182,7 @@ func (l *lexer) lexRadixNumber() {
 			break
 		}
 		if digits < 16 {
-			v = v*base + uint64(d)
+			v = v*base + d
 		}
 		digits++
 		l.pos++
@@ -306,19 +306,19 @@ func isIdentPart(c byte) bool {
 	return isIdentStart(c) || (c >= '0' && c <= '9') || c == '$'
 }
 
-func digitVal(c byte, base uint64) (int, bool) {
-	var v int
+func digitVal(c byte, base uint64) (uint64, bool) {
+	var v uint64
 	switch {
 	case c >= '0' && c <= '9':
-		v = int(c - '0')
+		v = uint64(c - '0')
 	case c >= 'a' && c <= 'f':
-		v = int(c-'a') + 10
+		v = uint64(c-'a') + 10
 	case c >= 'A' && c <= 'F':
-		v = int(c-'A') + 10
+		v = uint64(c-'A') + 10
 	default:
 		return 0, false
 	}
-	if uint64(v) >= base {
+	if v >= base {
 		return 0, false
 	}
 	return v, true

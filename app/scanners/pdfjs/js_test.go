@@ -187,3 +187,9 @@ func FuzzAnalyze(f *testing.F) {
 		_ = Classify(res, src)
 	})
 }
+
+func TestUnescapeUnicodeUses16BitParse(t *testing.T) {
+	if got, want := jsUnescape("%u0041%u00e9"), "Aé"; got != want {
+		t.Fatalf("jsUnescape = %q, want %q", got, want)
+	}
+}

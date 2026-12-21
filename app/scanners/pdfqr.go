@@ -364,6 +364,9 @@ func pdfUnpredict(data []byte, w, h, comps, predictor int) ([]byte, bool) {
 			filter = src[0]
 			src = src[1:]
 		case predictor >= 11:
+			if predictor > 15 {
+				return nil, false
+			}
 			filter = byte(predictor - 10)
 		}
 		cur := out[row*rowLen : (row+1)*rowLen]
@@ -383,7 +386,7 @@ func pdfUnpredict(data []byte, w, h, comps, predictor int) ([]byte, bool) {
 			case 2:
 				cur[i] = x + up
 			case 3:
-				cur[i] = x + byte((int(left)+int(up))/2)
+				cur[i] = x + pdfAvg(left, up)
 			case 4:
 				cur[i] = x + pdfPaeth(left, up, upLeft)
 			default:
@@ -393,6 +396,16 @@ func pdfUnpredict(data []byte, w, h, comps, predictor int) ([]byte, bool) {
 		copy(prev, cur)
 	}
 	return out, true
+}
+
+// pdfAvg returns floor((a+b)/2) using byte arithmetic only, so the result
+// provably fits in a byte.
+func pdfAvg(a, b byte) byte {
+	avg := a/2 + b/2
+	if a&1 == 1 && b&1 == 1 {
+		avg++
+	}
+	return avg
 }
 
 func pdfPaeth(a, b, c byte) byte {
@@ -529,14 +542,16 @@ func pdfReadURIValue(data []byte) string {
 		}
 	case '<':
 		i++
-		hi := -1
+		var hi byte
+		haveHi := false
 		for i < len(data) && data[i] != '>' {
 			if v, ok := pdfHexVal(data[i]); ok {
-				if hi < 0 {
-					hi = int(v)
+				if !haveHi {
+					hi = v
+					haveHi = true
 				} else {
-					raw = append(raw, byte(hi<<4|int(v)))
-					hi = -1
+					raw = append(raw, hi<<4|v)
+					haveHi = false
 				}
 			}
 			i++

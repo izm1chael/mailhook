@@ -433,5 +433,10 @@ func (w *scimGuardWriter) Write(b []byte) (int, error) {
 	if w.swallowed {
 		return len(b), nil
 	}
+	// Every SCIM response is JSON: never let a write default to a sniffable
+	// text/html content type, which would make echoed IdP values an XSS sink.
+	if w.Header().Get("Content-Type") == "" {
+		w.Header().Set("Content-Type", scim.ContentType)
+	}
 	return w.ResponseWriter.Write(b)
 }

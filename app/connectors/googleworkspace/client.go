@@ -29,7 +29,7 @@ import (
 
 const (
 	defaultGmailBaseURL   = "https://gmail.googleapis.com/gmail/v1"
-	defaultGoogleTokenURL = "https://oauth2.googleapis.com/token"
+	defaultGoogleTokenURL = "https://oauth2.googleapis.com/token" // #nosec G101 -- public OAuth endpoint URL, not a credential
 	gmailModifyScope      = "https://www.googleapis.com/auth/gmail.modify"
 	// gmailSettingsBasicScope reads forwarding, filters, send-as and POP/IMAP
 	// settings. Domain-wide delegation must authorize it for the service

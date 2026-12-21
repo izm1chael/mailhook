@@ -317,7 +317,7 @@ func NewMISPPublisher(cfg MISPPublishConfig, log *slog.Logger) (*MISPPublisher, 
 	if cfg.InsecureTLS {
 		// Explicit opt-in for self-signed MISP installs; TLS verification is
 		// on by default.
-		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // documented opt-in
+		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // #nosec G402 -- operator opt-in for self-signed MISP endpoints; TLS verification is on by default
 		log.Warn("misp publish: TLS certificate verification disabled")
 	}
 

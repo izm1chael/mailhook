@@ -15,7 +15,7 @@ import (
 const (
 	archiveTokenMemberExecutable = "archive_member_executable"
 	archiveTokenMemberOversized  = "archive_member_oversized"
-	archiveTokenEncrypted        = "archive_encrypted"
+	archiveTokenEncrypted        = "archive_encrypted" // #nosec G101 -- finding token identifier, not a credential
 	archiveTokenPasswordCracked  = "archive_password_cracked"
 	archiveTokenBomb             = "archive_bomb"
 	archiveTokenNested           = "archive_nested"

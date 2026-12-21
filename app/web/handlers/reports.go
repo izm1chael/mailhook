@@ -311,7 +311,7 @@ func parseJSONReport(r *http.Request) (db.ReportSubmission, error) {
 }
 
 func parseMultipartReport(r *http.Request) (db.ReportSubmission, error) {
-	if err := r.ParseMultipartForm(8 << 20); err != nil {
+	if err := r.ParseMultipartForm(8 << 20); err != nil { // #nosec G120 -- r.Body is capped by http.MaxBytesReader in HandleReport before parsing
 		return db.ReportSubmission{}, err
 	}
 	if r.MultipartForm != nil {

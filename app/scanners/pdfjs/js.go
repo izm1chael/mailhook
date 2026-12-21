@@ -199,7 +199,9 @@ func (l *jsLexer) lexString(quote byte) {
 				}
 			case 'u':
 				if l.pos+4 < len(l.src) {
-					if v, err := strconv.ParseUint(l.src[l.pos+1:l.pos+5], 16, 32); err == nil {
+					// A \uXXXX escape is exactly four hex digits, so parse it as a
+					// 16-bit value: it always fits in a rune.
+					if v, err := strconv.ParseUint(l.src[l.pos+1:l.pos+5], 16, 16); err == nil {
 						b.WriteRune(rune(v))
 						l.pos += 4
 					}

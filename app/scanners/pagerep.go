@@ -478,15 +478,19 @@ func analyzePageDOM(pageURL *url.URL, doc *goquery.Document, brands []protectedD
 		}
 	})
 
-	// javascript: links.
+	// Active-content links: javascript:, vbscript: and inline HTML data URIs.
 	jsLinks := 0
 	doc.Find("a[href]").Each(func(_ int, link *goquery.Selection) {
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(link.AttrOr("href", ""))), "javascript:") {
+		href := strings.ToLower(strings.TrimSpace(link.AttrOr("href", "")))
+		switch {
+		case strings.HasPrefix(href, "javascript:"),
+			strings.HasPrefix(href, "vbscript:"),
+			strings.HasPrefix(href, "data:text/html"):
 			jsLinks++
 		}
 	})
 	if jsLinks > 0 {
-		add("page_js_links", fmt.Sprintf("%d javascript: link(s)", jsLinks))
+		add("page_js_links", fmt.Sprintf("%d active-content link(s)", jsLinks))
 	}
 
 	// Obfuscated inline script (decode-then-execute chains).

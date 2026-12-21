@@ -1119,7 +1119,7 @@ func BootstrapSummaryMetrics(samples []ScoredSample, n int, seed int64) Bootstra
 	if len(samples) == 0 {
 		return out
 	}
-	rng := rand.New(rand.NewSource(seed))
+	rng := rand.New(rand.NewSource(seed)) // #nosec G404 -- non-security use: deterministic bootstrap resampling seeded for reproducibility
 	resample := make([]ScoredSample, len(samples))
 	const stats = 7
 	values := make([][]float64, stats)
@@ -1410,7 +1410,7 @@ func SplitSamples(samples []EvalSample, mode SplitMode, trainFraction float64, s
 		for i := range idx {
 			idx[i] = i
 		}
-		rng := rand.New(rand.NewSource(seed))
+		rng := rand.New(rand.NewSource(seed)) // #nosec G404 -- non-security use: deterministic bootstrap resampling seeded for reproducibility
 		rng.Shuffle(len(idx), func(i, j int) { idx[i], idx[j] = idx[j], idx[i] })
 		cut := clampCut(int(math.Round(trainFraction*float64(len(samples)))), len(samples))
 		trainIdx, testIdx := append([]int(nil), idx[:cut]...), append([]int(nil), idx[cut:]...)
@@ -1446,7 +1446,7 @@ func SplitSamples(samples []EvalSample, mode SplitMode, trainFraction float64, s
 			return nil, nil, fmt.Errorf("group split needs at least 2 distinct groups, got %d", len(keys))
 		}
 		sort.Strings(keys)
-		rng := rand.New(rand.NewSource(seed))
+		rng := rand.New(rand.NewSource(seed)) // #nosec G404 -- non-security use: deterministic bootstrap resampling seeded for reproducibility
 		rng.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
 		target := int(math.Round(trainFraction * float64(len(samples))))
 		for gi, k := range keys {

@@ -310,7 +310,7 @@ func (i *ReportIntake) storeRawEML(raw []byte, now time.Time) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
 		return "", fmt.Errorf("create report EML dir: %w", err)
 	}
-	f, err := os.OpenFile(abs, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := os.OpenFile(abs, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- abs is the data dir joined with a date path and the content sha256
 	if err != nil {
 		if os.IsExist(err) {
 			return rel, nil

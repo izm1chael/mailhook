@@ -44,6 +44,9 @@ const (
 	argon2MaxMemory      = 256 * 1024 // KiB, 256 MiB
 	argon2MaxIterations  = 10
 	argon2MaxParallelism = 16
+	// argon2MaxKeyLength caps the decoded key so its length always fits in
+	// the uint32 argon2.IDKey expects.
+	argon2MaxKeyLength = 1024
 )
 
 // ErrInvalidPasswordHash reports a hash that is neither Argon2id nor bcrypt.
@@ -79,7 +82,7 @@ func VerifyPassword(password, encoded string) bool {
 		if err != nil {
 			return false
 		}
-		got := argon2.IDKey([]byte(password), salt, params.iterations, params.memory, params.parallelism, uint32(len(want)))
+		got := argon2.IDKey([]byte(password), salt, params.iterations, params.memory, params.parallelism, uint32(len(want))) // #nosec G115 -- parseArgon2id caps the key at argon2MaxKeyLength
 		return subtle.ConstantTimeCompare(got, want) == 1
 	}
 	if strings.HasPrefix(encoded, "$2") {
@@ -150,7 +153,7 @@ func parseArgon2id(encoded string) (argon2Params, []byte, []byte, error) {
 		return params, nil, nil, ErrInvalidPasswordHash
 	}
 	key, err := base64.RawStdEncoding.DecodeString(parts[5])
-	if err != nil || len(key) < 16 {
+	if err != nil || len(key) < 16 || len(key) > argon2MaxKeyLength {
 		return params, nil, nil, ErrInvalidPasswordHash
 	}
 	return params, salt, key, nil

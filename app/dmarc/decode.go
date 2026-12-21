@@ -151,6 +151,9 @@ func readZipEntry(file *zip.File, limit int64) ([]byte, error) {
 	defer rc.Close()
 	// The declared uncompressed size is attacker-controlled, so it is only
 	// used to fail fast; the LimitReader enforces the real cap.
+	if limit < 0 {
+		return nil, fmt.Errorf("dmarc: zip entry %q: invalid size limit", file.Name)
+	}
 	if file.UncompressedSize64 > uint64(limit) {
 		return nil, fmt.Errorf("%w: zip entry %q > %d bytes", ErrTooLarge, file.Name, limit)
 	}

@@ -106,7 +106,15 @@ func main() {
 		StatementTimeout: cfg.DBStatementTimeout,
 	})
 	if err != nil {
-		log.Error("db open failed", "err", err)
+		// The DSN (and driver errors that echo it) can contain the database
+		// password; never log the raw error.
+		detail := err.Error()
+		for _, secret := range []string{cfg.PostgresPassword, cfg.PostgresDSN} {
+			if secret != "" {
+				detail = strings.ReplaceAll(detail, secret, "[REDACTED]")
+			}
+		}
+		log.Error("db open failed", "driver", cfg.DBDriver, "err", detail)
 		os.Exit(1)
 	}
 	// Close the underlying connection on shutdown (SQLite flushes WAL and
@@ -1678,7 +1686,7 @@ func runSingletonLoop(ctx context.Context, gdb *db.DB, key string, log *slog.Log
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(singletonRetryDelay + rand.N(singletonRetryDelay)):
+		case <-time.After(singletonRetryDelay + rand.N(singletonRetryDelay)): // #nosec G404 -- non-security use: retry jitter, not a token or nonce
 		}
 	}
 }

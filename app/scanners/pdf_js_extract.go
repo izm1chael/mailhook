@@ -214,7 +214,8 @@ func pdfReadHexString(data []byte, open int) ([]byte, int, bool) {
 		return nil, open, false
 	}
 	var out []byte
-	hi := -1
+	var hi byte
+	haveHi := false
 	pos := open + 1
 	for pos < len(data) {
 		c := data[pos]
@@ -226,18 +227,19 @@ func pdfReadHexString(data []byte, open int) ([]byte, int, bool) {
 		if !ok {
 			continue
 		}
-		if hi < 0 {
-			hi = int(v)
+		if !haveHi {
+			hi = v
+			haveHi = true
 			continue
 		}
-		out = append(out, byte(hi<<4|int(v)))
-		hi = -1
+		out = append(out, hi<<4|v)
+		haveHi = false
 		if len(out) >= pdfJSMaxBlobBytes {
 			break
 		}
 	}
-	if hi >= 0 {
-		out = append(out, byte(hi<<4))
+	if haveHi {
+		out = append(out, hi<<4)
 	}
 	return out, pos, true
 }

@@ -204,7 +204,7 @@ func (postgresDialect) AcquireLeader(ctx context.Context, gdb *gorm.DB, key stri
 	if err != nil {
 		// Best effort: give the lock back immediately instead of waiting for
 		// this connection to be garbage collected.
-		_, _ = conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock(`+advisoryLockExpr("$1")+`)`, key)
+		_, _ = conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock(`+advisoryLockExpr("$1")+`)`, key) // #nosec G202 -- advisoryLockExpr is a constant SQL fragment and key is a bound $1 argument
 		conn.Close()
 		lockDB.Close()
 		return nil, false, err

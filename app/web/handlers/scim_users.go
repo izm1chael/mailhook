@@ -25,8 +25,8 @@ const (
 	ActionSCIMGroupCreated    = "SCIM_GROUP_CREATED"
 	ActionSCIMGroupUpdated    = "SCIM_GROUP_UPDATED"
 	ActionSCIMGroupDeleted    = "SCIM_GROUP_DELETED"
-	ActionSCIMTokenCreated    = "SCIM_TOKEN_CREATED"
-	ActionSCIMTokenRevoked    = "SCIM_TOKEN_REVOKED"
+	ActionSCIMTokenCreated    = "SCIM_TOKEN_CREATED" // #nosec G101 -- audit action name, not a credential
+	ActionSCIMTokenRevoked    = "SCIM_TOKEN_REVOKED" // #nosec G101 -- audit action name, not a credential
 )
 
 // userFilterAttrs is the whitelist of filterable User attributes. Names are

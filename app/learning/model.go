@@ -387,5 +387,7 @@ func Bucket(token string, dim int) int {
 	if dim <= 0 {
 		return 0
 	}
-	return int(FNV1a(token) % uint64(dim))
+	// The modulo result is strictly below dim, and dim is a positive int, so
+	// the conversion cannot overflow.
+	return int(FNV1a(token) % uint64(dim)) // #nosec G115 -- remainder is bounded by dim, a positive int
 }

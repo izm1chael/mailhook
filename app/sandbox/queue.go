@@ -637,7 +637,7 @@ func (q *Queue) SaveArtifact(sha string, data []byte) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(absPath), 0o700); err != nil {
 		return "", fmt.Errorf("create artifact dir: %w", err)
 	}
-	f, err := os.OpenFile(absPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := os.OpenFile(absPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- absPath is validated by artifactAbs
 	if err != nil {
 		if errors.Is(err, fs.ErrExist) {
 			return relPath, nil

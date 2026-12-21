@@ -16,18 +16,18 @@ const (
 	TokenMshta            = "vba_mshta"              // mshta invocation
 	TokenWscript          = "vba_wscript"            // wscript/cscript invocation
 	TokenDownload         = "vba_download"           // network fetch / URLDownloadToFile / HTTP object
-	TokenFileWriteStartup = "vba_file_write_startup" // file written to a startup path
+	TokenFileWriteStartup = "vba_file_write_startup" // #nosec G101 -- behavioural token identifier, not a credential (file written to a startup path)
 	TokenRegistryRun      = "vba_registry_run"       // registry Run/RunOnce persistence
 	TokenScheduledTask    = "vba_scheduled_task"     // scheduled task creation
 	TokenWMI              = "vba_wmi"                // WMI process/startup access
-	TokenCredentialAccess = "vba_credential_access"  // credential/browser-secret access
+	TokenCredentialAccess = "vba_credential_access"  // #nosec G101 -- behavioural token identifier, not a credential (credential/browser-secret access)
 	TokenEnviron          = "vba_environ"            // Environ() environment access
 	TokenEncoded          = "vba_encoded"            // base64/hex-looking origin data
-	TokenObfuscation      = "vba_obfuscation"        // string obfuscation constructs
+	TokenObfuscation      = "vba_obfuscation"        // #nosec G101 -- behavioural token identifier, not a credential (string obfuscation constructs)
 	TokenURL              = "vba_url"                // recovered URL
 	TokenIP               = "vba_ip"                 // recovered IP address
 	TokenSandboxEvasion   = "vba_sandbox_evasion"    // sandbox/VM/debugger checks
-	TokenDownloadExecute  = "vba_download_execute"   // download and execute in one call graph
+	TokenDownloadExecute  = "vba_download_execute"   // #nosec G101 -- behavioural token identifier, not a credential (download and execute in one call graph)
 	TokenEncodedExecute   = "vba_encoded_execute"    // encoded payload reaches an exec sink
 )
 

@@ -88,7 +88,7 @@ func newSSRFSafeClient() *http.Client {
 				if err != nil {
 					return nil, fmt.Errorf("ssrf: invalid addr %q: %w", addr, err)
 				}
-				ips, err := net.LookupHost(host)
+				ips, err := net.LookupHost(host) // #nosec G704 -- host is resolved once here and the connection is pinned to the validated public IP
 				if err != nil || len(ips) == 0 {
 					return nil, fmt.Errorf("ssrf: cannot resolve %q: %w", host, err)
 				}

@@ -117,3 +117,18 @@ func TestOldArgon2ParamsVerifyAndRehash(t *testing.T) {
 		t.Fatal("hash with weaker parameters should need a rehash")
 	}
 }
+
+func TestVerifyPasswordRejectsOversizedArgon2Key(t *testing.T) {
+	salt := make([]byte, argon2SaltLength)
+	key := make([]byte, argon2MaxKeyLength+1)
+	encoded := fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s", argon2.Version,
+		argon2Memory, argon2Iterations, argon2Parallelism,
+		base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(key))
+
+	if VerifyPassword("pw", encoded) {
+		t.Fatal("hash with an oversized key verified")
+	}
+	if !NeedsRehash(encoded) {
+		t.Fatal("hash with an oversized key should need a rehash")
+	}
+}

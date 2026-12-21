@@ -207,3 +207,20 @@ func TestPDFObjectGraphJSStream(t *testing.T) {
 		t.Fatalf("JS stream not collected: %q", scan.js)
 	}
 }
+
+func TestPDFReadHexStringOddNibble(t *testing.T) {
+	out, _, ok := pdfReadHexString([]byte("<414>"), 0)
+	if !ok {
+		t.Fatal("hex string was rejected")
+	}
+	if !bytes.Equal(out, []byte{0x41, 0x40}) {
+		t.Fatalf("out = % x, want 41 40", out)
+	}
+	out, _, ok = pdfReadHexString([]byte("<4a4B>"), 0)
+	if !ok {
+		t.Fatal("hex string was rejected")
+	}
+	if !bytes.Equal(out, []byte{0x4a, 0x4b}) {
+		t.Fatalf("out = % x, want 4a 4b", out)
+	}
+}

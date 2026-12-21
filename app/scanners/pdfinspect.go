@@ -254,7 +254,7 @@ func pdfStatsFindings(filename string, st pdfStats) []PDFFinding {
 		}
 	}
 	if len(st.obfuscated) > 0 {
-		out = append(out, PDFFinding{
+		out = append(out, PDFFinding{ // #nosec G101 -- finding token identifier, not a credential
 			Filename: filename,
 			Token:    "pdf_obfuscated_name",
 			Count:    len(st.obfuscated),
@@ -262,7 +262,7 @@ func pdfStatsFindings(filename string, st pdfStats) []PDFFinding {
 		})
 	}
 	if st.eofMarkers > 1 || st.prevMarkers > 0 {
-		out = append(out, PDFFinding{
+		out = append(out, PDFFinding{ // #nosec G101 -- finding token identifier, not a credential
 			Filename: filename,
 			Token:    "pdf_incremental_update",
 			Count:    st.eofMarkers,

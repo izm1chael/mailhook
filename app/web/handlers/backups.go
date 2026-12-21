@@ -305,7 +305,7 @@ func (s *BackupStore) Open(name string) (*os.File, os.FileInfo, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	f, err := os.Open(path)
+	f, err := os.Open(path) // #nosec G304 -- path comes from resolve(), which allowlists the basename and rejects symlinks
 	if err != nil {
 		return nil, nil, err
 	}
@@ -368,7 +368,7 @@ func (s *BackupStore) resolve(name string) (string, os.FileInfo, error) {
 	if filepath.Dir(path) != filepath.Clean(s.Dir()) {
 		return "", nil, ErrInvalidBackupName
 	}
-	fi, err := os.Lstat(path)
+	fi, err := os.Lstat(path) // #nosec G703 -- name is allowlisted by backupNameRE and contained under the backup dir before Lstat
 	if err != nil {
 		return "", nil, err
 	}
@@ -494,7 +494,7 @@ type RestoreValidationOptions struct {
 // schema version, required tables, encryption-key compatibility and
 // (optionally) the audit hash chain. It never modifies the file.
 func ValidateBackup(path string, opts RestoreValidationOptions) (*RestoreValidation, error) {
-	fi, err := os.Lstat(path)
+	fi, err := os.Lstat(path) // #nosec G703 -- path is a server-created upload temp file or a resolve()-validated backup name
 	if err != nil {
 		return nil, err
 	}
@@ -599,7 +599,7 @@ func checkBackupEncryption(gdb *db.DB) error {
 }
 
 func checkSQLiteMagic(path string) error {
-	f, err := os.Open(path)
+	f, err := os.Open(path) // #nosec G304 G703 -- path is validated by the restore flow before it reaches this helper
 	if err != nil {
 		return err
 	}
@@ -893,9 +893,14 @@ func (m *RestoreManager) Stage(source string, schemaVersion int, actor string, o
 		_ = os.Remove(staged)
 		return nil, fmt.Errorf("check free disk space: %w", err)
 	}
-	if free < uint64(size)+restoreDiskMarginBytes {
+	if size < 0 {
 		_ = os.Remove(staged)
-		return nil, fmt.Errorf("insufficient free disk space for the restore: %d bytes free, %d required", free, uint64(size)+restoreDiskMarginBytes)
+		return nil, errors.New("stage restore file: negative size")
+	}
+	required := uint64(size) + restoreDiskMarginBytes
+	if free < required {
+		_ = os.Remove(staged)
+		return nil, fmt.Errorf("insufficient free disk space for the restore: %d bytes free, %d required", free, required)
 	}
 	pending := &PendingRestore{
 		Staged: restoreStagedName, SHA256: sum, SchemaVersion: schemaVersion,
@@ -927,11 +932,14 @@ func freeDiskBytes(path string) (uint64, error) {
 	if err := syscall.Statfs(path, &stat); err != nil {
 		return 0, err
 	}
+	if stat.Bsize < 0 {
+		return 0, fmt.Errorf("statfs %q reported a negative block size", path)
+	}
 	return stat.Bavail * uint64(stat.Bsize), nil
 }
 
 func hashFile(path string) (string, error) {
-	f, err := os.Open(path)
+	f, err := os.Open(path) // #nosec G304 -- path is the store's internal staged file
 	if err != nil {
 		return "", err
 	}
@@ -946,12 +954,12 @@ func hashFile(path string) (string, error) {
 // copyFileHashed copies src to a new 0600 file at dst and returns its sha256
 // and size. The destination is synced before the function returns.
 func copyFileHashed(src, dst string) (string, int64, error) {
-	in, err := os.Open(src)
+	in, err := os.Open(src) // #nosec G304 G703 -- src is a validated restore source and dst is the store's internal staged path
 	if err != nil {
 		return "", 0, err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- dst is the store's internal staged path
 	if err != nil {
 		return "", 0, err
 	}
@@ -976,12 +984,12 @@ func moveFile(src, dst string) error {
 	if err := os.Rename(src, dst); err == nil {
 		return nil
 	}
-	in, err := os.Open(src)
+	in, err := os.Open(src) // #nosec G304 -- src is the store's internal staged path
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- dst is the configured database path
 	if err != nil {
 		return err
 	}
@@ -1281,7 +1289,7 @@ func (h *BackupsHandler) Restore(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+restoreFormOverhead)
 	var parseErr error
 	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
-		parseErr = r.ParseMultipartForm(8 << 20)
+		parseErr = r.ParseMultipartForm(8 << 20) // #nosec G120 -- r.Body is capped by http.MaxBytesReader just above
 	} else {
 		parseErr = r.ParseForm()
 	}

@@ -39,7 +39,7 @@ const auditKeyEnv = "MAILHOOK_AUDIT_KEY"
 // separate ownership boundary. An empty URL keeps the local file sink only.
 const (
 	auditAnchorURLEnv   = "MAILHOOK_AUDIT_ANCHOR_URL"
-	auditAnchorTokenEnv = "MAILHOOK_AUDIT_ANCHOR_TOKEN"
+	auditAnchorTokenEnv = "MAILHOOK_AUDIT_ANCHOR_TOKEN" // #nosec G101 -- environment variable name, not a credential value
 )
 
 // Chain names identify the two independent hash chains. They are part of the

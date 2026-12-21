@@ -168,3 +168,25 @@ func TestDecodeGzipOfNonXML(t *testing.T) {
 		t.Fatalf("err = %v, want not an XML document", err)
 	}
 }
+
+func TestReadZipEntryRejectsNegativeLimit(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create("report.xml")
+	if err != nil {
+		t.Fatalf("zip create: %v", err)
+	}
+	if _, err := w.Write([]byte(sampleXML)); err != nil {
+		t.Fatalf("zip write: %v", err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatalf("zip reader: %v", err)
+	}
+	if _, err := readZipEntry(zr.File[0], -1); err == nil {
+		t.Fatal("negative limit was accepted")
+	}
+}

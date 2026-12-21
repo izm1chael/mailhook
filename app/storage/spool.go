@@ -97,7 +97,7 @@ func (s *Spool) Write(key string, raw []byte) error {
 	if err := os.Rename(tmpName, p); err != nil {
 		return fmt.Errorf("rename spool file: %w", err)
 	}
-	if dir, err := os.Open(parent); err == nil {
+	if dir, err := os.Open(parent); err == nil { // #nosec G304 -- parent comes from path() which rejects traversal
 		_ = dir.Sync()
 		_ = dir.Close()
 	}

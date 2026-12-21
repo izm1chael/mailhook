@@ -76,7 +76,7 @@ func (s *syslogSink) dial(ctx context.Context) (net.Conn, error) {
 		}
 		tlsConn := tls.Client(raw, &tls.Config{
 			ServerName:         host,
-			InsecureSkipVerify: s.insecureTLS, //nolint:gosec // operator opt-in for self-signed collectors
+			InsecureSkipVerify: s.insecureTLS, // #nosec G402 -- operator opt-in for self-signed syslog collectors; TLS verification is on by default
 		})
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			raw.Close()

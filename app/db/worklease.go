@@ -194,7 +194,7 @@ func (d *DB) AcquireWorkLease(ctx context.Context, name, owner string, ttl time.
 		held: true,
 	}
 	h.ctx, h.cancel = context.WithCancel(context.Background())
-	go h.heartbeatLoop()
+	go h.heartbeatLoop() // #nosec G118 -- the lease heartbeat must outlive the request context that acquired it; h.ctx is cancelled on Release or lease loss
 	return h, true, nil
 }
 

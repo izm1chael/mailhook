@@ -9,13 +9,13 @@ import (
 // Behavioural token vocabulary for JavaScript recovered from PDFs. Tokens are
 // stable identifiers documented in docs/ATTACHMENT-ANALYSIS.md.
 const (
-	TokenURL        = "pdf_js_url"
-	TokenCommand    = "pdf_js_command"
-	TokenShellcode  = "pdf_js_shellcode"
-	TokenObfuscated = "pdf_js_obfuscated"
-	TokenEval       = "pdf_js_eval"
-	TokenExfil      = "pdf_js_exfil"
-	TokenLaunch     = "pdf_js_launch"
+	TokenURL        = "pdf_js_url"        // #nosec G101 -- behavioural token identifier, not a credential
+	TokenCommand    = "pdf_js_command"    // #nosec G101 -- behavioural token identifier, not a credential
+	TokenShellcode  = "pdf_js_shellcode"  // #nosec G101 -- behavioural token identifier, not a credential
+	TokenObfuscated = "pdf_js_obfuscated" // #nosec G101 -- behavioural token identifier, not a credential
+	TokenEval       = "pdf_js_eval"       // #nosec G101 -- behavioural token identifier, not a credential
+	TokenExfil      = "pdf_js_exfil"      // #nosec G101 -- behavioural token identifier, not a credential
+	TokenLaunch     = "pdf_js_launch"     // #nosec G101 -- behavioural token identifier, not a credential
 )
 
 // Signal is one classified JavaScript indicator.

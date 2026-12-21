@@ -84,7 +84,7 @@ type reconnectBackoff struct {
 func (b *reconnectBackoff) next() time.Duration {
 	base := reconnectDelays[min(b.attempts, len(reconnectDelays)-1)]
 	b.attempts++
-	return base + rand.N(base/4+1)
+	return base + rand.N(base/4+1) // #nosec G404 -- non-security use: reconnect backoff jitter
 }
 
 func (b *reconnectBackoff) reset() { b.attempts = 0 }

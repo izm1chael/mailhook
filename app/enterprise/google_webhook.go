@@ -153,11 +153,11 @@ func (h *GoogleWebhookHandler) verifyOIDC(ctx context.Context, authorization, au
 		return compareOIDC(entry, audience, email)
 	}
 	endpoint := "https://oauth2.googleapis.com/tokeninfo?id_token=" + url.QueryEscape(token)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil) // #nosec G704 -- fixed Google host; token is query-escaped, so it cannot alter scheme, host or path
 	if err != nil {
 		return err
 	}
-	resp, err := h.client.Do(req)
+	resp, err := h.client.Do(req) // #nosec G704 -- request URL is the fixed Google tokeninfo endpoint built above
 	if err != nil {
 		return fmt.Errorf("verify Pub/Sub OIDC token: %w", err)
 	}

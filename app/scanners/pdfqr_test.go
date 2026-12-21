@@ -219,3 +219,23 @@ func TestPDFQRDisabled(t *testing.T) {
 		t.Fatalf("verdict = %q, want skip", r.Verdict)
 	}
 }
+
+func TestPDFAvgMatchesIntegerAverage(t *testing.T) {
+	for a := 0; a < 256; a++ {
+		for b := 0; b < 256; b++ {
+			want := byte((a + b) / 2)
+			if got := pdfAvg(byte(a), byte(b)); got != want {
+				t.Fatalf("pdfAvg(%d, %d) = %d, want %d", a, b, got, want)
+			}
+		}
+	}
+}
+
+func TestPDFUnpredictRejectsOutOfRangePredictor(t *testing.T) {
+	// 16 used to truncate to filter 6, and 266 used to alias to filter 0.
+	for _, predictor := range []int{16, 266} {
+		if _, ok := pdfUnpredict([]byte{1, 2}, 2, 1, 1, predictor); ok {
+			t.Fatalf("predictor %d was accepted", predictor)
+		}
+	}
+}

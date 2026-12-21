@@ -37,7 +37,7 @@ func (h *MicrosoftWebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Reque
 	if token := r.URL.Query().Get("validationToken"); token != "" {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(token))
+		_, _ = w.Write([]byte(token)) // #nosec G705 -- Content-Type is text/plain, and token is only echoed, not rendered as HTML
 		return
 	}
 	if h.gdb == nil {

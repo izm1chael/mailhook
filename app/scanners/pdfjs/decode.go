@@ -34,7 +34,9 @@ func jsUnescape(s string) string {
 			continue
 		}
 		if s[i+1] == 'u' && i+5 < len(s) {
-			if v, err := strconv.ParseUint(s[i+2:i+6], 16, 32); err == nil {
+			// %uXXXX is exactly four hex digits, so parse it as a 16-bit
+			// value: it always fits in a rune.
+			if v, err := strconv.ParseUint(s[i+2:i+6], 16, 16); err == nil {
 				b.WriteRune(rune(v))
 				i += 5
 				continue

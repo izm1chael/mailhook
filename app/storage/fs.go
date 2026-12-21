@@ -58,7 +58,7 @@ func (s *FSObjectStore) Put(_ context.Context, key string, r io.Reader, size int
 	}
 
 	if opts.IfAbsent {
-		f, err := os.OpenFile(absPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		f, err := os.OpenFile(absPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- absPath comes from safeAbs() which rejects traversal outside dataDir
 		if err != nil {
 			if errors.Is(err, fs.ErrExist) {
 				return nil

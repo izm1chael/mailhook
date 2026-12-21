@@ -20,6 +20,7 @@ import (
 	"github.com/izm1chael/mailhook/web/i18n"
 )
 
+// #nosec G101 -- fixed dummy bcrypt hash used only to equalise login timing; not a real credential
 const dummyPasswordHash = "$2a$12$xqLQZ/2i8H59mTKZt.uRY.rVwhDZHEJG5C0ap3BnoRNkIfX3WQeVm" // nosemgrep: generic.secrets.security.detected-bcrypt-hash.detected-bcrypt-hash
 
 // AuthHandler handles role-aware login and logout.

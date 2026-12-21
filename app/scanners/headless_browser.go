@@ -238,7 +238,7 @@ func (b *headlessBrowser) startLocked() error {
 		b.healthErr = fmt.Errorf("headless profile: %w", err)
 		return b.healthErr
 	}
-	_ = os.Chmod(profileDir, 0o700)
+	_ = os.Chmod(profileDir, 0o700) // #nosec G302 -- profileDir is a directory; 0700 is owner-only and needs the execute bit for traversal
 
 	if b.baseProxy == nil {
 		b.baseProxy, err = newHeadlessProxy(headlessProxySettings{

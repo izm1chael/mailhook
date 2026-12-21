@@ -53,7 +53,7 @@ func newSSRFSafeHTTPClient(timeout time.Duration) *http.Client {
 				if err != nil {
 					return nil, fmt.Errorf("ssrf: invalid addr %q: %w", addr, err)
 				}
-				ips, err := net.LookupHost(host)
+				ips, err := net.LookupHost(host) // #nosec G704 -- host is resolved once here and the connection is pinned to the validated public IP
 				if err != nil || len(ips) == 0 {
 					return nil, fmt.Errorf("ssrf: cannot resolve %q: %w", host, err)
 				}
@@ -250,7 +250,7 @@ func (u *URLUnshorten) followRedirects(ctx context.Context, rawURL string) (fina
 // isSSRFTarget resolves hostname to IPs and returns true if any resolved IP
 // is not publicly routable (private, loopback, link-local, etc.).
 func (u *URLUnshorten) isSSRFTarget(hostname string) bool {
-	ips, err := net.LookupHost(hostname)
+	ips, err := net.LookupHost(hostname) // #nosec G704 -- this lookup is the SSRF guard: every resolved IP is rejected unless public
 	if err != nil {
 		// Resolution failure: treat as blocked to be safe.
 		return true

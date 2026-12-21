@@ -1081,7 +1081,9 @@ func qrInvert(img image.Image) image.Image {
 		for x := 0; x < b.Dx(); x++ {
 			r, g, bl, _ := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
 			lum := (299*r + 587*g + 114*bl) / 1000
-			out.SetGray(x, y, color.Gray{Y: 255 - uint8(lum>>8)})
+			// r, g and bl are 16-bit channels and the weights sum to exactly
+			// 1000, so lum <= 65535 and lum>>8 fits in a byte.
+			out.SetGray(x, y, color.Gray{Y: 255 - uint8(lum>>8)}) // #nosec G115 -- lum <= 65535, so lum>>8 <= 255
 		}
 	}
 	return out
