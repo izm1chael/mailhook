@@ -52,6 +52,7 @@ var migrations = []versionedMigration{
 	{31, "add sse_events for cross-replica dashboard delivery", nil},
 	{32, "add auth_flows and rate_limit_buckets for replica-safe ceremonies and login throttling", nil},
 	{33, "add detection feedback label lifecycle and confirm legacy rows", migrateV33LearningFeedback},
+	{34, "add scans.headless_results for headless browser page analysis", nil},
 }
 
 // migrateV10EnterpriseSuite revokes pre-enterprise sessions. AutoMigrate runs

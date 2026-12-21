@@ -313,6 +313,28 @@ type Config struct {
 	PageAnalysisMaxBytes          int64
 	PageAnalysisAllowPrivateHosts []string
 
+	// Headless page analysis renders message URLs in a confined Chromium and
+	// inspects the post-JavaScript DOM. It is opt-in (it needs a browser) and
+	// every setting is process-lifetime: changing them requires a restart.
+	// BrowserPath is auto-detected when empty; ProfileRoot defaults to
+	// $HOME/.cache/mailhook/headless (never /tmp: the Chromium snap has a
+	// private /tmp); ScreenshotDir defaults to DataDir/headless. BrandIcons is a
+	// comma-separated list of substrings matched against favicon URLs, and OCR
+	// is reserved (off).
+	HeadlessEnabled            bool
+	HeadlessTimeout            time.Duration
+	HeadlessMaxURLs            int
+	HeadlessBrowserPath        string
+	HeadlessAllowPrivateHosts  []string
+	HeadlessScreenshotDir      string
+	HeadlessMaxScreenshotBytes int64
+	HeadlessMaxTabs            int
+	HeadlessMemoryMB           int
+	HeadlessNoSandbox          bool
+	HeadlessProfileRoot        string
+	HeadlessBrandIcons         string
+	HeadlessOCREnabled         bool
+
 	// NRD Detection
 	NRDEnabled       bool
 	NRDMaxAgeDays    int
@@ -897,6 +919,41 @@ func Load() (*Config, error) {
 			cfg.PageAnalysisAllowPrivateHosts = append(cfg.PageAnalysisAllowPrivateHosts, host)
 		}
 	}
+	// Headless rendering is off by default: it needs a Chromium binary and is
+	// much heavier than the static fetch, so operators opt in explicitly.
+	if cfg.HeadlessEnabled, parseErr = getEnvBool("MAILHOOK_HEADLESS_ENABLED", false); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.HeadlessTimeout, parseErr = getEnvDuration("MAILHOOK_HEADLESS_TIMEOUT", 10*time.Second); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.HeadlessMaxURLs, parseErr = getEnvInt("MAILHOOK_HEADLESS_MAX_URLS", 3); parseErr != nil {
+		return nil, parseErr
+	}
+	cfg.HeadlessBrowserPath = strings.TrimSpace(getEnv("MAILHOOK_HEADLESS_BROWSER_PATH", ""))
+	for _, host := range strings.Split(getEnv("MAILHOOK_HEADLESS_ALLOW_PRIVATE_HOSTS", ""), ",") {
+		if host = strings.TrimSpace(host); host != "" {
+			cfg.HeadlessAllowPrivateHosts = append(cfg.HeadlessAllowPrivateHosts, host)
+		}
+	}
+	cfg.HeadlessScreenshotDir = strings.TrimSpace(getEnv("MAILHOOK_HEADLESS_SCREENSHOT_DIR", ""))
+	if cfg.HeadlessMaxScreenshotBytes, parseErr = getEnvInt64("MAILHOOK_HEADLESS_MAX_SCREENSHOT_BYTES", 2<<20); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.HeadlessMaxTabs, parseErr = getEnvInt("MAILHOOK_HEADLESS_MAX_TABS", 4); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.HeadlessMemoryMB, parseErr = getEnvInt("MAILHOOK_HEADLESS_MEMORY_MB", 512); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.HeadlessNoSandbox, parseErr = getEnvBool("MAILHOOK_HEADLESS_NO_SANDBOX", false); parseErr != nil {
+		return nil, parseErr
+	}
+	cfg.HeadlessProfileRoot = strings.TrimSpace(getEnv("MAILHOOK_HEADLESS_PROFILE_ROOT", ""))
+	cfg.HeadlessBrandIcons = strings.TrimSpace(getEnv("MAILHOOK_HEADLESS_BRAND_ICONS", ""))
+	if cfg.HeadlessOCREnabled, parseErr = getEnvBool("MAILHOOK_HEADLESS_OCR", false); parseErr != nil {
+		return nil, parseErr
+	}
 	if cfg.NRDEnabled, parseErr = getEnvBool("MAILHOOK_NRD_ENABLED", true); parseErr != nil {
 		return nil, parseErr
 	}
@@ -1432,6 +1489,24 @@ func (c *Config) validate() error {
 	}
 	if c.PageAnalysisMaxBytes <= 0 {
 		return fmt.Errorf("MAILHOOK_PAGE_ANALYSIS_MAX_BYTES must be greater than zero")
+	}
+
+	// Headless settings are validated even when disabled so a typo fails at
+	// startup rather than on the first rendered URL.
+	if c.HeadlessMaxURLs < 1 || c.HeadlessMaxURLs > 3 {
+		return fmt.Errorf("MAILHOOK_HEADLESS_MAX_URLS must be between 1 and 3")
+	}
+	if c.HeadlessMaxTabs < 1 || c.HeadlessMaxTabs > 8 {
+		return fmt.Errorf("MAILHOOK_HEADLESS_MAX_TABS must be between 1 and 8")
+	}
+	if c.HeadlessTimeout <= 0 {
+		return fmt.Errorf("MAILHOOK_HEADLESS_TIMEOUT must be greater than zero")
+	}
+	if c.HeadlessMaxScreenshotBytes <= 0 {
+		return fmt.Errorf("MAILHOOK_HEADLESS_MAX_SCREENSHOT_BYTES must be greater than zero")
+	}
+	if c.HeadlessMemoryMB < 64 {
+		return fmt.Errorf("MAILHOOK_HEADLESS_MEMORY_MB must be at least 64")
 	}
 
 	// Sandbox settings are validated even when disabled so a typo in a

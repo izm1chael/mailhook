@@ -63,6 +63,18 @@ var pageSignalWeights = map[string]float64{
 	"page_js_links":                 10,
 	"page_hidden_form_fields":       10,
 	"page_excessive_hidden":         10,
+
+	// Headless-rendering signals (headless.go).
+	"headless_js_redirect":              15,
+	"headless_js_redirect_cross_domain": 30,
+	"headless_dom_mutated":              5,
+	"headless_visible_password":         30,
+	"headless_favicon_brand_match":      35,
+	"headless_title_brand_mismatch":     25,
+	"headless_private_resource_blocked": 25,
+	"headless_many_resource_domains":    15,
+	"headless_login_form_http":          25,
+	"headless_dialog_flood":             10,
 }
 
 // PageAnalysis fetches a bounded subset of message URLs and scores the landing
@@ -173,7 +185,7 @@ func (s *PageAnalysis) Scan(ctx context.Context, email *pipeline.Email) pipeline
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	targets := s.selectURLs(email.URLs, maxURLs)
+	targets := selectPageURLs(email.URLs, maxURLs)
 	if len(targets) == 0 {
 		return pipeline.ScanResult{Scanner: s.Name(), Verdict: "clean", Detail: "no fetchable URLs"}
 	}
@@ -221,40 +233,6 @@ func (s *PageAnalysis) Scan(ctx context.Context, email *pipeline.Email) pipeline
 		detail = signals[0].Detail
 	}
 	return pipeline.ScanResult{Scanner: s.Name(), Verdict: verdict, Score: score, Detail: detail, Matches: matches}
-}
-
-// selectURLs deduplicates URLs, keeps only http(s) targets without credentials
-// or fragments, and stops at max. It is the politeness gate: mailto:,
-// javascript:, data: and other schemes are never fetched.
-func (s *PageAnalysis) selectURLs(raw []string, max int) []string {
-	seen := make(map[string]bool, len(raw))
-	out := make([]string, 0, max)
-	for _, candidate := range raw {
-		if len(out) >= max {
-			break
-		}
-		candidate = strings.TrimSpace(candidate)
-		if candidate == "" || len(candidate) > pageAnalysisMaxURLLength {
-			continue
-		}
-		parsed, err := url.Parse(candidate)
-		if err != nil || parsed.Host == "" {
-			continue
-		}
-		scheme := strings.ToLower(parsed.Scheme)
-		if scheme != "http" && scheme != "https" {
-			continue
-		}
-		parsed.User = nil
-		parsed.Fragment = ""
-		key := parsed.String()
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		out = append(out, key)
-	}
-	return out
 }
 
 // fetchPage GETs rawURL, following at most pageAnalysisMaxRedirects redirects.
@@ -411,6 +389,17 @@ func (s *PageAnalysis) analyzePage(pageURL *url.URL, body []byte, add func(token
 	if err != nil {
 		return
 	}
+	analyzePageDOM(pageURL, doc, s.protectedDomains, add)
+}
+
+// analyzePageDOM reports static phishing signals from one parsed document.
+// It is shared by the HTTP page-analysis scanner, which feeds it the raw
+// response body, and the headless scanner, which feeds it the rendered DOM at
+// the final URL. brands are the protected domains that may be impersonated.
+func analyzePageDOM(pageURL *url.URL, doc *goquery.Document, brands []protectedDomain, add func(token, detail string)) {
+	if pageURL == nil || doc == nil {
+		return
+	}
 	host := strings.ToLower(pageURL.Hostname())
 	registrable := organizationalDomain(host)
 
@@ -531,7 +520,7 @@ func (s *PageAnalysis) analyzePage(pageURL *url.URL, body []byte, add func(token
 	// page is not hosted on (a subdomain of) the brand's protected domain.
 	text := pageDisplayText(doc)
 	brandHit := false
-	for _, p := range s.protectedDomains {
+	for _, p := range brands {
 		if brandHit {
 			break
 		}

@@ -111,6 +111,10 @@ type Scan struct {
 	// Full URL list for retrospective re-checking against updated threat feeds.
 	ScannedURLs datatypes.JSON // []string
 
+	// Headless browser page-analysis evidence: rendered page summaries and
+	// signal tokens from the confined Chromium scanner.
+	HeadlessResults datatypes.JSON
+
 	// Verdict
 	Verdict       string `gorm:"index:idx_scan_verdict_created,priority:1"` // CLEAN | SPAM | PHISH | MALWARE | SUSPICIOUS
 	VerdictReason string

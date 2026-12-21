@@ -329,6 +329,10 @@ func main() {
 	barcode := scanners.NewBarcode()
 	mbScanner := scanners.NewMalwareBazaar(feedManager, log)
 	pageAnalysis := scanners.NewPageAnalysis(cfg, log)
+	// Headless rendering owns one Chromium per process; Close kills it.
+	// The browser starts lazily on the first rendered URL.
+	headlessRender := scanners.NewHeadless(cfg, log)
+	defer headlessRender.Close()
 	onnxScanner, err := scanners.NewONNXScanner(cfg, log)
 	if err != nil {
 		log.Error("ONNX scanner init failed", "err", err)
@@ -359,7 +363,7 @@ func main() {
 		}
 	}
 
-	allScanners := []pipeline.Scanner{rspamd, clamav, yaraScanner, urlCheck, urlUnshorten, urlLexical, headerAnomaly, nrdCheck, ipRep, vt, htmlSmuggling, hiddenText, identityRisk, authAnalysis, becScanner, vendorFraud, archiveInspect, oleInspect, pdfInspect, pdfQR, barcode, domainRep, safeBrowsing, graymail, mbScanner, pageAnalysis, onnxScanner}
+	allScanners := []pipeline.Scanner{rspamd, clamav, yaraScanner, urlCheck, urlUnshorten, urlLexical, headerAnomaly, nrdCheck, ipRep, vt, htmlSmuggling, hiddenText, identityRisk, authAnalysis, becScanner, vendorFraud, archiveInspect, oleInspect, pdfInspect, pdfQR, barcode, domainRep, safeBrowsing, graymail, mbScanner, pageAnalysis, headlessRender, onnxScanner}
 
 	// Apply persisted scanner enabled states
 	for _, sc := range allScanners {
@@ -373,7 +377,7 @@ func main() {
 		}
 	}
 
-	settingsScanners := []handlers.ScannerEnabler{rspamd, clamav, yaraScanner, urlCheck, urlUnshorten, urlLexical, headerAnomaly, nrdCheck, ipRep, vt, htmlSmuggling, hiddenText, identityRisk, authAnalysis, becScanner, archiveInspect, oleInspect, pdfInspect, pdfQR, barcode, domainRep, safeBrowsing, graymail, mbScanner, pageAnalysis, onnxScanner}
+	settingsScanners := []handlers.ScannerEnabler{rspamd, clamav, yaraScanner, urlCheck, urlUnshorten, urlLexical, headerAnomaly, nrdCheck, ipRep, vt, htmlSmuggling, hiddenText, identityRisk, authAnalysis, becScanner, archiveInspect, oleInspect, pdfInspect, pdfQR, barcode, domainRep, safeBrowsing, graymail, mbScanner, pageAnalysis, headlessRender, onnxScanner}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -782,6 +786,8 @@ func main() {
 	healthHandler := handlers.NewHealthHandler(gdb, rspamd, clamav, feedManager, yaraScanner, version, log)
 	healthHandler.SetEMLStore(store)
 	healthHandler.SetSSEBus(sseBus)
+	// Advisory only: a missing or crashed browser never makes /health 503.
+	healthHandler.SetHeadless(headlessRender)
 	metricsHandler, err := handlers.NewMetricsHandler(cfg.MetricsAllowedCIDRs, authMiddleware)
 	if err != nil {
 		log.Error("metrics handler init failed", "err", err)

@@ -128,6 +128,9 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 		pageAnalysisHit     bool
 		pageAnalysisDetail  string
 		pageAnalysisTokens  []string
+		headlessHit         bool
+		headlessDetail      string
+		headlessTokens      []string
 		graymailScore       float64
 		graymailTokens      []string
 	)
@@ -261,6 +264,12 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 				pageAnalysisHit = true
 				pageAnalysisDetail = r.Detail
 				pageAnalysisTokens = enterprisePolicy.ParseSignalTypes(r.Matches)
+			}
+		case "headlessrender":
+			if r.Verdict == "suspicious" || r.Verdict == "malicious" {
+				headlessHit = true
+				headlessDetail = r.Detail
+				headlessTokens = enterprisePolicy.ParseSignalTypes(r.Matches)
 			}
 		case "onnx":
 			if r.Verdict == "malicious" {
@@ -447,6 +456,9 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 	if pageAnalysisHit {
 		suspiciousReasons = append(suspiciousReasons, "page analysis: "+pageAnalysisDetail)
 	}
+	if headlessHit {
+		suspiciousReasons = append(suspiciousReasons, "headless page analysis: "+headlessDetail)
+	}
 	if pdfQRHit {
 		suspiciousReasons = append(suspiciousReasons, "QR code in PDF: "+pdfQRDetail)
 	}
@@ -469,6 +481,11 @@ func Decide(t Thresholds, email *Email, results []ScanResult) VerdictDecision {
 	}
 	if pageAnalysisHit && (authFailures > 0 || len(pageAnalysisTokens) >= 2) {
 		return decided("quarantine", "SUSPICIOUS", "page analysis: "+pageAnalysisDetail, 0.62, results)
+	}
+	// Headless evidence is corroborating enrichment: it can only raise a
+	// message to quarantine, never to delete or to a malware verdict.
+	if headlessHit && (authFailures > 0 || len(headlessTokens) >= 2 || pageAnalysisHit) {
+		return decided("quarantine", "SUSPICIOUS", "headless page analysis: "+headlessDetail, 0.62, results)
 	}
 
 	// ── Fail-closed: critical scanner unavailable, errored, or timed out ────────

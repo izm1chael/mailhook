@@ -57,6 +57,7 @@ var stageTimeouts = map[string]time.Duration{
 	"pdfqr":            5 * time.Second,
 	"barcode":          2 * time.Second,
 	"pageanalysis":     6 * time.Second,
+	"headlessrender":   12 * time.Second,
 	"domainrep":        3 * time.Second,
 	"safebrowsing":     3 * time.Second,
 }
@@ -76,6 +77,7 @@ var scanUpsertColumns = []string{
 	"html_smuggling_hits", "hidden_text_hits", "ip_reputation", "sending_ip",
 	"attachment_findings", "pdf_findings", "pdfqr_hits", "barcode_hits",
 	"scanned_urls", "source",
+	"headless_results",
 	"status", "eml_path", "risk_score", "detection_signals",
 	"policy_set_id", "policy_version", "policy_mode", "policy_decision", "policy_matches",
 	"dmarc_report_count",
@@ -1185,6 +1187,10 @@ func (p *Pipeline) buildScanRecord(email *Email, vd VerdictDecision, emlPath str
 		case "urlunshorten":
 			if len(r.Matches) > 0 {
 				s.ResolvedURLHits = datatypes.JSON(r.Matches)
+			}
+		case "headlessrender":
+			if len(r.Matches) > 0 {
+				s.HeadlessResults = datatypes.JSON(r.Matches)
 			}
 		case "nrdcheck":
 			if len(r.Matches) > 0 {

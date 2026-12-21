@@ -45,18 +45,25 @@ type SSEBusHealthProvider interface {
 	Health() db.SSEBusHealth
 }
 
+// HeadlessHealthProvider reports the headless-browser supervisor state. It
+// is advisory: a missing browser degrades enrichment, not mail processing.
+type HeadlessHealthProvider interface {
+	Health() (string, error)
+}
+
 // HealthHandler returns full component health as JSON (spec §17).
 type HealthHandler struct {
-	gdb     *db.DB
-	rspamd  Pinger
-	clamav  Pinger
-	feeds   FeedStatsProvider
-	yara    YARARuleProvider
-	eml     EMLHealthProvider
-	sseBus  SSEBusHealthProvider
-	version string
-	startAt time.Time
-	log     *slog.Logger
+	gdb      *db.DB
+	rspamd   Pinger
+	clamav   Pinger
+	feeds    FeedStatsProvider
+	yara     YARARuleProvider
+	eml      EMLHealthProvider
+	sseBus   SSEBusHealthProvider
+	headless HeadlessHealthProvider
+	version  string
+	startAt  time.Time
+	log      *slog.Logger
 
 	mu           sync.Mutex
 	cachedResp   []byte
@@ -92,6 +99,9 @@ func (h *HealthHandler) SetEMLStore(eml EMLHealthProvider) { h.eml = eml }
 
 // SetSSEBus adds the cross-replica dashboard bus state to /health.
 func (h *HealthHandler) SetSSEBus(bus SSEBusHealthProvider) { h.sseBus = bus }
+
+// SetHeadless adds the advisory headless-browser component to /health.
+func (h *HealthHandler) SetHeadless(provider HeadlessHealthProvider) { h.headless = provider }
 
 type healthComponent struct {
 	Status string `json:"status"`
@@ -129,6 +139,7 @@ type healthComponents struct {
 	Feeds      feedsHealthComponent       `json:"feeds"`
 	EMLStorage *emlStorageHealthComponent `json:"eml_storage,omitempty"`
 	SSEBus     *sseBusHealthComponent     `json:"sse_bus,omitempty"`
+	Headless   *healthComponent           `json:"headless,omitempty"`
 }
 
 type statsToday struct {
@@ -253,6 +264,17 @@ func (h *HealthHandler) GetHealth(w http.ResponseWriter, r *http.Request) {
 			comp.Status = "degraded"
 		}
 		components.SSEBus = comp
+	}
+
+	// Headless browser state is advisory only: it never flips the overall
+	// health to 503, because mail processing does not depend on it.
+	if h.headless != nil {
+		status, err := h.headless.Health()
+		comp := &healthComponent{Status: status}
+		if err != nil {
+			comp.Error = err.Error()
+		}
+		components.Headless = comp
 	}
 
 	today := time.Now().Format("2006-01-02")

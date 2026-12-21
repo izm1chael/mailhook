@@ -318,7 +318,7 @@ var sseDroppableFields = []string{
 	"IPReputation", "VTResults", "MBResults", "NRDHits", "HTMLSmugglingHits",
 	"HiddenTextHits", "AttachmentFindings", "PDFFindings", "PDFQRHits",
 	"BarcodeHits", "SandboxResults", "ScannedURLs", "DetectionSignals",
-	"PolicyMatches",
+	"PolicyMatches", "HeadlessResults",
 }
 
 // BoundSSEPayload returns payload unchanged when it fits in limit. Otherwise it

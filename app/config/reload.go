@@ -337,6 +337,18 @@ var restartOnlyFields = []restartOnlyField{
 		return a.SCIMEnabled != b.SCIMEnabled || a.SCIMBaseURL != b.SCIMBaseURL
 	}},
 	{"sandbox", func(a, b *Config) bool { return a.SandboxURL != b.SandboxURL }},
+	// Headless rendering owns a Chromium process, a profile directory and a
+	// proxy listener: every setting is process-lifetime.
+	{"headless", func(a, b *Config) bool {
+		return a.HeadlessEnabled != b.HeadlessEnabled || a.HeadlessBrowserPath != b.HeadlessBrowserPath ||
+			a.HeadlessProfileRoot != b.HeadlessProfileRoot || a.HeadlessScreenshotDir != b.HeadlessScreenshotDir ||
+			a.HeadlessMaxTabs != b.HeadlessMaxTabs || a.HeadlessMemoryMB != b.HeadlessMemoryMB ||
+			a.HeadlessNoSandbox != b.HeadlessNoSandbox ||
+			!reflect.DeepEqual(a.HeadlessAllowPrivateHosts, b.HeadlessAllowPrivateHosts) ||
+			a.HeadlessTimeout != b.HeadlessTimeout || a.HeadlessMaxURLs != b.HeadlessMaxURLs ||
+			a.HeadlessMaxScreenshotBytes != b.HeadlessMaxScreenshotBytes ||
+			a.HeadlessBrandIcons != b.HeadlessBrandIcons || a.HeadlessOCREnabled != b.HeadlessOCREnabled
+	}},
 	{"siem", func(a, b *Config) bool {
 		return a.SIEMEnabled != b.SIEMEnabled || !reflect.DeepEqual(a.SIEMSinks, b.SIEMSinks) ||
 			a.SIEMWebhookURL != b.SIEMWebhookURL || a.SIEMSyslogAddr != b.SIEMSyslogAddr
