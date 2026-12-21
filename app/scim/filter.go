@@ -47,8 +47,8 @@ func (t FilterTerm) Bool() (bool, error) {
 
 // Uint converts an id term.
 func (t FilterTerm) Uint() (uint, error) {
-	n, err := strconv.ParseUint(strings.TrimSpace(t.Value), 10, 64)
-	if err != nil {
+	n, err := strconv.Atoi(strings.TrimSpace(t.Value))
+	if err != nil || n < 0 {
 		return 0, fmt.Errorf("%w: %s must be a numeric id", ErrInvalidFilter, t.Attr)
 	}
 	return uint(n), nil

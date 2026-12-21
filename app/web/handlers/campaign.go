@@ -92,7 +92,7 @@ func applyCampaignFilters(r *http.Request, q *gorm.DB) (*gorm.DB, map[string]str
 func campaignIDFromPath(r *http.Request) (uint, bool) {
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	for i := len(parts) - 1; i >= 0; i-- {
-		if n, err := strconv.ParseUint(parts[i], 10, 64); err == nil && n > 0 {
+		if n, err := strconv.Atoi(parts[i]); err == nil && n > 0 {
 			return uint(n), true
 		}
 	}

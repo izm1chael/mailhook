@@ -21,6 +21,7 @@ import (
 	"github.com/izm1chael/mailhook/connectors"
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/storage"
+	"github.com/izm1chael/mailhook/util"
 	"github.com/izm1chael/mailhook/web"
 	"gorm.io/gorm"
 )
@@ -239,7 +240,7 @@ func (h *ReportsHandler) PostReport(w http.ResponseWriter, r *http.Request) {
 			respondJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		h.log.Error("report intake failed", "err", err)
+		h.log.Error("report intake failed", "err", util.LogSafe(err.Error()))
 		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "report intake failed"})
 		return
 	}
@@ -319,8 +320,8 @@ func parseMultipartReport(r *http.Request) (db.ReportSubmission, error) {
 	}
 	var sub db.ReportSubmission
 	if v := strings.TrimSpace(r.PostFormValue("scan_id")); v != "" {
-		n, err := strconv.ParseUint(v, 10, 64)
-		if err != nil || n == 0 {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
 			return db.ReportSubmission{}, errors.New("invalid scan_id")
 		}
 		sub.ScanID = uint(n)
@@ -550,7 +551,7 @@ func (h *ReportsHandler) GetReportAPI(w http.ResponseWriter, r *http.Request) {
 func reportIDFromPath(w http.ResponseWriter, r *http.Request) (uint, bool) {
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	for i := len(parts) - 1; i >= 0; i-- {
-		if n, err := strconv.ParseUint(parts[i], 10, 64); err == nil && n > 0 {
+		if n, err := strconv.Atoi(parts[i]); err == nil && n > 0 {
 			return uint(n), true
 		}
 	}

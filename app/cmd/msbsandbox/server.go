@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/izm1chael/mailhook/util"
 )
 
 const (
@@ -252,8 +254,8 @@ func (s *server) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.log.Info("submitted artifact",
-		"task", id, "filename", filename, "size", len(data),
-		"sha256", t.sha256, "kind", string(t.kind))
+		"task", id, "filename", util.LogSafe(filename), "size", len(data),
+		"sha256", t.sha256, "kind", util.LogSafe(string(t.kind)))
 
 	s.wg.Add(1)
 	go s.run(t, data)
@@ -622,6 +624,6 @@ func (s *server) logRequests(next http.Handler) http.Handler {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
-		s.log.Debug("request", "method", r.Method, "path", r.URL.Path, "status", rec.status, "duration", time.Since(start).Round(time.Millisecond))
+		s.log.Debug("request", "method", util.LogSafe(r.Method), "path", util.LogSafe(r.URL.Path), "status", util.LogSafe(strconv.Itoa(rec.status)), "duration", time.Since(start).Round(time.Millisecond))
 	})
 }

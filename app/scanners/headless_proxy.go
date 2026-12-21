@@ -214,7 +214,7 @@ func (p *headlessProxy) recordBlocked(host, reason string) {
 	p.blocked = append(p.blocked, host)
 	p.blockedMu.Unlock()
 	if p.settings.Log != nil {
-		p.settings.Log.Warn("headless proxy blocked host", "host", host, "reason", reason)
+		p.settings.Log.Warn("headless proxy blocked host", "host", util.LogSafe(host), "reason", util.LogSafe(reason))
 	}
 }
 
@@ -441,7 +441,7 @@ func (p *headlessProxy) handleForward(w http.ResponseWriter, r *http.Request) {
 	resp, err := p.transport.RoundTrip(outReq)
 	if err != nil {
 		if p.settings.Log != nil {
-			p.settings.Log.Debug("headless proxy forward failed", "host", host, "err", err)
+			p.settings.Log.Debug("headless proxy forward failed", "host", util.LogSafe(host), "err", util.LogSafe(err.Error()))
 		}
 		http.Error(w, "upstream unavailable", http.StatusBadGateway)
 		return

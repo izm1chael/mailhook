@@ -16,6 +16,7 @@ import (
 	"github.com/izm1chael/mailhook/db"
 	imaplib "github.com/izm1chael/mailhook/imap"
 	"github.com/izm1chael/mailhook/notify"
+	"github.com/izm1chael/mailhook/util"
 	"github.com/izm1chael/mailhook/web"
 	"github.com/izm1chael/mailhook/web/i18n"
 )
@@ -306,7 +307,10 @@ func (h *SettingsHandler) UpdateThresholds(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	h.log.Info("thresholds updated", "spam", req.SpamScore, "reject", req.RejectScore, "by", actor)
+	h.log.Info("thresholds updated",
+		"spam", util.LogSafe(strconv.FormatFloat(req.SpamScore, 'f', -1, 64)),
+		"reject", util.LogSafe(strconv.FormatFloat(req.RejectScore, 'f', -1, 64)),
+		"by", util.LogSafe(actor))
 	hot := h.cfg.Hot()
 	respondJSON(w, http.StatusOK, map[string]interface{}{
 		"spam_score":   hot.SpamScore,
@@ -677,10 +681,10 @@ func (h *SettingsHandler) CreateAccount(w http.ResponseWriter, r *http.Request) 
 	cfg := accountConfig(acc)
 	if h.accountMgr != nil && h.makeEmail != nil {
 		if err := h.accountMgr.Start(cfg, h.makeEmail(cfg)); err != nil {
-			h.log.Warn("account created but listener failed to start", "account", acc.Name, "err", err)
+			h.log.Warn("account created but listener failed to start", "account", util.LogSafe(acc.Name), "err", util.LogSafe(err.Error()))
 		}
 	}
-	h.log.Info("account created", "account", acc.Name, "by", actorFromRequest(r))
+	h.log.Info("account created", "account", util.LogSafe(acc.Name), "by", util.LogSafe(actorFromRequest(r)))
 	respondJSON(w, http.StatusCreated, newAccountResponse(acc, h.accountMgr != nil && h.accountMgr.IsRunning(acc.Name)))
 }
 
@@ -804,7 +808,7 @@ func (h *SettingsHandler) DeleteAccount(w http.ResponseWriter, r *http.Request) 
 	if h.registry != nil {
 		h.registry.Remove(name)
 	}
-	h.log.Info("account deleted", "account", name, "by", actorFromRequest(r))
+	h.log.Info("account deleted", "account", util.LogSafe(name), "by", util.LogSafe(actorFromRequest(r)))
 	respondJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
@@ -1054,7 +1058,7 @@ func (h *SettingsHandler) CreateAPIToken(w http.ResponseWriter, r *http.Request)
 		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "db write failed"})
 		return
 	}
-	h.log.Info("api token created", "token_id", tok.ID, "role", role, "by", actorFromRequest(r))
+	h.log.Info("api token created", "token_id", tok.ID, "role", util.LogSafe(role), "by", util.LogSafe(actorFromRequest(r)))
 	respondJSON(w, http.StatusCreated, map[string]any{
 		"token":      raw,
 		"token_type": "Bearer",
@@ -1076,8 +1080,8 @@ func (h *SettingsHandler) RevokeAPIToken(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	parts := strings.Split(strings.TrimSuffix(r.URL.Path, "/"), "/")
-	idVal, err := strconv.ParseUint(parts[len(parts)-1], 10, 64)
-	if err != nil || idVal == 0 {
+	idVal, err := strconv.Atoi(parts[len(parts)-1])
+	if err != nil || idVal <= 0 {
 		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
 		return
 	}
@@ -1264,8 +1268,8 @@ func (h *SettingsHandler) RevokeSCIMToken(w http.ResponseWriter, r *http.Request
 		return
 	}
 	parts := strings.Split(strings.TrimSuffix(r.URL.Path, "/"), "/")
-	idVal, err := strconv.ParseUint(parts[len(parts)-1], 10, 64)
-	if err != nil || idVal == 0 {
+	idVal, err := strconv.Atoi(parts[len(parts)-1])
+	if err != nil || idVal <= 0 {
 		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
 		return
 	}

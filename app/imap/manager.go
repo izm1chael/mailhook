@@ -9,6 +9,7 @@ import (
 
 	"github.com/izm1chael/mailhook/config"
 	"github.com/izm1chael/mailhook/db"
+	"github.com/izm1chael/mailhook/util"
 )
 
 // accountLeaseRetry is how often a standby replica retries the account lease
@@ -144,13 +145,13 @@ func (m *Manager) runAccount(a *managedAccount) {
 		switch {
 		case err != nil:
 			if a.ctx.Err() == nil {
-				m.log.Warn("IMAP account lease failed", "account", a.account.Name, "err", err)
+				m.log.Warn("IMAP account lease failed", "account", util.LogSafe(a.account.Name), "err", util.LogSafe(err.Error()))
 			}
 		case ok:
-			m.log.Info("IMAP account lease acquired", "account", a.account.Name, "fence", handle.Fence())
+			m.log.Info("IMAP account lease acquired", "account", util.LogSafe(a.account.Name), "fence", handle.Fence())
 			m.runOwned(a, handle)
 			if err := handle.Release(); err != nil {
-				m.log.Warn("IMAP account lease release failed", "account", a.account.Name, "err", err)
+				m.log.Warn("IMAP account lease release failed", "account", util.LogSafe(a.account.Name), "err", util.LogSafe(err.Error()))
 			}
 			continue // still want to lead: reacquire immediately
 		}

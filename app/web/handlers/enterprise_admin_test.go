@@ -45,6 +45,26 @@ func postEnterpriseForm(t *testing.T, handler http.HandlerFunc, path string, val
 	return rec
 }
 
+func TestIDParsingHelpers(t *testing.T) {
+	for _, raw := range []string{"-1", "18446744073709551616"} { // negative, > MaxInt64
+		if _, err := parseOptionalUint(raw); err == nil {
+			t.Errorf("parseOptionalUint(%q) accepted", raw)
+		}
+		if got := parseUint(raw); got != 0 {
+			t.Errorf("parseUint(%q) = %d, want 0", raw, got)
+		}
+	}
+	if got, err := parseOptionalUint("7"); err != nil || got != 7 {
+		t.Errorf("parseOptionalUint(7) = %d, %v", got, err)
+	}
+	if got, err := pathID("/api/connectors/9", "/api/connectors/"); err != nil || got != 9 {
+		t.Errorf("pathID(9) = %d, %v", got, err)
+	}
+	if _, err := pathID("/api/connectors/-3", "/api/connectors/"); err == nil {
+		t.Error("pathID(-3) accepted")
+	}
+}
+
 func policyDocumentJSON(t *testing.T) string {
 	t.Helper()
 	doc, err := json.Marshal(enterprisePolicy.DefaultDocument())

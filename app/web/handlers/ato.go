@@ -200,11 +200,12 @@ func (h *ATOHandler) List(w http.ResponseWriter, r *http.Request) {
 // PostAction handles POST /api/ato/{id}/{action} with action acknowledge|resolve.
 func (h *ATOHandler) PostAction(w http.ResponseWriter, r *http.Request) {
 	rawID := r.PathValue("id")
-	id, err := strconv.ParseUint(rawID, 10, 64)
-	if err != nil || id == 0 {
+	parsedID, err := strconv.Atoi(rawID)
+	if err != nil || parsedID <= 0 {
 		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid ato event id"})
 		return
 	}
+	id := uint(parsedID)
 	var status string
 	switch strings.ToLower(strings.TrimSpace(r.PathValue("action"))) {
 	case "acknowledge", "ack":

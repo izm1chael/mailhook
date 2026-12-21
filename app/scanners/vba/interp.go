@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"math"
 	"strconv"
 	"strings"
 	"unicode/utf16"
@@ -542,7 +543,7 @@ func (m *machine) assignTarget(target any, v Value) {
 		recv := m.eval(t.recv)
 		idx := m.evalArgs(t.args)
 		if recv.IsArray && len(idx) > 0 {
-			if n, ok := idx[0].numeric(); ok && n >= 0 && int(n) < len(recv.Array) {
+			if n, ok := idx[0].numeric(); ok && n >= 0 && n < int64(len(recv.Array)) {
 				recv.Array[n] = v
 				if vv, ok := t.recv.(exprVar); ok {
 					m.assign(vv.name, recv)
@@ -616,7 +617,7 @@ func (m *machine) eval(e any) Value {
 		recv := m.eval(x.recv)
 		idx := m.evalArgs(x.args)
 		if recv.IsArray && len(idx) > 0 {
-			if n, ok := idx[0].numeric(); ok && n >= 0 && int(n) < len(recv.Array) {
+			if n, ok := idx[0].numeric(); ok && n >= 0 && n < int64(len(recv.Array)) {
 				return recv.Array[n]
 			}
 		}
@@ -1302,25 +1303,13 @@ func (m *machine) intrinsic(name string, args []Value) (Value, bool) {
 		return unknownValue(), true
 	case "space":
 		if n, ok := arg(0).numeric(); ok {
-			if n < 0 {
-				n = 0
-			}
-			if n > int64(m.limits.StringBytes) {
-				n = int64(m.limits.StringBytes)
-			}
-			return m.valueString(strings.Repeat(" ", int(n))), true
+			return m.valueString(strings.Repeat(" ", clampLen(n, m.limits.StringBytes))), true
 		}
 		return unknownValue(), true
 	case "string":
 		if n, ok := arg(0).numeric(); ok {
 			if c, ok := arg(1).single(); ok && len(c) > 0 {
-				if n < 0 {
-					n = 0
-				}
-				if n > int64(m.limits.StringBytes) {
-					n = int64(m.limits.StringBytes)
-				}
-				return m.valueString(strings.Repeat(c[:1], int(n))), true
+				return m.valueString(strings.Repeat(c[:1], clampLen(n, m.limits.StringBytes))), true
 			}
 		}
 		return unknownValue(), true
@@ -1393,6 +1382,12 @@ func clampLen(n int64, max int) int {
 		return 0
 	}
 	if n > int64(max) {
+		return max
+	}
+	if n > math.MaxInt {
+		// Upper bound for the int conversion below. It cannot be reached:
+		// n <= max already, and max fits in an int. Making the bound
+		// explicit keeps the conversion exact on 32- and 64-bit builds.
 		return max
 	}
 	return int(n)

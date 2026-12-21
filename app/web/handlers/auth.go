@@ -16,6 +16,7 @@ import (
 	"github.com/izm1chael/mailhook/auth"
 	"github.com/izm1chael/mailhook/config"
 	"github.com/izm1chael/mailhook/db"
+	"github.com/izm1chael/mailhook/util"
 	"github.com/izm1chael/mailhook/web"
 	"github.com/izm1chael/mailhook/web/i18n"
 )
@@ -70,7 +71,7 @@ func (h *AuthHandler) PostLogin(w http.ResponseWriter, r *http.Request) {
 	ip := h.middleware.ClientIP(r)
 	allowed, retryAfter := h.rateLimiter.Allow(ip)
 	if !allowed {
-		h.log.Warn("login rate limit exceeded", "ip", ip, "retry_after", retryAfter)
+		h.log.Warn("login rate limit exceeded", "ip", util.LogSafe(ip), "retry_after", retryAfter)
 		web.Render(w, r, "login.html", map[string]interface{}{"Error": "Too many failed attempts. Please try again later."})
 		return
 	}
@@ -84,7 +85,7 @@ func (h *AuthHandler) PostLogin(w http.ResponseWriter, r *http.Request) {
 	user, err := h.gdb.FindEnabledUser(0, username)
 	if errors.Is(err, db.ErrAmbiguousUsername) {
 		h.rateLimiter.Record(ip)
-		h.log.Warn("login rejected: ambiguous username", "ip", ip, "username", username)
+		h.log.Warn("login rejected: ambiguous username", "ip", util.LogSafe(ip), "username", util.LogSafe(username))
 		web.Render(w, r, "login.html", map[string]interface{}{
 			"Error": "This username exists in more than one organization. Ask your administrator to make it unique.",
 		})
@@ -114,7 +115,7 @@ func (h *AuthHandler) PostLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	if !passwordOK || user == nil || !mfaOK {
 		h.rateLimiter.Record(ip)
-		h.log.Warn("failed login attempt", "ip", ip, "username", username, "mfa_required", user != nil && user.MFAEnabled)
+		h.log.Warn("failed login attempt", "ip", util.LogSafe(ip), "username", util.LogSafe(username), "mfa_required", user != nil && user.MFAEnabled)
 		_ = h.gdb.AuditEnterprise(&db.EnterpriseAuditLog{
 			OrganizationID: func() uint {
 				if user != nil {
@@ -140,7 +141,7 @@ func (h *AuthHandler) PostLogin(w http.ResponseWriter, r *http.Request) {
 		OrganizationID: user.OrganizationID, UserID: user.ID, Actor: "user:" + user.Username,
 		Action: "AUTH_LOGIN", ResourceType: "user", ResourceID: user.Username, IPAddress: ip, UserAgent: r.UserAgent(),
 	})
-	h.log.Info("login successful", "ip", ip, "username", username, "role", user.Role)
+	h.log.Info("login successful", "ip", util.LogSafe(ip), "username", util.LogSafe(username), "role", user.Role)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
@@ -240,7 +241,7 @@ func (h *AuthHandler) GetOIDCLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	target, err := h.oidc.Begin(r.Context())
 	if err != nil {
-		h.log.Error("OIDC begin failed", "err", err, "ip", ip)
+		h.log.Error("OIDC begin failed", "err", util.LogSafe(err.Error()), "ip", util.LogSafe(ip))
 		web.Render(w, r, "login.html", h.loginData("SSO sign-in is temporarily unavailable."))
 		return
 	}
@@ -266,20 +267,20 @@ func (h *AuthHandler) GetOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	identity, err := h.oidc.Exchange(r.Context(), r.URL.Query().Get("code"), r.URL.Query().Get("state"))
 	if err != nil {
-		h.log.Warn("OIDC token exchange failed", "err", err, "ip", ip)
+		h.log.Warn("OIDC token exchange failed", "err", util.LogSafe(err.Error()), "ip", util.LogSafe(ip))
 		h.auditAuth(r, "SSO_DENIED", "anonymous", 0, 0, map[string]any{"reason": "token_exchange_failed"})
 		web.Render(w, r, "login.html", h.loginData("SSO sign-in failed. Please try again."))
 		return
 	}
 	if err := h.oidc.CheckAccess(identity); err != nil {
-		h.log.Warn("OIDC identity denied by policy", "err", err, "ip", ip)
+		h.log.Warn("OIDC identity denied by policy", "err", util.LogSafe(err.Error()), "ip", util.LogSafe(ip))
 		h.auditAuth(r, "SSO_DENIED", "anonymous", 0, 0, map[string]any{"reason": err.Error()})
 		web.Render(w, r, "login.html", h.loginData("Your account is not permitted to sign in with SSO."))
 		return
 	}
 	result, err := h.oidc.ResolveUser(h.gdb, h.defaultOrgID(), identity)
 	if err != nil {
-		h.log.Warn("OIDC user resolution failed", "err", err, "ip", ip)
+		h.log.Warn("OIDC user resolution failed", "err", util.LogSafe(err.Error()), "ip", util.LogSafe(ip))
 		h.auditAuth(r, "SSO_DENIED", "anonymous", 0, 0, map[string]any{"reason": err.Error()})
 		web.Render(w, r, "login.html", h.loginData("SSO sign-in failed. Please contact your administrator."))
 		return
@@ -293,7 +294,7 @@ func (h *AuthHandler) GetOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	h.startSession(w, r, &result.User)
 	h.auditAuth(r, "SSO_LOGIN", "user:"+result.User.Username, result.User.OrganizationID, result.User.ID,
 		map[string]any{"role": result.User.Role})
-	h.log.Info("SSO login successful", "ip", ip, "username", result.User.Username, "role", result.User.Role)
+	h.log.Info("SSO login successful", "ip", util.LogSafe(ip), "username", util.LogSafe(result.User.Username), "role", result.User.Role)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
@@ -343,7 +344,7 @@ func (h *AuthHandler) PostWebAuthnLoginFinish(w http.ResponseWriter, r *http.Req
 	}
 	user, credential, err := h.webauthn.FinishLogin(meta.CeremonyID, parsed)
 	if err != nil {
-		h.log.Warn("passkey login failed", "err", err, "ip", h.clientIP(r))
+		h.log.Warn("passkey login failed", "err", util.LogSafe(err.Error()), "ip", util.LogSafe(h.clientIP(r)))
 		h.auditAuth(r, "WEBAUTHN_LOGIN_FAILED", "anonymous", 0, 0, map[string]any{"reason": authFailureReason(err)})
 		respondJSON(w, http.StatusUnauthorized, map[string]string{"error": "passkey login failed"})
 		return
@@ -352,7 +353,7 @@ func (h *AuthHandler) PostWebAuthnLoginFinish(w http.ResponseWriter, r *http.Req
 	h.startSession(w, r, user)
 	h.auditAuth(r, "WEBAUTHN_LOGIN", "user:"+user.Username, user.OrganizationID, user.ID,
 		map[string]any{"credential": credential.Name})
-	h.log.Info("passkey login successful", "ip", h.clientIP(r), "username", user.Username)
+	h.log.Info("passkey login successful", "ip", util.LogSafe(h.clientIP(r)), "username", util.LogSafe(user.Username))
 	respondJSON(w, http.StatusOK, map[string]any{"ok": true, "redirect": "/"})
 }
 
@@ -547,8 +548,8 @@ func webAuthnCredentialPath(r *http.Request) (id uint, action string, ok bool) {
 	if len(parts) == 0 || parts[0] == "" {
 		return 0, "", false
 	}
-	n, err := strconv.ParseUint(parts[0], 10, 64)
-	if err != nil || n == 0 {
+	n, err := strconv.Atoi(parts[0])
+	if err != nil || n <= 0 {
 		return 0, "", false
 	}
 	if len(parts) > 1 {

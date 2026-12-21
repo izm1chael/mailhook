@@ -43,8 +43,8 @@ func savedSearchCaller(r *http.Request) (orgID, userID uint, username string, is
 
 // savedSearchID parses the {id} path value.
 func savedSearchID(w http.ResponseWriter, r *http.Request) (uint, bool) {
-	n, err := strconv.ParseUint(r.PathValue("id"), 10, 64)
-	if err != nil || n == 0 {
+	n, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil || n <= 0 {
 		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
 		return 0, false
 	}

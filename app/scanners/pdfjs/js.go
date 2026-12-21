@@ -627,6 +627,15 @@ func (a *analyzer) eval(n any, depth int) value {
 		}
 		if strings.HasPrefix(x.raw, "0x") || strings.HasPrefix(x.raw, "0X") {
 			if v, err := strconv.ParseInt(x.raw[2:], 16, 64); err == nil {
+				// Numeric values are only used as indexes and char codes;
+				// bound them to the 32-bit range so later int conversions
+				// are exact on all architectures.
+				if v > math.MaxInt32 {
+					return unknownValue()
+				}
+				if v < math.MinInt32 {
+					return unknownValue()
+				}
 				return numValue(float64(v))
 			}
 		}
@@ -871,6 +880,15 @@ func (a *analyzer) callNamed(name string, args []value, depth int) value {
 			}
 			a.transform(1)
 			if n, err := strconv.ParseInt(strings.TrimSpace(s), radix, 64); err == nil {
+				// Every use of a numeric value below is an index or a char
+				// code; bound it to the 32-bit range so the later int
+				// conversions are exact on all architectures.
+				if n > math.MaxInt32 {
+					return unknownValue()
+				}
+				if n < math.MinInt32 {
+					return unknownValue()
+				}
 				return numValue(float64(n))
 			}
 		}

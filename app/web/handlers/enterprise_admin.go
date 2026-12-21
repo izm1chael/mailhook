@@ -550,8 +550,8 @@ func (h *EnterpriseAdminHandler) decideFeedback(w http.ResponseWriter, r *http.R
 		return
 	}
 	orgID := h.organizationID(r)
-	id, err := strconv.ParseUint(strings.TrimSpace(r.PathValue("id")), 10, 64)
-	if err != nil || id == 0 {
+	id, err := strconv.Atoi(strings.TrimSpace(r.PathValue("id")))
+	if err != nil || id <= 0 {
 		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid feedback id"})
 		return
 	}
@@ -623,7 +623,7 @@ func (h *EnterpriseAdminHandler) decideFeedback(w http.ResponseWriter, r *http.R
 	if status == db.FeedbackStatusRejected {
 		action = db.ActionFeedbackRejected
 	}
-	h.audit(r, action, "feedback", strconv.FormatUint(id, 10), map[string]any{"scan_id": entry.ScanID, "status": status})
+	h.audit(r, action, "feedback", strconv.Itoa(id), map[string]any{"scan_id": entry.ScanID, "status": status})
 	respondJSON(w, http.StatusOK, map[string]any{"id": id, "status": status})
 }
 func (h *EnterpriseAdminHandler) ReplayEvent(w http.ResponseWriter, r *http.Request) {
@@ -786,11 +786,20 @@ func pathID(path, prefix string) (uint, error) {
 	if i := strings.Index(raw, "/"); i >= 0 {
 		raw = raw[:i]
 	}
-	n, err := strconv.ParseUint(raw, 10, 64)
-	return uint(n), err
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, err
+	}
+	if n < 0 {
+		return 0, errors.New("must be a positive integer")
+	}
+	return uint(n), nil
 }
 func parseUint(raw string) uint {
-	n, _ := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n < 0 {
+		return 0
+	}
 	return uint(n)
 }
 
@@ -801,8 +810,8 @@ func parseOptionalUint(raw string) (uint, error) {
 	if raw == "" {
 		return 0, nil
 	}
-	n, err := strconv.ParseUint(raw, 10, 64)
-	if err != nil || n == 0 {
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
 		return 0, errors.New("must be a positive integer")
 	}
 	return uint(n), nil

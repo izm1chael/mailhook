@@ -20,6 +20,7 @@ import (
 
 	"github.com/izm1chael/mailhook/connectors"
 	"github.com/izm1chael/mailhook/db"
+	"github.com/izm1chael/mailhook/util"
 	"gorm.io/datatypes"
 )
 
@@ -88,7 +89,7 @@ func (h *GoogleWebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if err := h.enqueue(r, note, env); err != nil {
-		h.log.Warn("google workspace notification rejected", "mailbox", note.EmailAddress, "err", err)
+		h.log.Warn("google workspace notification rejected", "mailbox", util.LogSafe(note.EmailAddress), "err", util.LogSafe(err.Error()))
 		http.Error(w, "notification rejected", http.StatusUnauthorized)
 		return
 	}

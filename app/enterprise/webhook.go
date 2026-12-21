@@ -14,6 +14,7 @@ import (
 	"github.com/izm1chael/mailhook/connectors"
 	"github.com/izm1chael/mailhook/connectors/microsoft365"
 	"github.com/izm1chael/mailhook/db"
+	"github.com/izm1chael/mailhook/util"
 	"gorm.io/datatypes"
 )
 
@@ -52,7 +53,7 @@ func (h *MicrosoftWebhookHandler) ServeHTTP(w http.ResponseWriter, r *http.Reque
 	}
 	for _, notification := range batch.Value {
 		if err := h.enqueue(notification); err != nil {
-			h.log.Warn("microsoft graph notification rejected", "subscription", notification.SubscriptionID, "err", err)
+			h.log.Warn("microsoft graph notification rejected", "subscription", util.LogSafe(notification.SubscriptionID), "err", util.LogSafe(err.Error()))
 		}
 	}
 	w.WriteHeader(http.StatusAccepted)

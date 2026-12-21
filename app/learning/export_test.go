@@ -66,6 +66,17 @@ func TestCSVRejectsUnknownOrMissingColumns(t *testing.T) {
 	}
 }
 
+func TestCSVRejectsOutOfRangeScanID(t *testing.T) {
+	header := strings.Join(CSVHeader, ",") + "\n"
+	// Columns: message_key,scan_id,created_at,labeled_at,label,label_source,weight,tokens
+	for _, scanID := range []string{"-1", "9223372036854775808"} { // negative, > MaxInt64
+		row := "msg:0000000000000001," + scanID + ",,,0,,1,\n"
+		if _, err := ReadCSV(strings.NewReader(header + row)); err == nil {
+			t.Errorf("scan_id %q accepted", scanID)
+		}
+	}
+}
+
 func TestWriteFixtureIsValidGo(t *testing.T) {
 	examples := []Example{
 		{

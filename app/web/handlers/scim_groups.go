@@ -403,8 +403,8 @@ func (h *SCIMHandler) validateGroupMembers(tx *gorm.DB, orgID uint, members []sc
 	ids := make([]uint, 0, len(members))
 	seen := make(map[uint]bool, len(members))
 	for _, member := range members {
-		n, err := strconv.ParseUint(strings.TrimSpace(member.Value), 10, 64)
-		if err != nil || n == 0 {
+		n, err := strconv.Atoi(strings.TrimSpace(member.Value))
+		if err != nil || n <= 0 {
 			return nil, newSCIMError(http.StatusBadRequest, "invalidValue", "member value must be a user id")
 		}
 		id := uint(n)

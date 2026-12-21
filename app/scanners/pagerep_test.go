@@ -173,6 +173,26 @@ func TestPageAnalysis_HiddenIframe(t *testing.T) {
 	}
 }
 
+func TestPageAnalysis_ActiveContentLinks(t *testing.T) {
+	srv := pageHTTPServer(t, `<html><body>
+<a href="javascript:alert(1)">a</a>
+<a href="vbscript:msgbox(1)">b</a>
+<a href="data:text/plain;base64,SGk=">c</a>
+<a href="data:application/pdf;base64,AAAA">d</a>
+<a href="https://example.com/ok">e</a>
+</body></html>`)
+
+	s := newPageAnalysisScanner(t, testPageAnalysisConfig())
+	res := s.Scan(context.Background(), &pipeline.Email{URLs: []string{srv.URL + "/"}})
+	detail := pageSignals(t, res)["page_js_links"]
+	if detail == "" {
+		t.Fatalf("active-content links not flagged: %s", res.Matches)
+	}
+	if !strings.Contains(detail, "4") {
+		t.Fatalf("page_js_links = %q, want 4 active-content links", detail)
+	}
+}
+
 func TestPageAnalysis_MetaRefresh(t *testing.T) {
 	srv := pageHTTPServer(t, `<html><head>
 <meta http-equiv="Refresh" content="0; url=https://evil.test/"></head><body>go</body></html>`)

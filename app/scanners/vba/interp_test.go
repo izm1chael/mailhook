@@ -46,6 +46,28 @@ func tokensOf(m *machine) []string {
 	return out
 }
 
+func TestClampLen(t *testing.T) {
+	cases := []struct {
+		n    int64
+		max  int
+		want int
+	}{
+		{-1, 10, 0}, {0, 10, 0}, {5, 10, 5}, {10, 10, 10}, {1 << 40, 10, 10},
+	}
+	for _, tc := range cases {
+		if got := clampLen(tc.n, tc.max); got != tc.want {
+			t.Errorf("clampLen(%d, %d) = %d, want %d", tc.n, tc.max, got, tc.want)
+		}
+	}
+}
+
+func TestSpaceAndStringBounded(t *testing.T) {
+	m := runModule(t, `
+x = Space(3) & String(2, "a")
+`)
+	wantVar(t, m, "x", "   aa")
+}
+
 func TestChrChain(t *testing.T) {
 	m := runModule(t, `
 x = Chr(65) & Chr(66) & ChrW(67)

@@ -507,16 +507,16 @@ type tapConn struct {
 	hideUTF8 bool
 	addID    bool
 	record   bool
-	literal  int64 // remaining literal payload bytes to pass through untouched
+	literal  int // remaining literal payload bytes to pass through untouched
 
 	writeBuf  bytes.Buffer
-	writeSkip int64
+	writeSkip int
 }
 
 func (c *tapConn) Read(p []byte) (int, error) {
 	for c.out.Len() == 0 {
 		if c.literal > 0 {
-			n := int64(len(p))
+			n := len(p)
 			if n > c.literal {
 				n = c.literal
 			}
@@ -524,7 +524,7 @@ func (c *tapConn) Read(p []byte) (int, error) {
 			m, err := io.ReadFull(c.br, buf)
 			if m > 0 {
 				c.out.Write(buf[:m])
-				c.literal -= int64(m)
+				c.literal -= m
 			}
 			if err != nil {
 				if c.out.Len() > 0 {
@@ -574,14 +574,14 @@ func (c *tapConn) Write(p []byte) (int, error) {
 			if len(buffered) == 0 {
 				break
 			}
-			n := int64(len(buffered))
+			n := len(buffered)
 			if n > c.writeSkip {
 				n = c.writeSkip
 			}
 			if _, err := c.Conn.Write(buffered[:n]); err != nil {
 				return 0, err
 			}
-			c.writeBuf.Next(int(n))
+			c.writeBuf.Next(n)
 			c.writeSkip -= n
 			continue
 		}
@@ -615,7 +615,7 @@ func splitCommand(line string) (tag, name, args string, ok bool) {
 }
 
 // literalLength returns the size of a trailing IMAP literal ({N} or {N+}).
-func literalLength(line string) (int64, bool) {
+func literalLength(line string) (int, bool) {
 	body := strings.TrimRight(line, "\r\n")
 	if !strings.HasSuffix(body, "}") {
 		return 0, false
@@ -625,7 +625,7 @@ func literalLength(line string) (int64, bool) {
 		return 0, false
 	}
 	spec := strings.TrimSuffix(body[open+1:len(body)-1], "+")
-	n, err := strconv.ParseInt(spec, 10, 64)
+	n, err := strconv.Atoi(spec)
 	if err != nil || n < 0 {
 		return 0, false
 	}

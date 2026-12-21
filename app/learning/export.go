@@ -81,9 +81,12 @@ func ReadCSV(r io.Reader) ([]Example, error) {
 			}
 			return strings.TrimSpace(record[i])
 		}
-		scanID, err := strconv.ParseUint(field("scan_id"), 10, 64)
+		scanID, err := strconv.Atoi(field("scan_id"))
 		if err != nil {
 			return nil, fmt.Errorf("learning csv line %d: invalid scan_id: %w", line, err)
+		}
+		if scanID < 0 {
+			return nil, fmt.Errorf("learning csv line %d: invalid scan_id: must be non-negative", line)
 		}
 		createdAt, err := parseTimestamp(field("created_at"))
 		if err != nil {

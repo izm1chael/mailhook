@@ -378,8 +378,8 @@ func scanIDFromPath(w http.ResponseWriter, r *http.Request) (uint, bool) {
 		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "missing id"})
 		return 0, false
 	}
-	n, err := strconv.ParseUint(parts[len(parts)-1], 10, 64)
-	if err != nil || n == 0 {
+	n, err := strconv.Atoi(parts[len(parts)-1])
+	if err != nil || n <= 0 {
 		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
 		return 0, false
 	}

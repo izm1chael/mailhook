@@ -30,6 +30,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/izm1chael/mailhook/util"
 )
 
 const (
@@ -520,7 +522,7 @@ func (s *mockServer) logRequests(next http.Handler) http.Handler {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
-		s.log.Printf("%s %s -> %d (%s)", r.Method, r.URL.Path, rec.status, time.Since(start).Round(time.Millisecond))
+		s.log.Printf("%s %s -> %s (%s)", util.LogSafe(r.Method), util.LogSafe(r.URL.Path), util.LogSafe(strconv.Itoa(rec.status)), time.Since(start).Round(time.Millisecond))
 	})
 }
 

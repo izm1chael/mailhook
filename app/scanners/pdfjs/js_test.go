@@ -124,6 +124,19 @@ func TestReplaceAndParseInt(t *testing.T) {
 	}
 }
 
+func TestParseIntBoundedTo32Bits(t *testing.T) {
+	a := newAnalyzer(DefaultLimits())
+	a.runSource(`ok = parseInt("2147483647"); over = parseInt("2147483648"); under = parseInt("-2147483649")`, 0)
+	if v := a.env["ok"]; !v.isNum || v.num != 2147483647 {
+		t.Fatalf("parseInt(MaxInt32) = %+v, want 2147483647", v)
+	}
+	for _, name := range []string{"over", "under"} {
+		if v := a.env[name]; v.isNum {
+			t.Fatalf("%s = %v, want unknown (out of 32-bit range)", name, v.num)
+		}
+	}
+}
+
 func TestShellcodeSignal(t *testing.T) {
 	payload := strings.Repeat(`\x90`, 8) + strings.Repeat(`\xcc`, 4) + strings.Repeat(`\x41`, 20)
 	src := `x = "` + payload + `"`

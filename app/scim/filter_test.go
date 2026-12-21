@@ -116,9 +116,11 @@ func TestFilterTermConversions(t *testing.T) {
 	if _, err := bad.Terms[0].Bool(); !errors.Is(err, ErrInvalidFilter) {
 		t.Errorf("Bool(maybe) error = %v, want ErrInvalidFilter", err)
 	}
-	bad, _ = ParseFilter(`id eq abc`, testUserAttrs)
-	if _, err := bad.Terms[0].Uint(); !errors.Is(err, ErrInvalidFilter) {
-		t.Errorf("Uint(abc) error = %v, want ErrInvalidFilter", err)
+	for _, raw := range []string{`id eq abc`, `id eq -1`, `id eq 18446744073709551616`} {
+		bad, _ = ParseFilter(raw, testUserAttrs)
+		if _, err := bad.Terms[0].Uint(); !errors.Is(err, ErrInvalidFilter) {
+			t.Errorf("Uint(%s) error = %v, want ErrInvalidFilter", raw, err)
+		}
 	}
 }
 

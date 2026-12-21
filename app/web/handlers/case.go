@@ -83,8 +83,8 @@ type caseDetail struct {
 // caseID parses one path value as a positive id. It writes a JSON error and
 // returns false when invalid.
 func caseID(w http.ResponseWriter, r *http.Request, name string) (uint, bool) {
-	n, err := strconv.ParseUint(r.PathValue(name), 10, 64)
-	if err != nil || n == 0 {
+	n, err := strconv.Atoi(r.PathValue(name))
+	if err != nil || n <= 0 {
 		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid " + name})
 		return 0, false
 	}
@@ -322,8 +322,8 @@ func (h *CaseHandler) GetCases(w http.ResponseWriter, r *http.Request) {
 
 // GetCase handles GET /cases/{id}: the case detail page.
 func (h *CaseHandler) GetCase(w http.ResponseWriter, r *http.Request) {
-	n, err := strconv.ParseUint(r.PathValue("id"), 10, 64)
-	if err != nil || n == 0 {
+	n, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil || n <= 0 {
 		http.Error(w, "invalid case id", http.StatusBadRequest)
 		return
 	}

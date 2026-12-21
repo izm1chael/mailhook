@@ -478,14 +478,16 @@ func analyzePageDOM(pageURL *url.URL, doc *goquery.Document, brands []protectedD
 		}
 	})
 
-	// Active-content links: javascript:, vbscript: and inline HTML data URIs.
+	// Active-content links: javascript:, vbscript: and any data: URI (the
+	// media type is attacker-chosen, so data:text/html is not the only one
+	// that can carry active content).
 	jsLinks := 0
 	doc.Find("a[href]").Each(func(_ int, link *goquery.Selection) {
 		href := strings.ToLower(strings.TrimSpace(link.AttrOr("href", "")))
 		switch {
 		case strings.HasPrefix(href, "javascript:"),
 			strings.HasPrefix(href, "vbscript:"),
-			strings.HasPrefix(href, "data:text/html"):
+			strings.HasPrefix(href, "data:"):
 			jsLinks++
 		}
 	})

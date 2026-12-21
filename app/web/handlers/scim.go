@@ -263,8 +263,8 @@ func (h *SCIMHandler) audit(r *http.Request, action, resourceType, resourceID st
 
 // pathID parses the {id} path segment.
 func scimPathID(r *http.Request) (uint, bool) {
-	n, err := strconv.ParseUint(strings.TrimSpace(r.PathValue("id")), 10, 64)
-	if err != nil || n == 0 {
+	n, err := strconv.Atoi(strings.TrimSpace(r.PathValue("id")))
+	if err != nil || n <= 0 {
 		return 0, false
 	}
 	return uint(n), true
