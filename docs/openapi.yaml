@@ -1,0 +1,5538 @@
+openapi: 3.1.0
+info:
+  title: MailHook API
+  version: dev
+  summary: HTTP API of the MailHook email security gateway
+  description: |
+    MailHook is a Go email security gateway that scans inbound mail with a
+    pipeline of scanners, applies policy, and quarantines, releases or deletes
+    messages through provider connectors (IMAP, Microsoft 365, Google
+    Workspace).
+
+    This document enumerates every route registered in `app/main.go`.
+
+    ## Authentication
+
+    * **Browser session** (`cookieAuth`): the `mailhook_session` cookie issued
+      by `POST /login`. Mutating requests authenticated this way must also send
+      the double-submit CSRF token from the `mailhook_csrf` cookie
+      (header `X-CSRF-Token`, or form field `_csrf`).
+    * **API token** (`bearerAuth` / `apiKeyAuth`): a bearer token
+      (`Authorization: Bearer mh_...`) or the same token in `X-API-Key`, for
+      programmatic API access. This scheme is being added in parallel with
+      this document; API operations list it as an alternative to the cookie.
+
+    ## Roles
+
+    Sessions carry one of `admin`, `analyst`, `viewer` or `auditor`.
+    `any authenticated` means every role. Where an operation requires a
+    specific role it is stated in the description and the 403 response is
+    documented.
+
+    ## Provider webhooks
+
+    Microsoft Graph and Google Pub/Sub webhook routes are public HTTP
+    endpoints that authenticate each delivery themselves (Graph `clientState`
+    in the body, Google Pub/Sub `token` query parameter plus an optional OIDC
+    bearer token). They never accept the MailHook session cookie.
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: http://127.0.0.1:8080
+    description: Default local listener (cfg.ListenAddr, MAILHOOK_LISTEN_ADDR)
+# Public by default: every route that needs authentication declares it per operation.
+security: []
+tags:
+  - name: auth
+    description: Browser login and logout.
+  - name: scans
+    description: Scanning pipeline, scan records, raw message access and exports.
+  - name: quarantine/actions
+    description: Analyst actions on individual scans and bulk actions.
+  - name: settings
+    description: Runtime settings, operator accounts and sender allow/block lists.
+  - name: enterprise
+    description: Organizations, users, policies, connectors, notifications and provider webhooks.
+  - name: dmarc
+    description: DMARC aggregate-report analytics.
+  - name: audit
+    description: Hash-chained audit log viewer and chain verification.
+  - name: sandbox
+    description: Durable sandbox detonation queue administration.
+  - name: feeds
+    description: Threat-feed refresh and custom feed entries.
+  - name: system
+    description: Health, metrics and static assets.
+paths:
+  /healthz:
+    get:
+      operationId: getLiveness
+      summary: Container liveness probe
+      description: |
+        Always returns 200 with `{"status":"alive"}`. No authentication and no
+        dependency checks, so it never causes restart loops.
+      tags: [system]
+      responses:
+        '200':
+          description: Process is alive.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LivenessResponse'
+
+  /health:
+    get:
+      operationId: getHealth
+      summary: Full component health
+      description: |
+        Any authenticated role. Reports database, Rspamd, ClamAV, YARA and
+        feed state plus today's aggregate verdict counters. Returns 503 when a
+        critical component is unhealthy. Unauthenticated requests are
+        redirected to `/login`.
+      tags: [system]
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          description: All critical components healthy.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+        '503':
+          description: At least one critical component (database, Rspamd, ClamAV) is unhealthy.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+        '303':
+          $ref: '#/components/responses/RedirectToLogin'
+
+  /metrics:
+    get:
+      operationId: getMetrics
+      summary: Prometheus metrics
+      description: |
+        Public, but restricted to the client IP ranges in
+        `MAILHOOK_METRICS_ALLOWED_CIDRS` (same allowlist as `POST /api/scan`).
+        Requests from any other address receive 403.
+      tags: [system]
+      responses:
+        '200':
+          description: Prometheus exposition text.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '403':
+          $ref: '#/components/responses/ForbiddenText'
+
+  /static/{path}:
+    get:
+      operationId: getStaticAsset
+      summary: Embedded static assets
+      description: |
+        Serves the embedded `app/web/static` tree (JS/CSS, no CDN) through
+        `http.StripPrefix("/static/", http.FileServer(...))`. Public.
+      tags: [system]
+      parameters:
+        - name: path
+          in: path
+          required: true
+          description: File path below `/static/`, e.g. `app.js`.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The requested asset.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '404':
+          description: Asset not found.
+
+  /login:
+    get:
+      operationId: getLogin
+      summary: Login page
+      description: |
+        Renders the login form. If the request already carries a valid session
+        cookie it redirects to `/` instead.
+      tags: [auth]
+      parameters:
+        - name: error
+          in: query
+          required: false
+          description: Optional error text rendered on the form.
+          schema:
+            type: string
+      responses:
+        '200':
+          $ref: '#/components/responses/HTMLPage'
+        '303':
+          description: Already authenticated; redirect to `/`.
+          headers:
+            Location:
+              schema:
+                type: string
+                const: /
+    post:
+      operationId: postLogin
+      summary: Authenticate and start a session
+      description: |
+        Validates username/password (and a TOTP code when MFA is enabled),
+        creates the session and sets the `mailhook_session` and
+        `mailhook_csrf` cookies. The form is unauthenticated, so it is guarded
+        by Origin/Sec-Fetch-Site validation instead of a CSRF token.
+        Failed attempts are rate limited per client IP and re-render the form
+        (HTTP 200) with an error message.
+      tags: [auth]
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Login failed (invalid credentials, MFA code or rate limit); form re-rendered.
+          content:
+            text/html:
+              schema:
+                type: string
+        '303':
+          description: Login successful; redirect to `/` with session cookies set.
+          headers:
+            Location:
+              schema:
+                type: string
+                const: /
+            Set-Cookie:
+              schema:
+                type: string
+        '403':
+          $ref: '#/components/responses/CrossOriginForbidden'
+
+  /logout:
+    post:
+      operationId: postLogout
+      summary: End the session
+      description: |
+        Deletes the current session and clears the session cookie, then
+        redirects to `/login`. Without a session the request is also
+        redirected to `/login` (page path, not `/api/`).
+      tags: [auth]
+      security:
+        - cookieAuth: []
+      responses:
+        '303':
+          description: Session ended (or absent); redirect to `/login`.
+          headers:
+            Location:
+              schema:
+                type: string
+                const: /login
+            Set-Cookie:
+              schema:
+                type: string
+
+  /api/connectors/microsoft365/webhook:
+    post:
+      operationId: receiveMicrosoft365Notification
+      summary: Microsoft Graph change notification webhook
+      description: |
+        Public endpoint Microsoft Graph calls for subscription notifications.
+        Graph URL validation is answered by echoing the `validationToken`
+        query parameter as `text/plain`. Each notification is authenticated by
+        its body `clientState`, compared in constant time with the stored
+        `ProviderSubscription.ClientState` (and the optional `tenantId` is
+        checked against the connector's OAuth credential). Authenticated
+        notifications are durably queued before the request is acknowledged.
+        This route never accepts the MailHook session cookie.
+      tags: [enterprise]
+      x-webhook-authentication: clientState
+      parameters:
+        - name: validationToken
+          in: query
+          required: false
+          description: Echoed verbatim during Graph subscription validation.
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MicrosoftNotificationCollection'
+      responses:
+        '200':
+          description: Validation handshake; body is the echoed token.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '202':
+          description: Notifications accepted and queued.
+        '400':
+          description: Invalid notification payload.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '503':
+          description: Connector store unavailable.
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /api/connectors/microsoft365/lifecycle:
+    post:
+      operationId: receiveMicrosoft365LifecycleEvent
+      summary: Microsoft Graph lifecycle notification webhook
+      description: |
+        Same handler as the change-notification webhook; lifecycle events
+        (`lifecycleEvent`, e.g. `subscriptionRemoved`, `missed`) are queued with
+        event type `lifecycle:<event>`. Delivery is authenticated by the body
+        `clientState`, never by the MailHook session cookie.
+      tags: [enterprise]
+      x-webhook-authentication: clientState
+      parameters:
+        - name: validationToken
+          in: query
+          required: false
+          description: Echoed verbatim during Graph subscription validation.
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MicrosoftNotificationCollection'
+      responses:
+        '200':
+          description: Validation handshake; body is the echoed token.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '202':
+          description: Lifecycle events accepted and queued.
+        '400':
+          description: Invalid notification payload.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '503':
+          description: Connector store unavailable.
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /api/connectors/google/webhook:
+    post:
+      operationId: receiveGoogleWorkspaceNotification
+      summary: Google Workspace Pub/Sub push webhook
+      description: |
+        Public endpoint for Gmail Pub/Sub push deliveries. The base64 `message.data`
+        must decode to `{"emailAddress":..., "historyId":...}`. The mailbox must
+        resolve to exactly one enabled Google connector of the caller's
+        deployment; the request is then authenticated by the `token` query
+        parameter (constant-time compared with the connector's verification
+        token) and, when configured, by the Pub/Sub OIDC bearer token in
+        `Authorization`. Accepted notifications are durably queued (204).
+        This route never accepts the MailHook session cookie.
+      tags: [enterprise]
+      security:
+        - googlePushToken: []
+      parameters:
+        - name: token
+          in: query
+          required: true
+          description: Shared verification token configured for the connector (>= 32 chars).
+          schema:
+            type: string
+        - name: Authorization
+          in: header
+          required: false
+          description: |
+            Pub/Sub OIDC identity token (`Bearer <google-id-token>`). Required
+            when the connector has a push audience or push service account
+            configured; it is not a MailHook API token.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GooglePushEnvelope'
+      responses:
+        '204':
+          description: Notification accepted and queued.
+        '400':
+          description: Invalid Pub/Sub payload or Gmail notification.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '401':
+          description: Notification rejected (unknown/ambiguous mailbox, token or OIDC mismatch).
+          content:
+            text/plain:
+              schema:
+                type: string
+        '503':
+          description: Connector store unavailable.
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /:
+    get:
+      operationId: getDashboard
+      summary: Dashboard page
+      description: Any authenticated role. Recent scans (latest 100) and summary counters.
+      tags: [scans]
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/StatusFilter'
+        - $ref: '#/components/parameters/VerdictFilter'
+        - $ref: '#/components/parameters/SourceFilter'
+        - $ref: '#/components/parameters/AccountFilter'
+        - $ref: '#/components/parameters/ScanFromFilter'
+        - $ref: '#/components/parameters/ScanToFilter'
+        - $ref: '#/components/parameters/SubjectFilter'
+        - $ref: '#/components/parameters/MessageIDFilter'
+        - $ref: '#/components/parameters/QueryFilter'
+        - $ref: '#/components/parameters/FromDateFilter'
+        - $ref: '#/components/parameters/ToDateFilter'
+      responses:
+        '200':
+          $ref: '#/components/responses/HTMLPage'
+        '303':
+          $ref: '#/components/responses/RedirectToLogin'
+        '500':
+          $ref: '#/components/responses/PageRenderError'
+
+  /quarantine:
+    get:
+      operationId: getQuarantinePage
+      summary: Quarantine page
+      description: Any authenticated role. Quarantined scans with the shared filters and pagination.
+      tags: ['quarantine/actions']
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/StatusFilter'
+        - $ref: '#/components/parameters/VerdictFilter'
+        - $ref: '#/components/parameters/SourceFilter'
+        - $ref: '#/components/parameters/AccountFilter'
+        - $ref: '#/components/parameters/ScanFromFilter'
+        - $ref: '#/components/parameters/ScanToFilter'
+        - $ref: '#/components/parameters/SubjectFilter'
+        - $ref: '#/components/parameters/MessageIDFilter'
+        - $ref: '#/components/parameters/QueryFilter'
+        - $ref: '#/components/parameters/FromDateFilter'
+        - $ref: '#/components/parameters/ToDateFilter'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          $ref: '#/components/responses/HTMLPage'
+        '303':
+          $ref: '#/components/responses/RedirectToLogin'
+        '500':
+          $ref: '#/components/responses/PageRenderError'
+
+  /mail:
+    get:
+      operationId: getMailPage
+      summary: All mail page
+      description: Any authenticated role. Every scan in the organization, including released and deleted, with filters and pagination.
+      tags: [scans]
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/StatusFilter'
+        - $ref: '#/components/parameters/VerdictFilter'
+        - $ref: '#/components/parameters/SourceFilter'
+        - $ref: '#/components/parameters/AccountFilter'
+        - $ref: '#/components/parameters/ScanFromFilter'
+        - $ref: '#/components/parameters/ScanToFilter'
+        - $ref: '#/components/parameters/SubjectFilter'
+        - $ref: '#/components/parameters/MessageIDFilter'
+        - $ref: '#/components/parameters/QueryFilter'
+        - $ref: '#/components/parameters/FromDateFilter'
+        - $ref: '#/components/parameters/ToDateFilter'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          $ref: '#/components/responses/HTMLPage'
+        '303':
+          $ref: '#/components/responses/RedirectToLogin'
+        '500':
+          $ref: '#/components/responses/PageRenderError'
+
+  /backfill:
+    get:
+      operationId: getBackfillPage
+      summary: Backfill results page
+      description: Any authenticated role. Historical scans (`source=backfill`) with filters and pagination.
+      tags: [scans]
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/StatusFilter'
+        - $ref: '#/components/parameters/VerdictFilter'
+        - $ref: '#/components/parameters/SourceFilter'
+        - $ref: '#/components/parameters/AccountFilter'
+        - $ref: '#/components/parameters/ScanFromFilter'
+        - $ref: '#/components/parameters/ScanToFilter'
+        - $ref: '#/components/parameters/SubjectFilter'
+        - $ref: '#/components/parameters/MessageIDFilter'
+        - $ref: '#/components/parameters/QueryFilter'
+        - $ref: '#/components/parameters/FromDateFilter'
+        - $ref: '#/components/parameters/ToDateFilter'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          $ref: '#/components/responses/HTMLPage'
+        '303':
+          $ref: '#/components/responses/RedirectToLogin'
+        '500':
+          $ref: '#/components/responses/PageRenderError'
+
+  /stats:
+    get:
+      operationId: getStatsPage
+      summary: Statistics page
+      description: Any authenticated role. Verdict counts, top senders, daily stats and verdict/status flow for the last 30 days.
+      tags: [scans]
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          $ref: '#/components/responses/HTMLPage'
+        '303':
+          $ref: '#/components/responses/RedirectToLogin'
+        '500':
+          $ref: '#/components/responses/PageRenderError'
+
+  /allowlists:
+    get:
+      operationId: getAllowlistsPage
+      summary: Allowlists page
+      description: Any authenticated role. Whitelist and blocklist entries for the caller's organization.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          $ref: '#/components/responses/HTMLPage'
+        '303':
+          $ref: '#/components/responses/RedirectToLogin'
+        '500':
+          $ref: '#/components/responses/PageRenderError'
+
+  /settings:
+    get:
+      operationId: getSettingsPage
+      summary: Settings page
+      description: Requires role `admin`.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          $ref: '#/components/responses/HTMLPage'
+        '303':
+          $ref: '#/components/responses/RedirectToLogin'
+        '403':
+          $ref: '#/components/responses/ForbiddenText'
+        '500':
+          $ref: '#/components/responses/PageRenderError'
+
+  /audit:
+    get:
+      operationId: getAuditPage
+      summary: Audit log page
+      description: Requires role `admin`, `analyst` or `auditor`.
+      tags: [audit]
+      security:
+        - cookieAuth: []
+      parameters:
+        - name: action
+          in: query
+          required: false
+          description: Exact audit action (upper-cased before matching).
+          schema:
+            type: string
+        - name: actor
+          in: query
+          required: false
+          description: Substring match on the actor (`user:<name>` or `auto`).
+          schema:
+            type: string
+        - $ref: '#/components/parameters/FromDateFilter'
+        - $ref: '#/components/parameters/ToDateFilter'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          $ref: '#/components/responses/HTMLPage'
+        '303':
+          $ref: '#/components/responses/RedirectToLogin'
+        '403':
+          $ref: '#/components/responses/ForbiddenText'
+        '500':
+          $ref: '#/components/responses/PageRenderError'
+
+  /dmarc:
+    get:
+      operationId: getDMARCPage
+      summary: DMARC dashboard page
+      description: |
+        Requires role `admin`, `analyst` or `auditor`. Renders the same
+        `dmarc.Summarize` query as `/api/dmarc/summary` plus stored reports and
+        disposition breakdowns. Invalid filters render the page with defaults
+        and an inline error rather than a 400.
+      tags: [dmarc]
+      security:
+        - cookieAuth: []
+      parameters:
+        - name: domain
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: from
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+        - name: to
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+      responses:
+        '200':
+          $ref: '#/components/responses/HTMLPage'
+        '303':
+          $ref: '#/components/responses/RedirectToLogin'
+        '403':
+          $ref: '#/components/responses/ForbiddenText'
+        '500':
+          description: Summary, report or disposition query failed.
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /enterprise:
+    get:
+      operationId: getEnterprisePage
+      summary: Enterprise operations page
+      description: Requires role `admin`, `analyst` or `auditor`. Connectors, failed ingestion events, enterprise audit log and notification channels.
+      tags: [enterprise]
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          $ref: '#/components/responses/HTMLPage'
+        '303':
+          $ref: '#/components/responses/RedirectToLogin'
+        '403':
+          $ref: '#/components/responses/ForbiddenText'
+        '500':
+          $ref: '#/components/responses/PageRenderError'
+
+  /enterprise/users:
+    get:
+      operationId: getEnterpriseUsersPage
+      summary: User administration page
+      description: Requires role `admin`. Users, active sessions, session counts and pending MFA enrolments.
+      tags: [enterprise]
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          $ref: '#/components/responses/HTMLPage'
+        '303':
+          $ref: '#/components/responses/RedirectToLogin'
+        '403':
+          $ref: '#/components/responses/ForbiddenText'
+        '500':
+          $ref: '#/components/responses/PageRenderError'
+
+  /enterprise/policies:
+    get:
+      operationId: getEnterprisePoliciesPage
+      summary: Policy administration page
+      description: Requires role `admin`, `analyst` or `auditor`. Policy sets, assignments, recent feedback and the default policy document.
+      tags: [enterprise]
+      security:
+        - cookieAuth: []
+      responses:
+        '200':
+          $ref: '#/components/responses/HTMLPage'
+        '303':
+          $ref: '#/components/responses/RedirectToLogin'
+        '403':
+          $ref: '#/components/responses/ForbiddenText'
+        '500':
+          $ref: '#/components/responses/PageRenderError'
+
+  /enterprise/sandbox:
+    get:
+      operationId: getEnterpriseSandboxPage
+      summary: Sandbox dead-letter page
+      description: Requires role `admin`. Failed and dead-lettered sandbox jobs for the caller's organization.
+      tags: [sandbox]
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          $ref: '#/components/responses/HTMLPage'
+        '303':
+          $ref: '#/components/responses/RedirectToLogin'
+        '403':
+          $ref: '#/components/responses/ForbiddenText'
+        '500':
+          $ref: '#/components/responses/PageRenderError'
+  /api/scan:
+    post:
+      operationId: postScan
+      summary: Scan a raw message
+      description: |
+        Any authenticated role, additionally restricted to the client IP
+        ranges in `MAILHOOK_METRICS_ALLOWED_CIDRS`. Runs every configured
+        scanner on the raw EML body (up to 25 MiB) and returns the verdict
+        without storing anything.
+      tags: [scans]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      requestBody:
+        required: true
+        description: Raw RFC 822 message.
+        content:
+          message/rfc822:
+            schema:
+              type: string
+              format: binary
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: Scan completed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScanResponse'
+        '400':
+          description: Empty or unreadable body (`body required`).
+          content:
+            text/plain:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Client IP is not in the allowed CIDR list.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '413':
+          description: Message exceeds the 25 MB limit.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '422':
+          description: 'Message could not be parsed (`parse failed: ...`).'
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /api/events:
+    get:
+      operationId: getEvents
+      summary: Server-Sent Events stream
+      description: |
+        Any authenticated role. Long-lived `text/event-stream` of pipeline
+        events scoped to the caller's organization. Frames are `data: <json>`
+        separated by blank lines; a `: heartbeat` comment is emitted every 30s.
+        Requires an HTTP server that supports flushing.
+      tags: [scans]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      responses:
+        '200':
+          description: Event stream (never completes until the client disconnects).
+          content:
+            text/event-stream:
+              schema:
+                type: string
+              example: "data: {\"OrganizationID\":1,\"ID\":42,\"Verdict\":\"PHISH\"}\n\n"
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          description: Response writer does not support streaming.
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /api/scans:
+    get:
+      operationId: listScans
+      summary: List scans
+      description: Any authenticated role. Paginated scans of the caller's organization, newest first, with optional filters.
+      tags: [scans]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/StatusFilter'
+        - $ref: '#/components/parameters/VerdictFilter'
+        - $ref: '#/components/parameters/SourceFilter'
+        - $ref: '#/components/parameters/AccountFilter'
+        - $ref: '#/components/parameters/ScanFromFilter'
+        - $ref: '#/components/parameters/ScanToFilter'
+        - $ref: '#/components/parameters/SubjectFilter'
+        - $ref: '#/components/parameters/MessageIDFilter'
+        - $ref: '#/components/parameters/QueryFilter'
+        - $ref: '#/components/parameters/FromDateFilter'
+        - $ref: '#/components/parameters/ToDateFilter'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of scans.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScanList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/mail:
+    get:
+      operationId: listMail
+      summary: List all mail
+      description: |
+        Any authenticated role. JSON mirror of the All mail page: identical to
+        `GET /api/scans` (every lifecycle status, same filters and pagination,
+        `page_size` accepted as an alias for `limit`).
+      tags: [scans]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/StatusFilter'
+        - $ref: '#/components/parameters/VerdictFilter'
+        - $ref: '#/components/parameters/SourceFilter'
+        - $ref: '#/components/parameters/AccountFilter'
+        - $ref: '#/components/parameters/ScanFromFilter'
+        - $ref: '#/components/parameters/ScanToFilter'
+        - $ref: '#/components/parameters/SubjectFilter'
+        - $ref: '#/components/parameters/MessageIDFilter'
+        - $ref: '#/components/parameters/QueryFilter'
+        - $ref: '#/components/parameters/FromDateFilter'
+        - $ref: '#/components/parameters/ToDateFilter'
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of scans.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScanList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/scans/{id}:
+    get:
+      operationId: getScan
+      summary: Get one scan
+      description: Any authenticated role. Returns the scan plus the managed mailbox address when known and the bounded Evidence DTO unless `evidence=0`.
+      tags: [scans]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ScanID'
+        - name: evidence
+          in: query
+          required: false
+          description: Any value other than `0` or `false` includes the bounded Evidence DTO (the default).
+          schema:
+            type: string
+            default: '1'
+      responses:
+        '200':
+          description: The scan record.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScanDetail'
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Scan not found in the caller's organization.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/eml/{id}:
+    get:
+      operationId: downloadEML
+      summary: Download raw EML
+      description: |
+        Any authenticated role. Streams the stored raw message as
+        `message/rfc822` and appends an `EML_DOWNLOAD` audit entry.
+      tags: [scans]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ScanID'
+      responses:
+        '200':
+          description: Raw message.
+          content:
+            message/rfc822:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Scan not found or no EML stored.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '500':
+          description: EML read or audit write failed.
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /api/preview/{id}:
+    get:
+      operationId: previewHTML
+      summary: Preview sanitized HTML body
+      description: |
+        Any authenticated role. Extracts the HTML body, sanitizes it with
+        bluemonday UGCPolicy and wraps it in a sandboxed document with a
+        restrictive CSP. Appends an `EML_PREVIEW` audit entry.
+      tags: [scans]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ScanID'
+      responses:
+        '200':
+          description: Sanitized HTML preview document.
+          content:
+            text/html:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: Scan not found.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '500':
+          description: Audit write failed.
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /api/export:
+    get:
+      operationId: exportScansCSV
+      summary: Export scans as CSV
+      description: |
+        Any authenticated role. Streams up to 5000 matching scans as CSV.
+        When neither `from_date` nor `to_date` is given the export defaults to
+        the last 90 days.
+      tags: [scans]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/StatusFilter'
+        - $ref: '#/components/parameters/VerdictFilter'
+        - $ref: '#/components/parameters/SourceFilter'
+        - $ref: '#/components/parameters/AccountFilter'
+        - $ref: '#/components/parameters/ScanFromFilter'
+        - $ref: '#/components/parameters/ScanToFilter'
+        - $ref: '#/components/parameters/SubjectFilter'
+        - $ref: '#/components/parameters/MessageIDFilter'
+        - $ref: '#/components/parameters/QueryFilter'
+        - $ref: '#/components/parameters/FromDateFilter'
+        - $ref: '#/components/parameters/ToDateFilter'
+      responses:
+        '200':
+          description: CSV export.
+          content:
+            text/csv:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          description: Query failed.
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /api/connectors:
+    get:
+      operationId: listConnectors
+      summary: List connector status
+      description: |
+        Any authenticated role. Non-secret operational state for the caller's
+        organization's connectors: provider, mode, health, mailbox count,
+        subscription expiry. Credentials, cursors and client-state values are
+        never returned.
+      tags: [enterprise]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      responses:
+        '200':
+          description: Connector status rows.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Connector'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          description: Connector query failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/defang:
+    get:
+      operationId: defangURL
+      summary: Defang a URL for display
+      description: Any authenticated role. Returns a display-safe (defanged) form of the given URL.
+      tags: [scans]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - name: url
+          in: query
+          required: true
+          description: Raw URL to defang.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Defanged URL.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DefangResponse'
+        '400':
+          description: Missing `url` query parameter.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/bulk-action:
+    post:
+      operationId: bulkAction
+      summary: Apply an action to many scans
+      description: |
+        Requires role `admin` or `analyst` and a valid CSRF token. Applies
+        `release`, `delete` or `learn-spam` to 1-200 scan IDs, at most 5 at a
+        time, and reports per-ID errors.
+      tags: ['quarantine/actions']
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkActionRequest'
+      responses:
+        '200':
+          description: Per-ID outcome.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkActionResult'
+        '400':
+          description: Invalid JSON, no IDs, more than 200 IDs or unknown action.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: Missing role or CSRF failure.
+          content:
+            text/plain:
+              schema:
+                type: string
+
+  /api/release/{id}:
+    post:
+      operationId: releaseScan
+      summary: Release a message to the inbox
+      description: Requires role `admin` or `analyst` and a valid CSRF token.
+      tags: ['quarantine/actions']
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ScanID'
+        - $ref: '#/components/parameters/CSRFToken'
+      responses:
+        '200':
+          description: Released.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusMessage'
+              example:
+                status: released
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenText'
+        '404':
+          $ref: '#/components/responses/NotFoundJSON'
+        '500':
+          $ref: '#/components/responses/InternalErrorJSON'
+
+  /api/release-learn/{id}:
+    post:
+      operationId: releaseAndLearnScan
+      summary: Release a message and learn it as ham
+      description: Requires role `admin` or `analyst` and a valid CSRF token. Releases to the inbox and best-effort teaches Rspamd Bayes that the message is ham.
+      tags: ['quarantine/actions']
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ScanID'
+        - $ref: '#/components/parameters/CSRFToken'
+      responses:
+        '200':
+          description: Released and learned as ham.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusMessage'
+              example:
+                status: released_learned_ham
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenText'
+        '404':
+          $ref: '#/components/responses/NotFoundJSON'
+        '500':
+          $ref: '#/components/responses/InternalErrorJSON'
+
+  /api/delete/{id}:
+    post:
+      operationId: deleteScan
+      summary: Delete a message
+      description: Requires role `admin` or `analyst` and a valid CSRF token. Deletes the message at the provider and marks the scan deleted.
+      tags: ['quarantine/actions']
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ScanID'
+        - $ref: '#/components/parameters/CSRFToken'
+      responses:
+        '200':
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusMessage'
+              example:
+                status: deleted
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenText'
+        '404':
+          $ref: '#/components/responses/NotFoundJSON'
+        '500':
+          $ref: '#/components/responses/InternalErrorJSON'
+
+  /api/quarantine/{id}:
+    post:
+      operationId: quarantineScan
+      summary: Move a message to quarantine
+      description: Requires role `admin` or `analyst` and a valid CSRF token. Used for backfill findings or inbox messages.
+      tags: ['quarantine/actions']
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ScanID'
+        - $ref: '#/components/parameters/CSRFToken'
+      responses:
+        '200':
+          description: Quarantined.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusMessage'
+              example:
+                status: quarantined
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenText'
+        '404':
+          $ref: '#/components/responses/NotFoundJSON'
+        '500':
+          $ref: '#/components/responses/InternalErrorJSON'
+
+  /api/learn-spam/{id}:
+    post:
+      operationId: learnSpam
+      summary: Teach Rspamd the message is spam
+      description: Requires role `admin` or `analyst` and a valid CSRF token. Does not move the message.
+      tags: ['quarantine/actions']
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ScanID'
+        - $ref: '#/components/parameters/CSRFToken'
+      responses:
+        '200':
+          description: Learned as spam.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusMessage'
+              example:
+                status: learned_spam
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenText'
+        '404':
+          $ref: '#/components/responses/NotFoundJSON'
+        '500':
+          $ref: '#/components/responses/InternalErrorJSON'
+
+  /api/rescan/{id}:
+    post:
+      operationId: rescanScan
+      summary: Re-run the pipeline on a stored message
+      description: |
+        Requires role `admin` or `analyst` and a valid CSRF token. Records a
+        `RESCAN` audit entry and queues the message for background processing;
+        the caller gets 202 immediately.
+      tags: ['quarantine/actions']
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ScanID'
+        - $ref: '#/components/parameters/CSRFToken'
+      responses:
+        '202':
+          description: Rescan queued.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusMessage'
+              example:
+                status: rescan_queued
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenText'
+        '404':
+          $ref: '#/components/responses/NotFoundJSON'
+        '500':
+          $ref: '#/components/responses/InternalErrorJSON'
+  /api/whitelist:
+    get:
+      operationId: listWhitelist
+      summary: List whitelist entries
+      description: Any authenticated role. Entries of the caller's organization, newest first.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      responses:
+        '200':
+          description: Whitelist entries.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Whitelist'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      operationId: addWhitelist
+      summary: Add a whitelist entry
+      description: Requires role `admin` and a valid CSRF token. `entry` is a full address or a domain (with or without a leading `@`).
+      tags: [settings]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WhitelistRequest'
+      responses:
+        '201':
+          description: Entry created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Whitelist'
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '409':
+          description: Entry already exists (or database error).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/whitelist/{id}:
+    delete:
+      operationId: deleteWhitelist
+      summary: Delete a whitelist entry
+      description: Requires role `admin` and a valid CSRF token.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/EntryID'
+        - $ref: '#/components/parameters/CSRFToken'
+      responses:
+        '200':
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusMessage'
+              example:
+                status: deleted
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '404':
+          description: Entry not found in the caller's organization.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/blocklist:
+    get:
+      operationId: listBlocklist
+      summary: List blocklist entries
+      description: Any authenticated role. Entries of the caller's organization, newest first.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      responses:
+        '200':
+          description: Blocklist entries.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Blocklist'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      operationId: addBlocklist
+      summary: Add a blocklist entry
+      description: Requires role `admin` and a valid CSRF token.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BlocklistRequest'
+      responses:
+        '201':
+          description: Entry created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Blocklist'
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '409':
+          description: Entry already exists (or database error).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/blocklist/{id}:
+    delete:
+      operationId: deleteBlocklist
+      summary: Delete a blocklist entry
+      description: Requires role `admin` and a valid CSRF token.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/EntryID'
+        - $ref: '#/components/parameters/CSRFToken'
+      responses:
+        '200':
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusMessage'
+              example:
+                status: deleted
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '404':
+          description: Entry not found in the caller's organization.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/allowlists/bulk-import:
+    post:
+      operationId: bulkImportAllowlists
+      summary: Bulk import whitelist or blocklist entries
+      description: |
+        Requires role `admin` and a valid CSRF token. Accepts up to 1 MB /
+        10,000 non-comment lines. Invalid lines and duplicates are reported as
+        skipped.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkImportRequest'
+      responses:
+        '200':
+          description: Import summary.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkImportResult'
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '500':
+          description: Import transaction failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/settings/thresholds:
+    post:
+      operationId: updateThresholds
+      summary: Update spam/reject thresholds
+      description: Requires role `admin` and a valid CSRF token. Persisted to app settings and applied in memory.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ThresholdsRequest'
+      responses:
+        '200':
+          description: Applied thresholds.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ThresholdsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+
+  /api/settings/notify-test:
+    post:
+      operationId: sendTestNotification
+      summary: Send a test notification
+      description: Requires role `admin` and a valid CSRF token. Sends a test message through the configured ntfy channel.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      responses:
+        '200':
+          description: Test notification sent.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusMessage'
+              example:
+                status: sent
+        '400':
+          description: Notifications are not configured.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '502':
+          description: Notification delivery failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/settings/feeds-refresh:
+    post:
+      operationId: refreshFeeds
+      summary: Trigger a threat-feed refresh
+      description: Requires role `admin` and a valid CSRF token. Refresh runs in the background (5 minute budget).
+      tags: [feeds]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      responses:
+        '202':
+          description: Refresh triggered.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusMessage'
+              example:
+                status: refresh triggered
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+
+  /api/settings/yara-reload:
+    post:
+      operationId: reloadYARA
+      summary: Reload YARA rules
+      description: Requires role `admin` and a valid CSRF token. Recompiles rules from disk without a restart.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      responses:
+        '200':
+          description: Rules reloaded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusMessage'
+              example:
+                status: reloaded
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '500':
+          description: Rule compilation failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/settings/api-keys:
+    post:
+      operationId: updateAPIKeys
+      summary: Update third-party API keys
+      description: Requires role `admin` and a valid CSRF token. Stores VirusTotal, AbuseIPDB and PhishTank keys (encrypted at rest when a DB key is configured) and applies them immediately.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/APIKeysRequest'
+      responses:
+        '200':
+          description: Which keys are now configured.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIKeysResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '500':
+          description: Database write failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/settings/notifications:
+    post:
+      operationId: updateNotifications
+      summary: Update ntfy notification settings
+      description: Requires role `admin` and a valid CSRF token.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NotificationsRequest'
+      responses:
+        '200':
+          description: Applied notification settings.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '500':
+          description: Database write failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/settings/webhook:
+    post:
+      operationId: updateWebhook
+      summary: Update the outbound webhook
+      description: Requires role `admin` and a valid CSRF token. Sets the webhook URL and verdict filter.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WebhookSettingsRequest'
+      responses:
+        '200':
+          description: Saved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusMessage'
+              example:
+                status: ok
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '500':
+          description: Database write failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/settings/password:
+    post:
+      operationId: changePassword
+      summary: Change the current user's password
+      description: |
+        Any authenticated role with a named user session, plus a valid CSRF
+        token. After a successful change every active session is invalidated
+        and the response is 204.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasswordChangeRequest'
+      responses:
+        '204':
+          description: Password changed; all sessions invalidated.
+        '400':
+          description: Invalid JSON or current password incorrect.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: No named user session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          $ref: '#/components/responses/CSRFForbidden'
+        '422':
+          description: Passwords do not match or the new password is shorter than 12 characters.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Hashing or persistence failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/settings/tokens:
+    get:
+      operationId: listAPITokens
+      summary: List API tokens
+      description: |
+        Requires role `admin` or `analyst`. Administrators see every token in
+        their organization; analysts see only their own.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      responses:
+        '200':
+          description: Token metadata (never the raw token or its hash).
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/APIToken'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenText'
+        '500':
+          description: Database error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    post:
+      operationId: createAPIToken
+      summary: Create an API token
+      description: |
+        Requires role `admin` or `analyst` and a valid CSRF token when using
+        the session cookie (token-authenticated requests are exempt). The raw
+        token is returned exactly once; only its SHA-256 digest is stored. A
+        token role may never exceed the caller's own role.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/APITokenCreateRequest'
+      responses:
+        '201':
+          description: Token created; `token` is the only time the raw value is returned.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APITokenCreated'
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          description: No named user session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Role/CSRF failure (text or JSON), or the requested token role exceeds the caller's role (JSON).
+          content:
+            text/plain:
+              schema:
+                type: string
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Database write failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/settings/tokens/{id}:
+    delete:
+      operationId: revokeAPIToken
+      summary: Revoke an API token
+      description: |
+        Requires role `admin` or `analyst` and a valid CSRF token when using
+        the session cookie. Administrators may revoke any token in their
+        organization; other roles only their own. Revocation is idempotent.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/EntryID'
+        - $ref: '#/components/parameters/CSRFToken'
+      responses:
+        '200':
+          description: Token revoked (or already revoked).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RevokedToken'
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '404':
+          description: Token not found (or outside the caller's organization/user scope).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Database write failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/settings/custom-feed:
+    get:
+      operationId: listCustomFeed
+      summary: List custom feed entries
+      description: Any authenticated role.
+      tags: [feeds]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      responses:
+        '200':
+          description: Custom feed entries, newest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/CustomFeedEntry'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      operationId: addCustomFeed
+      summary: Add a custom feed entry
+      description: Requires role `admin` and a valid CSRF token. Domain entries must not contain `%` or `_`.
+      tags: [feeds]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CustomFeedRequest'
+      responses:
+        '201':
+          description: Entry created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomFeedEntry'
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '409':
+          description: Entry already exists.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/settings/custom-feed/{id}:
+    delete:
+      operationId: deleteCustomFeed
+      summary: Delete a custom feed entry
+      description: Requires role `admin` and a valid CSRF token.
+      tags: [feeds]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/EntryID'
+        - $ref: '#/components/parameters/CSRFToken'
+      responses:
+        '200':
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusMessage'
+              example:
+                status: deleted
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '404':
+          description: Entry not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Database error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/settings/scanners:
+    post:
+      operationId: updateScanners
+      summary: Enable or disable scanners
+      description: Requires role `admin` and a valid CSRF token. Body maps scanner name to enabled; the response is the resulting state of every scanner.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ScannersRequest'
+      responses:
+        '200':
+          description: Resulting scanner states.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScannersResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+
+  /api/settings/endpoints:
+    post:
+      operationId: updateEndpoints
+      summary: Update scanner endpoints
+      description: Requires role `admin` and a valid CSRF token. Updates the Rspamd URL, ClamAV address and YARA rules directory at runtime.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EndpointsRequest'
+      responses:
+        '200':
+          description: Applied endpoints.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EndpointsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '500':
+          description: Database write failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/settings/accounts:
+    get:
+      operationId: listAccounts
+      summary: List IMAP accounts
+      description: Any authenticated role. Secrets are never returned, only `*_set` booleans.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      responses:
+        '200':
+          description: Configured accounts.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Account'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          description: Database error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    post:
+      operationId: createAccount
+      summary: Create an IMAP account
+      description: Requires role `admin` and a valid CSRF token. Starts the account listener when the manager is available.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AccountCreateRequest'
+      responses:
+        '201':
+          description: Account created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '409':
+          description: Account name already exists.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/settings/accounts/test:
+    post:
+      operationId: testAccount
+      summary: Test IMAP account credentials
+      description: Requires role `admin` and a valid CSRF token. Dials and logs in without saving; stored secrets fill blank fields when `name` matches an existing account.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AccountTestRequest'
+      responses:
+        '200':
+          description: Login succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusMessage'
+              example:
+                status: ok
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '502':
+          description: IMAP dial or login failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: Account manager unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/settings/accounts/{name}:
+    put:
+      operationId: updateAccount
+      summary: Update an IMAP account
+      description: Requires role `admin` and a valid CSRF token. Omitted fields keep their stored values; the listener is restarted.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AccountName'
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AccountUpdateRequest'
+      responses:
+        '200':
+          description: Account updated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Account'
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '404':
+          description: Account not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Database error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      operationId: deleteAccount
+      summary: Delete an IMAP account
+      description: Requires role `admin` and a valid CSRF token. Stops the listener and removes the account from the registry.
+      tags: [settings]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AccountName'
+        - $ref: '#/components/parameters/CSRFToken'
+      responses:
+        '200':
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StatusMessage'
+              example:
+                status: deleted
+        '400':
+          $ref: '#/components/responses/BadRequestJSON'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '500':
+          description: Database error.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/dmarc/summary:
+    get:
+      operationId: getDMARCSummary
+      summary: DMARC aggregate summary
+      description: |
+        Requires role `admin`, `analyst` or `auditor`. Aggregates ingested
+        DMARC aggregate reports for the caller's organization. `from`/`to` are
+        inclusive dates (`YYYY-MM-DD` or RFC3339) and default to the last 30
+        days; `domain` filters one report domain.
+      tags: [dmarc]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - name: domain
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: from
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+        - name: to
+          in: query
+          required: false
+          schema:
+            type: string
+            format: date
+      responses:
+        '200':
+          description: DMARC summary.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DMARCSummary'
+        '400':
+          description: Invalid domain or date range.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenText'
+        '500':
+          description: Summary query failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/audit/verify:
+    get:
+      operationId: verifyAuditChains
+      summary: Verify the audit hash chains
+      description: |
+        Requires role `admin`, `analyst` or `auditor`. Recomputes the scan
+        action and enterprise audit chains for the caller's organization and
+        compares each live head with its last external anchor. The top-level
+        `ok`/`entries`/`head_hash` fields describe the scan action chain for
+        backward compatibility; `audit` and `enterprise` carry the per-chain
+        status.
+      tags: [audit]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      responses:
+        '200':
+          description: Verification result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditVerifyResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenText'
+        '500':
+          description: Chain verification or anchor comparison failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/enterprise/users:
+    post:
+      operationId: createUser
+      summary: Create an enterprise user
+      description: Requires role `admin` and a valid CSRF token. Form fields are read from the body (or query string).
+      tags: [enterprise]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/CreateUserRequest'
+      responses:
+        '201':
+          description: User created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '400':
+          description: Missing username, password shorter than 12 characters or invalid role.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '409':
+          description: Username already exists in the organization.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Password hashing failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/enterprise/users/{id}:
+    post:
+      operationId: updateUser
+      summary: Update an enterprise user
+      description: |
+        Requires role `admin` and a valid CSRF token. Updates role, disabled
+        flag and/or password, then revokes the user's sessions. The last
+        remaining administrator cannot be demoted or disabled.
+      tags: [enterprise]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/UserID'
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: false
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/UpdateUserRequest'
+      responses:
+        '200':
+          description: Updated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkResponse'
+        '400':
+          description: Invalid user id, invalid role or short password.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '404':
+          description: User not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Operation would remove the last administrator.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Save failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/enterprise/users/{id}/mfa/setup:
+    post:
+      operationId: setupUserMFA
+      summary: Issue a pending MFA secret
+      description: |
+        Requires role `admin` and a valid CSRF token. Stores a pending TOTP
+        seed (existing MFA stays active). API clients get the secret and
+        otpauth URI; browser form submissions (`Accept: text/html`) are
+        redirected to `/enterprise/users`.
+      tags: [enterprise]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/UserID'
+        - $ref: '#/components/parameters/CSRFToken'
+      responses:
+        '200':
+          description: Pending secret issued.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MFASetupResponse'
+        '303':
+          description: Browser form submission; redirect to `/enterprise/users`.
+          headers:
+            Location:
+              schema:
+                type: string
+                const: /enterprise/users
+        '400':
+          description: Invalid user id.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '404':
+          description: User not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Secret generation or save failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/enterprise/users/{id}/mfa/enable:
+    post:
+      operationId: enableUserMFA
+      summary: Confirm and enable MFA
+      description: Requires role `admin` and a valid CSRF token. Verifies the TOTP code against the pending secret, enables MFA and revokes the user's sessions.
+      tags: [enterprise]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/UserID'
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code:
+                  type: string
+                  description: TOTP code for the pending secret.
+      responses:
+        '200':
+          description: MFA enabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MFAResult'
+        '303':
+          description: Browser form submission; redirect to `/enterprise/users`.
+          headers:
+            Location:
+              schema:
+                type: string
+                const: /enterprise/users
+        '400':
+          description: Invalid user id or authentication code.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '404':
+          description: User not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: No pending MFA secret; issue one first.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Save failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/enterprise/users/{id}/mfa/disable:
+    post:
+      operationId: disableUserMFA
+      summary: Disable MFA for a user
+      description: |
+        Requires role `admin` and a valid CSRF token. Disabling MFA for
+        another user requires the acting administrator's own password.
+      tags: [enterprise]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/UserID'
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: false
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                password:
+                  type: string
+                  description: Acting administrator's password (required when disabling MFA for another user).
+      responses:
+        '200':
+          description: MFA disabled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MFAResult'
+        '303':
+          description: Browser form submission; redirect to `/enterprise/users`.
+          headers:
+            Location:
+              schema:
+                type: string
+                const: /enterprise/users
+        '400':
+          description: Invalid user id.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: No authenticated administrator session.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Role/CSRF failure or re-authentication failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: User not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Save failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/enterprise/users/{id}/sessions/revoke:
+    post:
+      operationId: revokeUserSessions
+      summary: Revoke a user's sessions
+      description: Requires role `admin` and a valid CSRF token.
+      tags: [enterprise]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/UserID'
+        - $ref: '#/components/parameters/CSRFToken'
+      responses:
+        '200':
+          description: Sessions revoked.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MFAResult'
+        '400':
+          description: Invalid user id.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '404':
+          description: User not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/enterprise/policies:
+    post:
+      operationId: createPolicy
+      summary: Create a policy version or disable an assignment
+      description: |
+        Requires role `admin` and a valid CSRF token. Without `action` it
+        creates a new immutable policy version and assigns it (optionally scoped
+        to a connector or mailbox), returning 201. With
+        `action=disable_assignment` it disables the given assignment instead
+        and returns 200.
+      tags: [enterprise]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/PolicyRequest'
+      responses:
+        '200':
+          description: Assignment disabled (`action=disable_assignment`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkResponse'
+        '201':
+          description: Policy version created and assigned.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyCreated'
+        '400':
+          description: Invalid policy document, mode, scope id or action.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '404':
+          description: Assignment not found (disable action).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Database error while disabling the assignment.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/enterprise/policies/assignments:
+    get:
+      operationId: listPolicyAssignments
+      summary: List policy assignments
+      description: Requires role `admin`, `analyst` or `auditor`. Includes disabled assignments.
+      tags: [enterprise]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      responses:
+        '200':
+          description: Assignments of the caller's organization.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyAssignmentList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenText'
+        '500':
+          description: Query failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/enterprise/feedback:
+    get:
+      operationId: listFeedback
+      summary: List detection feedback
+      description: Requires role `admin`, `analyst` or `auditor`. Most recent 100 dispositions.
+      tags: [enterprise]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      responses:
+        '200':
+          description: Feedback entries.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FeedbackList'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenText'
+        '500':
+          description: Query failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    post:
+      operationId: submitFeedback
+      summary: Record analyst feedback for a scan
+      description: Requires role `admin` or `analyst` and a valid CSRF token.
+      tags: [enterprise]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/FeedbackRequest'
+      responses:
+        '201':
+          description: Feedback stored.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreatedID'
+        '400':
+          description: Invalid disposition.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '404':
+          description: Scan not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Insert failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/enterprise/policies/simulate:
+    post:
+      operationId: simulatePolicy
+      summary: Evaluate a policy document against a scan
+      description: Requires role `admin` or `analyst` and a valid CSRF token. Does not persist anything.
+      tags: [enterprise]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/SimulateRequest'
+      responses:
+        '200':
+          description: Evaluation result.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyEvaluation'
+        '400':
+          description: Invalid policy document or mode.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '404':
+          description: Scan not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/enterprise/events/{id}:
+    post:
+      operationId: replayEvent
+      summary: Replay an ingestion event
+      description: Requires role `admin` or `analyst` and a valid CSRF token. Resets the event for another provider sync attempt and wakes the connector manager.
+      tags: [enterprise]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/EventID'
+        - $ref: '#/components/parameters/CSRFToken'
+      responses:
+        '200':
+          description: Event replayed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkResponse'
+        '400':
+          description: Invalid event id.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '404':
+          description: Event not found for the organization.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Event cannot be replayed in its current state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/enterprise/sandbox/replay:
+    post:
+      operationId: replaySandboxJob
+      summary: Replay a dead-lettered sandbox job
+      description: Requires role `admin` and a valid CSRF token. Only dead-lettered jobs of the caller's organization can be replayed.
+      tags: [sandbox]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [id]
+              properties:
+                id:
+                  type: integer
+                  minimum: 1
+                  description: Sandbox job ID.
+      responses:
+        '200':
+          description: Replay queued.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkWithID'
+        '400':
+          description: Missing or invalid id.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+        '404':
+          description: Sandbox job not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Job is not dead-lettered.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Replay failed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/enterprise/connectors:
+    post:
+      operationId: createConnector
+      summary: Create or update a provider connector
+      description: |
+        Requires role `admin` and a valid CSRF token. Configures a Microsoft
+        365 (tenant/client/secret) or Google Workspace (service account JSON
+        plus optional Pub/Sub settings) connector and its managed mailboxes,
+        then reconfigures the connector manager.
+      tags: [enterprise]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/ConnectorRequest'
+      responses:
+        '201':
+          description: Connector configured.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConnectorCreated'
+        '400':
+          description: Invalid provider, mailboxes, credentials or service account JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+
+  /api/enterprise/notifications:
+    post:
+      operationId: createNotificationChannel
+      summary: Create or update a notification channel
+      description: Requires role `admin` and a valid CSRF token. The endpoint must be an absolute HTTPS URL without credentials or fragment.
+      tags: [enterprise]
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+        - apiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CSRFToken'
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/NotificationRequest'
+      responses:
+        '201':
+          description: Channel saved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OkResponse'
+        '400':
+          description: Invalid endpoint, name, kind or channel data.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenRoleOrCSRF'
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: mailhook_session
+      description: |
+        Browser session cookie set by `POST /login` (HttpOnly, SameSite=Strict;
+        Secure unless running insecure local HTTP). Mutating requests must also
+        present the CSRF token from the `mailhook_csrf` cookie.
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: mh_<token>
+      description: |
+        API token in `Authorization: Bearer mh_...` (or `X-API-Key`,
+        see `apiKeyAuth`). Accepted by the `Require` middleware on protected
+        routes as an alternative to the session cookie, and exempt from CSRF
+        because it carries an explicit credential rather than an ambient
+        cookie. Tokens have their own role, capped by the owning user's live
+        role. Repeated invalid tokens are rate limited per IP with
+        `429 {"error":"too many failed token attempts"}` and `Retry-After`.
+        Tokens are managed via `/api/settings/tokens`. (The middleware would
+        also accept a token on page routes, but browsers use the session cookie.)
+    apiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: |
+        The same API token as `bearerAuth`, supplied in `X-API-Key` instead of
+        an Authorization header.
+    googlePushToken:
+      type: apiKey
+      in: query
+      name: token
+      description: |
+        Shared verification token for Google Pub/Sub push deliveries,
+        constant-time compared with the token stored in the connector's
+        encrypted metadata.
+
+  parameters:
+    Page:
+      name: page
+      in: query
+      required: false
+      description: 1-based page number (values above 10000 are ignored).
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+    PageSize:
+      name: page_size
+      in: query
+      required: false
+      description: Page size; wins over `limit` when both are present. Capped at 200.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: Page size alias (capped at 200).
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+    StatusFilter:
+      name: status
+      in: query
+      required: false
+      description: Exact lifecycle status (upper-cased before matching).
+      schema:
+        type: string
+        enum: [INBOX, QUARANTINED, RELEASED, DELETED, LEARNED_HAM, LEARNED_SPAM]
+    VerdictFilter:
+      name: verdict
+      in: query
+      required: false
+      description: Exact verdict (upper-cased before matching).
+      schema:
+        type: string
+        enum: [CLEAN, SPAM, PHISH, MALWARE, SUSPICIOUS]
+    SourceFilter:
+      name: source
+      in: query
+      required: false
+      description: Scan origin; `backfill` selects historical scans.
+      schema:
+        type: string
+        enum: ['', backfill]
+    AccountFilter:
+      name: account
+      in: query
+      required: false
+      description: Substring match on the account name.
+      schema:
+        type: string
+    ScanFromFilter:
+      name: from
+      in: query
+      required: false
+      description: Substring match on the sender.
+      schema:
+        type: string
+    ScanToFilter:
+      name: to
+      in: query
+      required: false
+      description: Substring match on the recipient.
+      schema:
+        type: string
+    SubjectFilter:
+      name: subject
+      in: query
+      required: false
+      description: Substring match on the subject.
+      schema:
+        type: string
+    MessageIDFilter:
+      name: message_id
+      in: query
+      required: false
+      description: Substring match on the Message-ID.
+      schema:
+        type: string
+    QueryFilter:
+      name: q
+      in: query
+      required: false
+      description: Free-text search across sender, subject, recipient and Message-ID.
+      schema:
+        type: string
+    FromDateFilter:
+      name: from_date
+      in: query
+      required: false
+      description: Lower bound (inclusive) on `created_at`, `YYYY-MM-DD`.
+      schema:
+        type: string
+        format: date
+    ToDateFilter:
+      name: to_date
+      in: query
+      required: false
+      description: Upper bound (inclusive) on `created_at`, `YYYY-MM-DD`.
+      schema:
+        type: string
+        format: date
+    ScanID:
+      name: id
+      in: path
+      required: true
+      description: Scan ID.
+      schema:
+        type: integer
+        minimum: 1
+    EntryID:
+      name: id
+      in: path
+      required: true
+      description: Row ID.
+      schema:
+        type: integer
+        minimum: 1
+    UserID:
+      name: id
+      in: path
+      required: true
+      description: User ID.
+      schema:
+        type: integer
+        minimum: 1
+    EventID:
+      name: id
+      in: path
+      required: true
+      description: Ingestion event ID.
+      schema:
+        type: integer
+        minimum: 1
+    AccountName:
+      name: name
+      in: path
+      required: true
+      description: Account name (primary key of `accounts`).
+      schema:
+        type: string
+    CSRFToken:
+      name: X-CSRF-Token
+      in: header
+      required: false
+      description: |
+        Double-submit CSRF nonce (from the `mailhook_csrf` cookie). Required
+        for mutating requests authenticated by `cookieAuth`; also accepted as
+        form field `_csrf`.
+      schema:
+        type: string
+
+  responses:
+    HTMLPage:
+      description: Rendered HTML page.
+      content:
+        text/html:
+          schema:
+            type: string
+    RedirectToLogin:
+      description: Unauthenticated request on a non-API path; redirect to `/login`.
+      headers:
+        Location:
+          schema:
+            type: string
+            const: /login
+    PageRenderError:
+      description: Template rendering failed.
+      content:
+        text/plain:
+          schema:
+            type: string
+    Unauthorized:
+      description: No valid session (API paths return JSON; page paths redirect instead).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: unauthorized
+    ForbiddenText:
+      description: Authenticated but the session role is not allowed.
+      content:
+        text/plain:
+          schema:
+            type: string
+          example: forbidden
+    ForbiddenRoleOrCSRF:
+      description: Missing role (plain text) or failed CSRF validation (JSON).
+      content:
+        text/plain:
+          schema:
+            type: string
+          example: forbidden
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: CSRF validation failed
+    CSRFForbidden:
+      description: CSRF token missing or invalid.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: CSRF validation failed
+    CrossOriginForbidden:
+      description: Cross-origin browser request rejected by Origin/Sec-Fetch-Site validation.
+      content:
+        text/plain:
+          schema:
+            type: string
+    BadRequestJSON:
+      description: Invalid input (handler-specific message).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFoundJSON:
+      description: Resource not found in the caller's organization.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    InternalErrorJSON:
+      description: Internal failure while performing the action.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+
+  schemas:
+    Error:
+      type: object
+      description: JSON error envelope used by `respondJSON` handlers.
+      required: [error]
+      properties:
+        error:
+          type: string
+
+    FreeFormJSON:
+      description: Arbitrary JSON value stored in a `datatypes.JSON` column.
+
+    StatusMessage:
+      type: object
+      description: Short status acknowledgement.
+      required: [status]
+      properties:
+        status:
+          type: string
+
+    OkResponse:
+      type: object
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+          const: true
+
+    OkWithID:
+      type: object
+      required: [ok, id]
+      properties:
+        ok:
+          type: boolean
+          const: true
+        id:
+          type: integer
+
+    CreatedID:
+      type: object
+      required: [id]
+      properties:
+        id:
+          type: integer
+
+    LivenessResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          const: alive
+
+    DefangResponse:
+      type: object
+      required: [defanged]
+      properties:
+        defanged:
+          type: string
+          description: Display-safe URL with scheme and dots neutralized.
+
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+        password:
+          type: string
+          format: password
+        totp:
+          type: string
+          description: TOTP code, required when the user has MFA enabled.
+
+    HealthResponse:
+      type: object
+      description: Payload of `GET /health` (healthResponse in app/web/handlers/health.go).
+      properties:
+        status:
+          type: string
+          enum: [healthy, degraded]
+        version:
+          type: string
+          description: Build version constant from app/main.go.
+        uptime_seconds:
+          type: integer
+          format: int64
+        components:
+          type: object
+          properties:
+            database:
+              $ref: '#/components/schemas/HealthComponent'
+            rspamd:
+              $ref: '#/components/schemas/HealthComponent'
+            clamav:
+              $ref: '#/components/schemas/HealthComponent'
+            yara:
+              type: object
+              properties:
+                status:
+                  type: string
+                rule_count:
+                  type: integer
+                last_loaded:
+                  type: string
+                  format: date-time
+            feeds:
+              type: object
+              properties:
+                status:
+                  type: string
+                counts:
+                  type: object
+                  additionalProperties:
+                    type: integer
+        stats_today:
+          type: object
+          description: Organization-wide verdict counters for today.
+          properties:
+            total:
+              type: integer
+            clean:
+              type: integer
+            spam:
+              type: integer
+            phish:
+              type: integer
+            malware:
+              type: integer
+            suspicious:
+              type: integer
+
+    HealthComponent:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [healthy, unhealthy]
+        error:
+          type: string
+          description: Present only when unhealthy (`component unreachable`).
+
+    MicrosoftNotificationCollection:
+      type: object
+      description: Graph change-notification batch (connectors/microsoft365.NotificationCollection).
+      required: [value]
+      properties:
+        value:
+          type: array
+          items:
+            $ref: '#/components/schemas/MicrosoftNotification'
+
+    MicrosoftNotification:
+      type: object
+      description: One Microsoft Graph notification or lifecycle event.
+      properties:
+        subscriptionId:
+          type: string
+        clientState:
+          type: string
+          description: Shared secret matched against the stored subscription.
+        changeType:
+          type: string
+        lifecycleEvent:
+          type: string
+        resource:
+          type: string
+        tenantId:
+          type: string
+        subscriptionExpirationDateTime:
+          type: string
+          format: date-time
+        resourceData:
+          type: object
+          properties:
+            id:
+              type: string
+            '@odata.id':
+              type: string
+            '@odata.type':
+              type: string
+
+    GooglePushEnvelope:
+      type: object
+      description: Pub/Sub push envelope (googlePushEnvelope in app/enterprise/google_webhook.go).
+      required: [message]
+      properties:
+        message:
+          type: object
+          required: [data, messageId]
+          properties:
+            data:
+              type: string
+              description: Base64 (standard or raw URL-safe) encoded Gmail notification JSON.
+            messageId:
+              type: string
+            publishTime:
+              type: string
+              format: date-time
+            attributes:
+              type: object
+              additionalProperties:
+                type: string
+        subscription:
+          type: string
+
+    RspamdSymbol:
+      type: object
+      properties:
+        name:
+          type: string
+        score:
+          type: number
+          format: double
+        description:
+          type: string
+
+    URLHit:
+      type: object
+      properties:
+        url:
+          type: string
+        domain:
+          type: string
+        feed:
+          type: string
+          description: urlhaus | phishtank | openphish
+        threat_type:
+          type: string
+          description: malware | phishing
+
+    ResolvedURLHit:
+      type: object
+      properties:
+        original_url:
+          type: string
+        resolved_url:
+          type: string
+        hops:
+          type: integer
+        feed:
+          type: string
+        threat_type:
+          type: string
+        blocked:
+          type: boolean
+          description: Redirect chain hit a private IP (SSRF guard).
+
+    NRDHit:
+      type: object
+      properties:
+        domain:
+          type: string
+        registration_date:
+          type: string
+          description: ISO8601 registration date.
+        age_days:
+          type: integer
+        source:
+          type: string
+          enum: [from, url]
+
+    HTMLSmugglingHit:
+      type: object
+      properties:
+        source:
+          type: string
+          description: '"body" or "attachment:<filename>".'
+        blob_apis:
+          type: array
+          items:
+            type: string
+        b64_size_kb:
+          type: integer
+
+    HiddenTextHit:
+      type: object
+      properties:
+        technique:
+          type: string
+          enum: [zero_font, display_none, visibility_hidden, opacity_zero, color_match]
+        count:
+          type: integer
+        sample:
+          type: string
+
+    AttachmentInfo:
+      type: object
+      properties:
+        filename:
+          type: string
+        content_type:
+          type: string
+        size_bytes:
+          type: integer
+          format: int64
+        sha256:
+          type: string
+        extension:
+          type: string
+        is_dangerous:
+          type: boolean
+        clamav_result:
+          type: string
+        yara_matches:
+          type: array
+          items:
+            type: string
+        vt_positives:
+          type: integer
+        vt_total:
+          type: integer
+        mb_signature:
+          type: string
+
+    VTResult:
+      type: object
+      properties:
+        sha256:
+          type: string
+        filename:
+          type: string
+        positives:
+          type: integer
+        total:
+          type: integer
+        permalink:
+          type: string
+        source:
+          type: string
+          description: api | cache | unavailable
+
+    MBResult:
+      type: object
+      properties:
+        sha256:
+          type: string
+        filename:
+          type: string
+        signature:
+          type: string
+        source:
+          type: string
+          description: Highest-priority source, currently `feed`.
+
+    SandboxResult:
+      type: object
+      description: Stored inside Scan.SandboxResults (mirrors scanners.SandboxVerdict).
+      properties:
+        sha256:
+          type: string
+        filename:
+          type: string
+        task_id:
+          type: string
+        status:
+          type: string
+        verdict:
+          type: string
+          description: malicious | suspicious | clean | unknown
+        score:
+          type: number
+          format: double
+        report_url:
+          type: string
+        signatures:
+          type: array
+          items:
+            type: string
+        detail:
+          type: string
+        completed_at:
+          type: string
+          format: date-time
+
+    Scan:
+      type: object
+      description: |
+        A scan row as serialized by `encoding/json` from `db.Scan`
+        (app/db/models.go). `db.Scan` has no JSON tags, so property names are
+        the Go field names.
+      properties:
+        ID:
+          type: integer
+        CreatedAt:
+          type: string
+          format: date-time
+        UpdatedAt:
+          type: string
+          format: date-time
+        OrganizationID:
+          type: integer
+        ConnectorID:
+          type: integer
+        MailboxID:
+          type: integer
+        Provider:
+          type: string
+          description: imap (default), microsoft365 or google.
+        ProviderMessageID:
+          type: string
+        ProviderFolderID:
+          type: string
+        AccountName:
+          type: string
+        IMAPMailbox:
+          type: string
+        IMAPUID:
+          type: integer
+          format: uint32
+        AccountUID:
+          type: string
+        OriginAccountUID:
+          type: string
+        OriginIMAPUID:
+          type: integer
+          format: uint32
+        OriginIMAPMailbox:
+          type: string
+        OriginProviderFolderID:
+          type: string
+        OriginProviderMessageID:
+          type: string
+        MessageID:
+          type: string
+        Subject:
+          type: string
+        From:
+          type: string
+        To:
+          type: string
+          description: Comma-separated when multiple.
+        Date:
+          type: string
+          format: date-time
+        SizeBytes:
+          type: integer
+          format: int64
+        EMLPath:
+          type: string
+          description: Relative path under DataDir/emls/.
+        SPFResult:
+          type: string
+        DKIMResult:
+          type: string
+        DMARCResult:
+          type: string
+        SendingIP:
+          type: string
+        RspamdScore:
+          type: number
+          format: double
+        RspamdAction:
+          type: string
+        RspamdSymbols:
+          type: [array, 'null']
+          items:
+            $ref: '#/components/schemas/RspamdSymbol'
+        ClamAVStatus:
+          type: string
+          description: CLEAN | VIRUS:<name> | ERROR | TIMEOUT | UNAVAILABLE
+        YARAMatches:
+          type: [array, 'null']
+          items:
+            type: string
+        URLHits:
+          type: [array, 'null']
+          items:
+            $ref: '#/components/schemas/URLHit'
+        ResolvedURLHits:
+          type: [array, 'null']
+          items:
+            $ref: '#/components/schemas/ResolvedURLHit'
+        AttachmentCount:
+          type: integer
+        Attachments:
+          type: [array, 'null']
+          items:
+            $ref: '#/components/schemas/AttachmentInfo'
+        IPReputation:
+          $ref: '#/components/schemas/FreeFormJSON'
+        VTResults:
+          type: [array, 'null']
+          items:
+            $ref: '#/components/schemas/VTResult'
+        MBResults:
+          type: [array, 'null']
+          items:
+            $ref: '#/components/schemas/MBResult'
+        NRDHits:
+          type: [array, 'null']
+          items:
+            $ref: '#/components/schemas/NRDHit'
+        HTMLSmugglingHits:
+          type: [array, 'null']
+          items:
+            $ref: '#/components/schemas/HTMLSmugglingHit'
+        HiddenTextHits:
+          type: [array, 'null']
+          items:
+            $ref: '#/components/schemas/HiddenTextHit'
+        AttachmentFindings:
+          type: [array, 'null']
+          items:
+            $ref: '#/components/schemas/FreeFormJSON'
+        PDFFindings:
+          type: [array, 'null']
+          items:
+            $ref: '#/components/schemas/FreeFormJSON'
+        PDFQRHits:
+          type: [array, 'null']
+          items:
+            $ref: '#/components/schemas/FreeFormJSON'
+        SandboxResults:
+          type: [array, 'null']
+          items:
+            $ref: '#/components/schemas/SandboxResult'
+        ScannedURLs:
+          type: [array, 'null']
+          items:
+            type: string
+        Verdict:
+          type: string
+          enum: [CLEAN, SPAM, PHISH, MALWARE, SUSPICIOUS]
+        VerdictReason:
+          type: string
+        Confidence:
+          type: number
+          format: double
+          description: 0.0–1.0
+        RiskScore:
+          type: number
+          format: double
+        DetectionSignals:
+          type: [array, 'null']
+          items:
+            $ref: '#/components/schemas/FreeFormJSON'
+        PolicySetID:
+          type: integer
+        PolicyVersion:
+          type: integer
+        PolicyMode:
+          type: string
+        PolicyDecision:
+          type: string
+        PolicyMatches:
+          type: [array, 'null']
+          items:
+            $ref: '#/components/schemas/FreeFormJSON'
+        DMARCReportCount:
+          type: integer
+        Status:
+          type: string
+          enum: [INBOX, QUARANTINED, RELEASED, DELETED, LEARNED_HAM, LEARNED_SPAM]
+        ActionedBy:
+          type: string
+          description: '"auto" or "user:<username>".'
+        ActionedAt:
+          type: [string, 'null']
+          format: date-time
+        Source:
+          type: string
+          description: '"" (live) or "backfill".'
+
+    ScanDetail:
+      description: Scan plus the managed mailbox address and the bounded evidence DTO (embedded struct + extra fields).
+      allOf:
+        - $ref: '#/components/schemas/Scan'
+        - type: object
+          properties:
+            MailboxAddress:
+              type: string
+            Evidence:
+              $ref: '#/components/schemas/ScanEvidence'
+
+    Pagination:
+      type: object
+      description: Page envelope shared by list endpoints.
+      properties:
+        total:
+          type: integer
+          format: int64
+        page:
+          type: integer
+        pages:
+          type: integer
+        limit:
+          type: integer
+
+    ScanList:
+      allOf:
+        - $ref: '#/components/schemas/Pagination'
+        - type: object
+          properties:
+            scans:
+              type: array
+              items:
+                $ref: '#/components/schemas/Scan'
+
+    ScannerResult:
+      type: object
+      description: pipeline.ScanResult; no JSON tags, so Go field names are used.
+      properties:
+        Scanner:
+          type: string
+        Verdict:
+          type: string
+          enum: [clean, suspicious, malicious, error, skip]
+        Score:
+          type: number
+          format: double
+        Detail:
+          type: string
+        Matches:
+          $ref: '#/components/schemas/FreeFormJSON'
+
+    ScanResponse:
+      type: object
+      description: Payload of `POST /api/scan` (scanResponse in scan.go).
+      properties:
+        verdict:
+          type: string
+          enum: [CLEAN, SPAM, PHISH, MALWARE, SUSPICIOUS]
+        decision:
+          type: string
+          enum: [pass, quarantine, delete, flag]
+        reason:
+          type: string
+        confidence:
+          type: number
+          format: double
+        elapsed_ms:
+          type: integer
+          format: int64
+        scanners:
+          type: array
+          items:
+            $ref: '#/components/schemas/ScannerResult'
+
+    Whitelist:
+      type: object
+      description: db.Whitelist serialized with Go field names.
+      properties:
+        ID:
+          type: integer
+        OrganizationID:
+          type: integer
+        Entry:
+          type: string
+        EntryType:
+          type: string
+          enum: [address, domain]
+        BypassScan:
+          type: boolean
+        AddedAt:
+          type: string
+          format: date-time
+        AddedReason:
+          type: string
+
+    Blocklist:
+      type: object
+      description: db.Blocklist serialized with Go field names.
+      properties:
+        ID:
+          type: integer
+        OrganizationID:
+          type: integer
+        Entry:
+          type: string
+        EntryType:
+          type: string
+          enum: [address, domain]
+        AddedAt:
+          type: string
+          format: date-time
+        AddedReason:
+          type: string
+
+    WhitelistRequest:
+      type: object
+      required: [entry]
+      properties:
+        entry:
+          type: string
+          description: Address (`user@example.com`) or domain (`example.com` / `@example.com`).
+        bypass_scan:
+          type: boolean
+        reason:
+          type: string
+
+    BlocklistRequest:
+      type: object
+      required: [entry]
+      properties:
+        entry:
+          type: string
+        reason:
+          type: string
+
+    BulkImportRequest:
+      type: object
+      required: [list, entries]
+      properties:
+        list:
+          type: string
+          enum: [whitelist, blocklist]
+        entries:
+          type: string
+          description: Newline-separated entries; blank lines and `#` comments are ignored.
+        bypass_scan:
+          type: boolean
+
+    BulkImportResult:
+      type: object
+      properties:
+        imported:
+          type: integer
+        skipped:
+          type: integer
+          description: Invalid lines plus duplicates ignored by ON CONFLICT DO NOTHING.
+
+    BulkActionRequest:
+      type: object
+      required: [action, ids]
+      properties:
+        action:
+          type: string
+          enum: [release, delete, learn-spam]
+        ids:
+          type: array
+          minItems: 1
+          maxItems: 200
+          items:
+            type: integer
+
+    BulkActionResult:
+      type: object
+      properties:
+        succeeded:
+          type: integer
+        failed:
+          type: integer
+        errors:
+          type: array
+          items:
+            type: string
+
+    Account:
+      type: object
+      description: accountResponse; secrets are never echoed, only `*_set` flags.
+      properties:
+        name:
+          type: string
+        host:
+          type: string
+        port:
+          type: integer
+        user:
+          type: string
+        mailbox:
+          type: string
+        quarantine:
+          type: string
+        tls_skip_verify:
+          type: boolean
+        tls_mode:
+          type: string
+          enum: ['', implicit, starttls]
+        tls_ca_file:
+          type: string
+        auth_mode:
+          type: string
+          enum: ['', password, xoauth2]
+        oauth2_access_token_set:
+          type: boolean
+        oauth2_token_command_set:
+          type: boolean
+        running:
+          type: boolean
+
+    AccountCreateRequest:
+      type: object
+      required: [name, host, user]
+      properties:
+        name:
+          type: string
+        host:
+          type: string
+        port:
+          type: integer
+          description: Defaults to 993 (implicit TLS) or 143 (STARTTLS).
+        user:
+          type: string
+        pass:
+          type: string
+          format: password
+        mailbox:
+          type: string
+          default: INBOX
+        quarantine:
+          type: string
+          default: Quarantine
+        tls_skip_verify:
+          type: boolean
+        tls_mode:
+          type: string
+          enum: ['', implicit, starttls]
+        tls_ca_file:
+          type: string
+        auth_mode:
+          type: string
+          enum: ['', password, xoauth2]
+        oauth2_access_token:
+          type: string
+        oauth2_token_command:
+          type: string
+
+    AccountUpdateRequest:
+      type: object
+      description: Omitted fields keep their stored values.
+      properties:
+        host:
+          type: string
+        port:
+          type: integer
+        user:
+          type: string
+        pass:
+          type: string
+          format: password
+        mailbox:
+          type: string
+        quarantine:
+          type: string
+        tls_skip_verify:
+          type: boolean
+        tls_mode:
+          type: string
+          enum: ['', implicit, starttls]
+        tls_ca_file:
+          type: string
+        auth_mode:
+          type: string
+          enum: ['', password, xoauth2]
+        oauth2_access_token:
+          type: string
+        oauth2_token_command:
+          type: string
+
+    AccountTestRequest:
+      type: object
+      required: [host, user]
+      properties:
+        name:
+          type: string
+          description: Existing account whose stored secrets fill blank fields.
+        host:
+          type: string
+        port:
+          type: integer
+        user:
+          type: string
+        pass:
+          type: string
+          format: password
+        tls_skip_verify:
+          type: boolean
+        tls_mode:
+          type: string
+        tls_ca_file:
+          type: string
+        auth_mode:
+          type: string
+        oauth2_access_token:
+          type: string
+        oauth2_token_command:
+          type: string
+
+    CustomFeedEntry:
+      type: object
+      description: db.CustomFeedEntry serialized with Go field names.
+      properties:
+        ID:
+          type: integer
+        Entry:
+          type: string
+        EntryType:
+          type: string
+          enum: [domain, url]
+        AddedAt:
+          type: string
+          format: date-time
+        AddedBy:
+          type: string
+
+    CustomFeedRequest:
+      type: object
+      required: [entry, entry_type]
+      properties:
+        entry:
+          type: string
+        entry_type:
+          type: string
+          enum: [domain, url]
+
+    ThresholdsRequest:
+      type: object
+      required: [spam_score, reject_score]
+      properties:
+        spam_score:
+          type: number
+          format: double
+        reject_score:
+          type: number
+          format: double
+
+    ThresholdsResponse:
+      type: object
+      properties:
+        spam_score:
+          type: number
+          format: double
+        reject_score:
+          type: number
+          format: double
+
+    APIKeysRequest:
+      type: object
+      properties:
+        vt_api_key:
+          type: string
+        abuseipdb_key:
+          type: string
+        phishtank_key:
+          type: string
+
+    APIKeysResponse:
+      type: object
+      properties:
+        vt_configured:
+          type: boolean
+        ipRep_configured:
+          type: boolean
+        phishTank_configured:
+          type: boolean
+
+    NotificationsRequest:
+      type: object
+      properties:
+        ntfy_url:
+          type: string
+        ntfy_topic:
+          type: string
+        ntfy_token:
+          type: string
+
+    NotificationsResponse:
+      type: object
+      properties:
+        ntfy_url:
+          type: string
+        ntfy_topic:
+          type: string
+        enabled:
+          type: boolean
+
+    WebhookSettingsRequest:
+      type: object
+      properties:
+        url:
+          type: string
+        verdicts:
+          type: string
+
+    PasswordChangeRequest:
+      type: object
+      required: [current, new, confirm]
+      properties:
+        current:
+          type: string
+          format: password
+        new:
+          type: string
+          format: password
+        confirm:
+          type: string
+          format: password
+
+    ScannersRequest:
+      type: object
+      description: Scanner name to desired enabled state.
+      additionalProperties:
+        type: boolean
+
+    ScannersResponse:
+      type: object
+      description: Scanner name to resulting enabled state.
+      additionalProperties:
+        type: boolean
+
+    EndpointsRequest:
+      type: object
+      properties:
+        rspamd_url:
+          type: string
+        clamav_addr:
+          type: string
+        yara_rules_dir:
+          type: string
+
+    EndpointsResponse:
+      type: object
+      properties:
+        rspamd_url:
+          type: string
+        clamav_addr:
+          type: string
+        yara_rules_dir:
+          type: string
+
+    User:
+      type: object
+      description: API-visible subset of db.User returned by `POST /api/enterprise/users`.
+      properties:
+        id:
+          type: integer
+        username:
+          type: string
+        role:
+          type: string
+          enum: [admin, analyst, viewer, auditor]
+
+    CreateUserRequest:
+      type: object
+      required: [username, password, role]
+      properties:
+        username:
+          type: string
+        password:
+          type: string
+          format: password
+          description: At least 12 characters.
+        role:
+          type: string
+          enum: [admin, analyst, viewer, auditor]
+        display_name:
+          type: string
+
+    UpdateUserRequest:
+      type: object
+      properties:
+        role:
+          type: string
+          enum: [admin, analyst, viewer, auditor]
+        disabled:
+          type: string
+          description: '"true"/"1"/"on" disables the user.'
+        password:
+          type: string
+          format: password
+          description: At least 12 characters.
+
+    MFASetupResponse:
+      type: object
+      properties:
+        secret:
+          type: string
+        uri:
+          type: string
+          description: otpauth:// URI.
+
+    MFAResult:
+      type: object
+      properties:
+        ok:
+          type: boolean
+        sessions_revoked:
+          type: integer
+
+    Policy:
+      type: object
+      description: |
+        Mirror of db.PolicySet: an immutable, versioned policy document.
+        Field names follow the Go model; no handler serializes the full row.
+      properties:
+        ID:
+          type: integer
+        OrganizationID:
+          type: integer
+        Name:
+          type: string
+        Version:
+          type: integer
+        Description:
+          type: string
+        Priority:
+          type: integer
+          default: 100
+        Mode:
+          type: string
+          enum: [monitor, enforce]
+        Enabled:
+          type: boolean
+        Rules:
+          $ref: '#/components/schemas/FreeFormJSON'
+        DocumentSHA256:
+          type: string
+        CreatedBy:
+          type: string
+        CreatedAt:
+          type: string
+          format: date-time
+        UpdatedAt:
+          type: string
+          format: date-time
+
+    PolicyRequest:
+      type: object
+      description: Form fields of `POST /api/enterprise/policies`.
+      properties:
+        action:
+          type: string
+          enum: [disable_assignment]
+          description: When set to `disable_assignment`, `assignment_id` is disabled instead of creating a version.
+        assignment_id:
+          type: integer
+        name:
+          type: string
+        description:
+          type: string
+        mode:
+          type: string
+          enum: [monitor, enforce]
+          default: monitor
+        document:
+          type: string
+          description: JSON-encoded policy document (schema_version, default_action, rules).
+        connector_id:
+          type: integer
+        mailbox_id:
+          type: integer
+
+    PolicyCreated:
+      type: object
+      properties:
+        id:
+          type: integer
+        version:
+          type: integer
+        sha256:
+          type: string
+
+    PolicyAssignment:
+      type: object
+      description: db.PolicyAssignment serialized with Go field names.
+      properties:
+        ID:
+          type: integer
+        PolicySetID:
+          type: integer
+        OrganizationID:
+          type: integer
+        ConnectorID:
+          type: integer
+        MailboxID:
+          type: integer
+        Enabled:
+          type: boolean
+        CreatedAt:
+          type: string
+          format: date-time
+        UpdatedAt:
+          type: string
+          format: date-time
+
+    PolicyAssignmentList:
+      type: object
+      properties:
+        assignments:
+          type: array
+          items:
+            $ref: '#/components/schemas/PolicyAssignment'
+
+    DetectionFeedback:
+      type: object
+      description: db.DetectionFeedback serialized with Go field names.
+      properties:
+        ID:
+          type: integer
+        OrganizationID:
+          type: integer
+        ScanID:
+          type: integer
+        UserID:
+          type: integer
+        Disposition:
+          type: string
+          enum: [true_positive, false_positive, false_negative, benign]
+        Note:
+          type: string
+        CreatedAt:
+          type: string
+          format: date-time
+
+    FeedbackList:
+      type: object
+      properties:
+        feedback:
+          type: array
+          items:
+            $ref: '#/components/schemas/DetectionFeedback'
+
+    FeedbackRequest:
+      type: object
+      required: [scan_id, disposition]
+      properties:
+        scan_id:
+          type: integer
+        disposition:
+          type: string
+          enum: [true_positive, false_positive, false_negative, benign]
+        note:
+          type: string
+
+    SimulateRequest:
+      type: object
+      required: [document, scan_id]
+      properties:
+        document:
+          type: string
+          description: JSON-encoded policy document.
+        scan_id:
+          type: integer
+        mode:
+          type: string
+
+    PolicyEvaluation:
+      type: object
+      description: policy.Evaluation; no JSON tags, so Go field names are used.
+      properties:
+        Action:
+          type: string
+        Verdict:
+          type: string
+        Reason:
+          type: string
+        RiskScore:
+          type: number
+          format: double
+        Signals:
+          type: array
+          items:
+            $ref: '#/components/schemas/FreeFormJSON'
+        Matches:
+          type: array
+          items:
+            $ref: '#/components/schemas/FreeFormJSON'
+        PolicySetID:
+          type: integer
+        PolicyVersion:
+          type: integer
+        PolicyMode:
+          type: string
+
+    Connector:
+      type: object
+      description: connectorStatusResponse returned by `GET /api/connectors` (non-secret state derived from db.Connector and ConnectorHealth).
+      properties:
+        id:
+          type: integer
+        organization_id:
+          type: integer
+        organization:
+          type: string
+        provider:
+          type: string
+          enum: [microsoft365, google, imap]
+        name:
+          type: string
+        mode:
+          type: string
+          enum: [legacy, delegated, application]
+        enabled:
+          type: boolean
+        status:
+          type: string
+        message:
+          type: string
+        mailbox_count:
+          type: integer
+          format: int64
+        last_sync_at:
+          type: string
+          format: date-time
+        last_success_at:
+          type: string
+          format: date-time
+        last_failure_at:
+          type: string
+          format: date-time
+        throttled_until:
+          type: string
+          format: date-time
+        subscription_expiry:
+          type: string
+          format: date-time
+
+    ConnectorRequest:
+      type: object
+      required: [provider, mailboxes]
+      properties:
+        provider:
+          type: string
+          enum: [microsoft365, google]
+        name:
+          type: string
+        mailboxes:
+          type: string
+          description: Comma- or newline-separated mailbox addresses.
+        tenant_id:
+          type: string
+          description: Microsoft 365 only.
+        client_id:
+          type: string
+          description: Microsoft 365 only.
+        client_secret:
+          type: string
+          description: Microsoft 365 only.
+        service_account_json:
+          type: string
+          description: Google Workspace service account JSON (max 1 MiB).
+        pubsub_topic:
+          type: string
+        verification_token:
+          type: string
+        push_audience:
+          type: string
+        push_service_account:
+          type: string
+
+    ConnectorCreated:
+      type: object
+      properties:
+        id:
+          type: integer
+        status:
+          type: string
+          example: pending
+
+    NotificationRequest:
+      type: object
+      required: [endpoint, kind]
+      properties:
+        endpoint:
+          type: string
+          description: Absolute HTTPS URL without credentials or fragment.
+        name:
+          type: string
+        kind:
+          type: string
+          enum: [webhook, slack, teams, ntfy]
+        secret:
+          type: string
+        verdicts:
+          type: string
+          description: Comma-separated verdict filter (stored upper-case).
+
+    SandboxJob:
+      type: object
+      description: |
+        Mirror of db.SandboxJob, the durable detonation queue row. Field names
+        follow the Go model; the admin page renders rows as HTML.
+      properties:
+        ID:
+          type: integer
+        ScanID:
+          type: integer
+        OrganizationID:
+          type: integer
+        SHA256:
+          type: string
+        Filename:
+          type: string
+        ContentType:
+          type: string
+        Size:
+          type: integer
+          format: int64
+        ArtifactPath:
+          type: string
+          description: Content-addressed file under DataDir/sandbox/ (never the bytes).
+        Status:
+          type: string
+          enum: [pending, running, completed, failed, dead_letter]
+        Attempts:
+          type: integer
+        LeaseUntil:
+          type: [string, 'null']
+          format: date-time
+        SandboxTaskID:
+          type: string
+        Verdict:
+          type: string
+        Score:
+          type: number
+          format: double
+        ReportURL:
+          type: string
+        Details:
+          $ref: '#/components/schemas/FreeFormJSON'
+        LastError:
+          type: string
+        CreatedAt:
+          type: string
+          format: date-time
+        UpdatedAt:
+          type: string
+          format: date-time
+        CompletedAt:
+          type: [string, 'null']
+          format: date-time
+
+    AuditLog:
+      type: object
+      description: |
+        Mirror of db.AuditLog, the append-only hash-chained scan action log.
+        Field names follow the Go model; the audit page renders rows as HTML.
+      properties:
+        ID:
+          type: integer
+        OrganizationID:
+          type: integer
+        ScanID:
+          type: integer
+        Action:
+          type: string
+          description: e.g. QUARANTINE, RELEASE, DELETE, LEARN_HAM, LEARN_SPAM, RESCAN, WHITELIST, BLOCKLIST, EML_DOWNLOAD, EML_PREVIEW, BACKFILL, RETRO_QUARANTINE, SANDBOX_MALICIOUS
+        Actor:
+          type: string
+          description: '"auto" or "user:<name>".'
+        Note:
+          type: string
+        PrevHash:
+          type: string
+        EntryHash:
+          type: string
+        CreatedAt:
+          type: string
+          format: date-time
+
+    AuditChainStatus:
+      type: object
+      properties:
+        organization_id:
+          type: integer
+        chain:
+          type: string
+          enum: [audit, enterprise]
+        entries:
+          type: integer
+        head_hash:
+          type: string
+        ok:
+          type: boolean
+        broken_at:
+          type: integer
+        reason:
+          type: string
+
+    AuditAnchor:
+      type: object
+      description: Externally persisted chain head.
+      properties:
+        organization_id:
+          type: integer
+        chain:
+          type: string
+          enum: [audit, enterprise]
+        count:
+          type: integer
+        head_hash:
+          type: string
+        timestamp:
+          type: string
+          format: date-time
+
+    AuditAnchorStatus:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [no_anchor, mismatch, match, extended]
+        chain:
+          type: string
+        anchor:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/AuditAnchor'
+        live_count:
+          type: integer
+        live_head:
+          type: string
+        reason:
+          type: string
+
+    AuditVerifyResponse:
+      type: object
+      description: Ad-hoc object returned by `GET /api/audit/verify`.
+      properties:
+        organization_id:
+          type: integer
+        ok:
+          type: boolean
+        entries:
+          type: integer
+        head_hash:
+          type: string
+        broken_at:
+          type: integer
+        reason:
+          type: string
+        anchor_status:
+          type: string
+          enum: [no_anchor, mismatch, match, extended]
+        anchor:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/AuditAnchor'
+        anchor_reason:
+          type: string
+        audit:
+          $ref: '#/components/schemas/AuditChainStatus'
+        enterprise:
+          $ref: '#/components/schemas/AuditChainStatus'
+        enterprise_anchor_status:
+          type: string
+          enum: [no_anchor, mismatch, match, extended]
+        enterprise_anchor:
+          oneOf:
+            - type: 'null'
+            - $ref: '#/components/schemas/AuditAnchor'
+        enterprise_anchor_reason:
+          type: string
+
+    DMARCCounts:
+      type: object
+      description: Pass/fail breakdown for a set of DMARC records.
+      properties:
+        messages:
+          type: integer
+          format: int64
+        dmarc_pass:
+          type: integer
+          format: int64
+        dmarc_fail:
+          type: integer
+          format: int64
+        dkim_pass:
+          type: integer
+          format: int64
+        spf_pass:
+          type: integer
+          format: int64
+        both_pass:
+          type: integer
+          format: int64
+        quarantined:
+          type: integer
+          format: int64
+        rejected:
+          type: integer
+          format: int64
+
+    DMARCDomainDay:
+      description: Per-domain, per-day bucket.
+      allOf:
+        - $ref: '#/components/schemas/DMARCCounts'
+        - type: object
+          properties:
+            domain:
+              type: string
+            date:
+              type: string
+              description: YYYY-MM-DD
+
+    DMARCTrendPoint:
+      description: All-domains total for one day.
+      allOf:
+        - $ref: '#/components/schemas/DMARCCounts'
+        - type: object
+          properties:
+            date:
+              type: string
+              description: YYYY-MM-DD
+
+    DMARCFailingIP:
+      type: object
+      properties:
+        source_ip:
+          type: string
+        messages:
+          type: integer
+          format: int64
+        failures:
+          type: integer
+          format: int64
+        dkim_pass:
+          type: integer
+          format: int64
+        spf_pass:
+          type: integer
+          format: int64
+
+    DMARCSummary:
+      type: object
+      description: Payload of `GET /api/dmarc/summary` (dmarc.Summary).
+      properties:
+        domain:
+          type: string
+        from:
+          type: string
+        to:
+          type: string
+        totals:
+          $ref: '#/components/schemas/DMARCCounts'
+        per_domain_day:
+          type: array
+          items:
+            $ref: '#/components/schemas/DMARCDomainDay'
+        trend:
+          type: array
+          items:
+            $ref: '#/components/schemas/DMARCTrendPoint'
+        top_failing_ips:
+          type: array
+          items:
+            $ref: '#/components/schemas/DMARCFailingIP'
+
+    APIToken:
+      type: object
+      description: |
+        apiTokenResponse: API token metadata (never the raw token or its hash).
+        Administrators see every token of the organization, other roles only
+        their own.
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        prefix:
+          type: string
+          description: First 8 characters of the raw token, safe to display.
+        role:
+          type: string
+          enum: [admin, analyst, viewer, auditor]
+        username:
+          type: string
+          description: Owning user's username (omitted when unknown).
+        last_used_at:
+          type: [string, 'null']
+          format: date-time
+        expires_at:
+          type: [string, 'null']
+          format: date-time
+        revoked_at:
+          type: [string, 'null']
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+
+    APITokenCreateRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          maxLength: 100
+        role:
+          type: string
+          enum: [admin, analyst, viewer, auditor]
+          description: Defaults to the caller's role; may not exceed it.
+        expires_in_days:
+          type: integer
+          minimum: 0
+          maximum: 3650
+          default: 0
+          description: 0 means no expiry.
+
+    APITokenCreated:
+      type: object
+      description: Response of `POST /api/settings/tokens`; `token` is returned exactly once.
+      properties:
+        token:
+          type: string
+          description: Raw token (`mh_...`). Store it now; it cannot be recovered.
+        token_type:
+          type: string
+          const: Bearer
+        id:
+          type: integer
+        name:
+          type: string
+        prefix:
+          type: string
+        role:
+          type: string
+        expires_at:
+          type: [string, 'null']
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+
+    RevokedToken:
+      type: object
+      properties:
+        status:
+          type: string
+          const: revoked
+        id:
+          type: integer
+
+    ScanEvidence:
+      type: object
+      description: |
+        Bounded, typed display payload built by `buildScanEvidence`
+        (app/web/handlers/scan_evidence.go). Every collection is capped and
+        long strings are truncated; malformed stored JSON yields empty arrays.
+      properties:
+        Signals:
+          type: array
+          items:
+            $ref: '#/components/schemas/EvidenceSignalGroup'
+        SignalTotal:
+          type: integer
+        SignalScore:
+          type: number
+          format: double
+        SeverityCounts:
+          type: array
+          items:
+            $ref: '#/components/schemas/EvidenceSeverityCount'
+        SignalsTruncated:
+          type: boolean
+        PolicyMatches:
+          type: array
+          items:
+            $ref: '#/components/schemas/EvidencePolicyMatch'
+        PolicyTotal:
+          type: integer
+        PolicyExpanded:
+          type: boolean
+        Auth:
+          type: array
+          items:
+            $ref: '#/components/schemas/EvidenceAuth'
+        RspamdSymbols:
+          type: array
+          items:
+            $ref: '#/components/schemas/EvidenceRspamdSymbol'
+        URLHits:
+          type: array
+          items:
+            $ref: '#/components/schemas/EvidenceURLHit'
+        ResolvedURLHits:
+          type: array
+          items:
+            $ref: '#/components/schemas/EvidenceResolvedURL'
+        NRDHits:
+          type: array
+          items:
+            $ref: '#/components/schemas/EvidenceNRDHit'
+        ScannedURLs:
+          type: array
+          items:
+            type: string
+        ScannedURLsTotal:
+          type: integer
+        ScannedURLsExpanded:
+          type: boolean
+        Attachments:
+          type: array
+          items:
+            $ref: '#/components/schemas/EvidenceAttachment'
+        AttachmentsTruncated:
+          type: boolean
+        YARAMatches:
+          type: array
+          items:
+            type: string
+        VTResults:
+          type: array
+          items:
+            $ref: '#/components/schemas/EvidenceVTResult'
+        MBResults:
+          type: array
+          items:
+            $ref: '#/components/schemas/EvidenceMBResult'
+        HTMLSmuggling:
+          type: array
+          items:
+            $ref: '#/components/schemas/EvidenceHTMLSmuggling'
+        HiddenText:
+          type: array
+          items:
+            $ref: '#/components/schemas/EvidenceHiddenText'
+        IPReputation:
+          $ref: '#/components/schemas/EvidenceIPReputation'
+        OLEFindings:
+          type: array
+          items:
+            $ref: '#/components/schemas/EvidenceOLEFinding'
+        PDFFindings:
+          type: array
+          items:
+            $ref: '#/components/schemas/EvidencePDFFinding'
+        PDFQRHits:
+          type: array
+          items:
+            $ref: '#/components/schemas/EvidencePDFQRHit'
+        SandboxResults:
+          type: array
+          items:
+            $ref: '#/components/schemas/EvidenceSandboxResult'
+        DMARCReportCount:
+          type: integer
+
+    EvidenceSeverityCount:
+      type: object
+      properties:
+        Severity:
+          type: string
+        Count:
+          type: integer
+
+    EvidenceSignal:
+      type: object
+      properties:
+        Type:
+          type: string
+        Source:
+          type: string
+        Severity:
+          type: string
+          description: critical | high | medium | low | info
+        Score:
+          type: number
+          format: double
+        Detail:
+          type: string
+
+    EvidenceSignalGroup:
+      type: object
+      properties:
+        Source:
+          type: string
+        Count:
+          type: integer
+        Score:
+          type: number
+          format: double
+        Signals:
+          type: array
+          items:
+            $ref: '#/components/schemas/EvidenceSignal'
+        Truncated:
+          type: boolean
+        Expanded:
+          type: boolean
+
+    EvidencePolicyMatch:
+      type: object
+      properties:
+        RuleID:
+          type: string
+        RuleName:
+          type: string
+        Action:
+          type: string
+        Verdict:
+          type: string
+        Mode:
+          type: string
+        Reason:
+          type: string
+
+    EvidenceAuth:
+      type: object
+      properties:
+        Mechanism:
+          type: string
+          enum: [SPF, DKIM, DMARC]
+        Result:
+          type: string
+        Severity:
+          type: string
+          enum: [pass, fail, neutral]
+
+    EvidenceRspamdSymbol:
+      type: object
+      properties:
+        Name:
+          type: string
+        Score:
+          type: number
+          format: double
+        Description:
+          type: string
+
+    EvidenceURLHit:
+      type: object
+      properties:
+        URL:
+          type: string
+        Domain:
+          type: string
+        Feed:
+          type: string
+        ThreatType:
+          type: string
+
+    EvidenceResolvedURL:
+      type: object
+      properties:
+        OriginalURL:
+          type: string
+        ResolvedURL:
+          type: string
+        Hops:
+          type: integer
+        Feed:
+          type: string
+        ThreatType:
+          type: string
+        Blocked:
+          type: boolean
+
+    EvidenceNRDHit:
+      type: object
+      properties:
+        Domain:
+          type: string
+        RegistrationDate:
+          type: string
+        AgeDays:
+          type: integer
+        Source:
+          type: string
+
+    EvidenceAttachment:
+      type: object
+      properties:
+        Filename:
+          type: string
+        Extension:
+          type: string
+        ContentType:
+          type: string
+        SizeBytes:
+          type: integer
+          format: int64
+        SizeLabel:
+          type: string
+        SHA256:
+          type: string
+        Dangerous:
+          type: boolean
+        ClamAV:
+          type: string
+        YARA:
+          type: string
+        VTPositives:
+          type: integer
+        VTTotal:
+          type: integer
+        MB:
+          type: string
+        Truncated:
+          type: boolean
+
+    EvidenceVTResult:
+      type: object
+      properties:
+        SHA256Short:
+          type: string
+        Filename:
+          type: string
+        Positives:
+          type: integer
+        Total:
+          type: integer
+        Permalink:
+          type: string
+        Source:
+          type: string
+
+    EvidenceMBResult:
+      type: object
+      properties:
+        SHA256Short:
+          type: string
+        Filename:
+          type: string
+        Signature:
+          type: string
+        Source:
+          type: string
+
+    EvidenceHTMLSmuggling:
+      type: object
+      properties:
+        Source:
+          type: string
+        BlobAPIs:
+          type: string
+        B64SizeKB:
+          type: integer
+
+    EvidenceHiddenText:
+      type: object
+      properties:
+        Technique:
+          type: string
+        Count:
+          type: integer
+        Sample:
+          type: string
+
+    EvidenceIPReputation:
+      type: object
+      properties:
+        IP:
+          type: string
+        AbuseScore:
+          type: integer
+        TotalReports:
+          type: integer
+        CountryCode:
+          type: string
+        ISP:
+          type: string
+        Source:
+          type: string
+
+    EvidenceOLEFinding:
+      type: object
+      properties:
+        Filename:
+          type: string
+        Token:
+          type: string
+        Detail:
+          type: string
+
+    EvidencePDFFinding:
+      type: object
+      properties:
+        Filename:
+          type: string
+        Token:
+          type: string
+        Count:
+          type: integer
+        Detail:
+          type: string
+
+    EvidencePDFQRHit:
+      type: object
+      properties:
+        URL:
+          type: string
+        Source:
+          type: string
+
+    EvidenceSandboxResult:
+      type: object
+      properties:
+        Filename:
+          type: string
+        TaskID:
+          type: string
+        Status:
+          type: string
+        Verdict:
+          type: string
+        Score:
+          type: number
+          format: double
+        ReportURL:
+          type: string
+        Signatures:
+          type: string
+        Detail:
+          type: string
+        CompletedAt:
+          type: string

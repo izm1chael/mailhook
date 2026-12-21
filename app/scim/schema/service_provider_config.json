@@ -1,0 +1,20 @@
+{
+  "schemas": ["urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig"],
+  "documentationUri": "https://github.com/izm1chael/mailhook",
+  "patch": {"supported": true},
+  "bulk": {"supported": false, "maxOperations": 0, "maxPayloadSize": 0},
+  "filter": {"supported": true, "maxResults": 500},
+  "changePassword": {"supported": false},
+  "sort": {"supported": true},
+  "etag": {"supported": true},
+  "authenticationSchemes": [
+    {
+      "type": "oauthbearertoken",
+      "name": "OAuth Bearer Token",
+      "description": "Authentication using the OAuth Bearer Token standard (RFC 6750). Create a SCIM token in MailHook settings.",
+      "specUri": "https://www.rfc-editor.org/info/rfc6750",
+      "primary": true
+    }
+  ],
+  "meta": {"resourceType": "ServiceProviderConfig", "location": "/ServiceProviderConfig"}
+}

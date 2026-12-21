@@ -9,7 +9,7 @@ Authentication-Results: mx.mailhook.test;
   spf=pass smtp.mailfrom=techcrunch-news.example.com;
   dkim=pass header.d=techcrunch-news.example.com;
   dmarc=pass header.from=techcrunch-news.example.com
-Received: from mail.techcrunch-news.example.com ([203.0.113.50])
+Received: from mail.techcrunch-news.example.com ([9.9.9.9])
   by mx.mailhook.test with ESMTPS; Mon, 19 Feb 2024 07:00:01 +0000
 
 This week in tech:

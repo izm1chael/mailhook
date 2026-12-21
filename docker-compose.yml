@@ -1,5 +1,3 @@
-version: "3.9"
-
 networks:
   # backend: private bridge for mailhook↔rspamd↔clamav — not routable outside Docker
   backend:
@@ -15,6 +13,11 @@ services:
     container_name: mailhook
     restart: unless-stopped
     env_file: .env
+    environment:
+      # IMAP account config. The file is gitignored: create it first with
+      # `cp config.example.yaml config.yaml` (or `make up`, which creates an
+      # empty one). Without the mount this file would be silently ignored.
+      MAILHOOK_CONFIG: /etc/mailhook/config.yaml
     # Run as non-root; ensure ./data and ./feeds-cache are owned by UID 1000 on the host
     user: "1000:1000"
     ports:
@@ -23,6 +26,7 @@ services:
       - mailhook-data:/data
       - ./feeds-cache:/feeds-cache
       - ./rules:/rules:ro
+      - ./config.yaml:/etc/mailhook/config.yaml:ro
     networks:
       - backend
     depends_on:

@@ -1,0 +1,26 @@
+{{- if .Values.metrics.service.enabled }}
+{{- /*
+Dedicated Service for /metrics so Prometheus discovery can select it without
+scraping the UI Service. /metrics is gated by MAILHOOK_METRICS_ALLOWED_CIDRS.
+*/}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "mailhook.fullname" . }}-metrics
+  labels:
+    {{- include "mailhook.labels" . | nindent 4 }}
+    app.kubernetes.io/component: metrics
+  {{- with .Values.metrics.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.metrics.service.type }}
+  ports:
+    - name: metrics
+      port: {{ .Values.service.port }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "mailhook.selectorLabels" . | nindent 4 }}
+{{- end }}

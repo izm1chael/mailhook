@@ -101,3 +101,40 @@ func TestSenderAuthAligned_Fail(t *testing.T) {
 		t.Error("expected not aligned with all fail")
 	}
 }
+
+func TestApplyWhitelistOverride(t *testing.T) {
+	aligned := func() *Email {
+		return &Email{
+			WhitelistEntry: "friend@example.com",
+			SPFResult:      "pass", DKIMResult: "pass", DMARCResult: "pass",
+		}
+	}
+	cases := []struct {
+		name         string
+		email        *Email
+		verdict      string
+		start        string
+		wantApplied  bool
+		wantDecision string
+	}{
+		{"clean aligned", aligned(), "CLEAN", "quarantine", true, "pass"},
+		{"spam aligned", aligned(), "SPAM", "quarantine", true, "pass"},
+		{"suspicious aligned", aligned(), "SUSPICIOUS", "quarantine", true, "pass"},
+		{"malware aligned", aligned(), "MALWARE", "delete", false, "delete"},
+		{"phish aligned", aligned(), "PHISH", "quarantine", false, "quarantine"},
+		{"clean unauthenticated", &Email{WhitelistEntry: "friend@example.com", SPFResult: "fail"}, "CLEAN", "quarantine", false, "quarantine"},
+		{"clean not whitelisted", &Email{SPFResult: "pass", DKIMResult: "pass"}, "CLEAN", "quarantine", false, "quarantine"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vd := VerdictDecision{Decision: tc.start, Verdict: tc.verdict}
+			applied := applyWhitelistOverride(tc.email, &vd)
+			if applied != tc.wantApplied {
+				t.Errorf("applyWhitelistOverride = %v, want %v", applied, tc.wantApplied)
+			}
+			if vd.Decision != tc.wantDecision {
+				t.Errorf("decision = %q, want %q", vd.Decision, tc.wantDecision)
+			}
+		})
+	}
+}

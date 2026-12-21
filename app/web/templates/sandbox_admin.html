@@ -1,0 +1,141 @@
+{{define "sandbox_admin.html"}}<!DOCTYPE html>
+<html lang="{{.Lang}}" dir="{{.Dir}}">
+<head>{{template "head" .}}</head>
+<body class="bg-gray-100 text-gray-900 min-h-screen dark:bg-gray-900 dark:text-gray-100" x-data="sandboxAdmin">
+{{template "nav" .}}
+<main class="max-w-7xl mx-auto px-4 py-6">
+
+  <div class="flex items-center justify-between mb-2">
+    <h1 class="text-xl font-semibold text-gray-900 dark:text-gray-100">
+      {{t "sandbox.title"}}
+      <span class="text-gray-400 font-normal text-base">({{tn "sandbox.jobs" .Total}})</span>
+    </h1>
+    <a href="/enterprise" class="text-sm text-gray-500 hover:text-gray-700 dark:hover:text-gray-300">{{t "sandbox.back"}}</a>
+  </div>
+  <p class="text-sm text-gray-500 dark:text-gray-400 mb-5">
+    {{t "sandbox.subtitle"}}
+  </p>
+
+  <div x-show="flash" x-text="flash" class="mb-4 p-3 rounded-lg bg-green-50 border border-green-200 text-green-700 text-sm" x-transition x-cloak></div>
+  <div x-show="error" x-text="error" class="mb-4 p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm" x-transition x-cloak></div>
+
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm overflow-hidden">
+    <div class="overflow-x-auto">
+      <table class="min-w-full text-sm">
+        <thead class="bg-gray-50 dark:bg-gray-700 text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">
+          <tr>
+            <th class="px-4 py-3 text-left">{{t "common.scan"}}</th>
+            <th class="px-4 py-3 text-left">{{t "sandbox.sha256"}}</th>
+            <th class="px-4 py-3 text-left">{{t "sandbox.filename"}}</th>
+            <th class="px-4 py-3 text-left">{{t "common.status"}}</th>
+            <th class="px-4 py-3 text-left">{{t "sandbox.escalation"}}</th>
+            <th class="px-4 py-3 text-left">{{t "common.attempts"}}</th>
+            <th class="px-4 py-3 text-left">{{t "sandbox.lastError"}}</th>
+            <th class="px-4 py-3 text-left">{{t "sandbox.times"}}</th>
+            <th class="px-4 py-3 text-left">{{t "common.actions"}}</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-gray-50 dark:divide-gray-700">
+          {{range .Jobs}}
+          <tr class="hover:bg-gray-50 dark:hover:bg-gray-700">
+            <td class="px-4 py-3 text-xs">
+              <a href="/?scan={{.ScanID}}" class="text-blue-600 hover:underline">#{{.ScanID}}</a>
+              <div class="text-[10px] text-gray-400 font-mono">{{t "sandbox.job" .ID}}</div>
+            </td>
+            <td class="px-4 py-3 font-mono text-xs text-gray-600 dark:text-gray-300" title="{{.SHA256}}">{{printf "%.16s" .SHA256}}…</td>
+            <td class="px-4 py-3 text-xs text-gray-700 dark:text-gray-300 truncate max-w-[14rem]" title="{{.Filename}}">{{if .Filename}}{{.Filename}}{{else}}—{{end}}</td>
+            <td class="px-4 py-3">
+              <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium
+                {{if eq .Status "dead_letter"}}bg-red-100 text-red-800{{else}}bg-amber-100 text-amber-800{{end}}">
+                {{.Status}}
+              </span>
+            </td>
+            <td class="px-4 py-3 text-xs">
+              {{if .Verdict}}
+              <div class="flex items-center gap-1">
+                <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-red-100 text-red-800">{{.Verdict}}</span>
+                <span class="font-mono text-gray-500 dark:text-gray-400">{{printf "%.1f" .Score}}/10</span>
+              </div>
+              {{else}}
+              <span class="text-gray-400">{{t "sandbox.noVerdict"}}</span>
+              {{end}}
+              {{if .ScanStatus}}
+              <div class="mt-1 text-[11px] flex items-center gap-1 flex-wrap">
+                {{if .Quarantined}}
+                <span class="inline-flex items-center px-1.5 py-0.5 rounded bg-green-100 text-green-800">{{t "sandbox.quarantined"}}</span>
+                {{else}}
+                <span class="inline-flex items-center px-1.5 py-0.5 rounded bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-300">{{t "sandbox.scanStatus" .ScanStatus}}</span>
+                {{end}}
+                {{if .ScanVerdict}}<span class="text-gray-400">{{t "sandbox.verdict" .ScanVerdict}}</span>{{end}}
+              </div>
+              {{end}}
+            </td>
+            <td class="px-4 py-3 font-mono text-xs text-gray-500 dark:text-gray-400">{{.Attempts}}</td>
+            <td class="px-4 py-3 text-xs text-red-700 dark:text-red-400 truncate max-w-[18rem]" title="{{.LastError}}">{{if .LastError}}{{.LastError}}{{else}}—{{end}}</td>
+            <td class="px-4 py-3 text-[11px] text-gray-400 dark:text-gray-500 whitespace-nowrap">
+              <div>{{t "sandbox.created" (.CreatedAt.Format "Jan 02 15:04")}}</div>
+              <div>{{t "sandbox.updated" (.UpdatedAt.Format "Jan 02 15:04")}}</div>
+              {{if .CompletedAt}}<div>{{t "sandbox.completed" (.CompletedAt.Format "Jan 02 15:04")}}</div>{{end}}
+              {{if .LeaseUntil}}<div>{{t "sandbox.retryAfter" (.LeaseUntil.Format "Jan 02 15:04")}}</div>{{end}}
+            </td>
+            <td class="px-4 py-3">
+              <div class="flex gap-2 flex-wrap">
+                {{if eq .Status "dead_letter"}}
+                <button data-job-id="{{.ID}}" @click="replayFromEvent"
+                  class="text-xs bg-blue-600 hover:bg-blue-700 text-white px-2 py-1 rounded transition-colors">{{t "common.replay"}}</button>
+                {{end}}
+                {{if .ReportURL}}<a href="{{.ReportURL}}" target="_blank" rel="noopener noreferrer"
+                  class="text-xs bg-gray-200 hover:bg-gray-300 dark:bg-gray-600 dark:hover:bg-gray-500 text-gray-700 dark:text-gray-300 px-2 py-1 rounded transition-colors">{{t "sandbox.report"}}</a>{{end}}
+              </div>
+            </td>
+          </tr>
+          {{else}}
+          <tr>
+            <td colspan="9" class="px-4 py-10 text-center text-gray-400 text-sm">{{t "sandbox.none"}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+
+    {{if gt .Pages 1}}
+    <div class="px-5 py-4 border-t border-gray-100 dark:border-gray-700 flex items-center justify-between text-sm">
+      <span class="text-gray-500 dark:text-gray-400">{{t "common.page" .Page .Pages}}</span>
+      <div class="flex gap-2">
+        {{if gt .Page 1}}<a href="?page={{sub .Page 1}}" class="px-3 py-1 rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-700">{{t "common.prev"}}</a>{{end}}
+        {{if lt .Page .Pages}}<a href="?page={{add .Page 1}}" class="px-3 py-1 rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-700">{{t "common.next"}}</a>{{end}}
+      </div>
+    </div>
+    {{end}}
+  </div>
+
+</main>
+{{template "scripts" .}}
+<script nonce="{{.Nonce}}">
+document.addEventListener('alpine:init', () => {
+Alpine.data('sandboxAdmin', () => ({
+  flash: '',
+  error: '',
+  async replay(id) {
+    this.flash = ''; this.error = '';
+    try {
+      const r = await fetch('/api/enterprise/sandbox/replay', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/x-www-form-urlencoded', 'X-CSRF-Token': csrf()},
+        body: new URLSearchParams({id: String(id)}),
+      });
+      if (!r.ok) {
+        let msg = r.statusText;
+        try { const d = await r.json(); if (d.error) msg = d.error; } catch (_) {}
+        throw new Error(msg);
+      }
+      this.flash = t('js.jobReplayed', id);
+      setTimeout(() => location.reload(), 800);
+    } catch (e) { this.error = t('js.replayFailed') + ' ' + e.message; }
+  },
+  replayFromEvent(event) { this.replay(Number(event.currentTarget.dataset.jobId)); },
+}))
+})
+</script>
+</body>
+</html>{{end}}

@@ -1,0 +1,115 @@
+{{define "cases.html"}}<!DOCTYPE html>
+<html lang="{{.Lang}}" dir="{{.Dir}}">
+<head>{{template "head" .}}</head>
+<body class="bg-gray-100 text-gray-900 min-h-screen dark:bg-gray-900 dark:text-gray-100">
+{{template "nav" .}}
+<main class="max-w-7xl mx-auto px-4 py-6">
+
+  <div class="flex items-center justify-between mb-5">
+    <h1 class="text-xl font-semibold text-gray-900 dark:text-gray-100">
+      {{t "cases.title"}}
+      <span class="text-gray-400 font-normal text-base">({{tn "cases.incidents" .Total}})</span>
+    </h1>
+    <a href="/api/cases" class="text-sm bg-gray-100 hover:bg-gray-200 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-700 dark:text-gray-300 px-3 py-2 rounded-lg transition-colors">{{t "cases.jsonAPI"}}</a>
+  </div>
+
+  <p class="text-sm text-gray-500 dark:text-gray-400 mb-5">
+    {{t "cases.subtitle"}}
+  </p>
+
+  <!-- Filter bar -->
+  <form method="GET" class="flex flex-wrap gap-2 mb-4 items-end">
+    <select name="status" class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500">
+      <option value="" {{if eq (index .Filters "status") ""}}selected{{end}}>{{t "cases.allStatuses"}}</option>
+      {{range .StatusOptions}}
+      <option value="{{.}}" {{if eq (index $.Filters "status") .}}selected{{end}}>{{.}}</option>
+      {{end}}
+    </select>
+    <select name="severity" class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500">
+      <option value="" {{if eq (index .Filters "severity") ""}}selected{{end}}>{{t "cases.allSeverities"}}</option>
+      {{range .SeverityOptions}}
+      <option value="{{.}}" {{if eq (index $.Filters "severity") .}}selected{{end}}>{{.}}</option>
+      {{end}}
+    </select>
+    <input type="text" name="assignee" value="{{index .Filters "assignee"}}" placeholder="{{t "cases.assigneePlaceholder"}}"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500 w-40">
+    <input type="text" name="tag" value="{{index .Filters "tag"}}" placeholder="{{t "cases.tagPlaceholder"}}"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500 w-36">
+    <input type="text" name="q" value="{{index .Filters "q"}}" placeholder="{{t "cases.searchPlaceholder"}}"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500 w-56">
+    <input type="date" name="from_date" value="{{index .Filters "from_date"}}"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500">
+    <input type="date" name="to_date" value="{{index .Filters "to_date"}}"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500">
+    <button type="submit" class="text-sm bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg transition-colors">{{t "common.filter"}}</button>
+    <a href="/cases" class="text-sm text-gray-500 hover:text-gray-700 dark:hover:text-gray-300 px-3 py-2">{{t "common.clear"}}</a>
+  </form>
+
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm overflow-hidden">
+    <div class="overflow-x-auto">
+      <table class="min-w-full text-sm">
+        <thead class="bg-gray-50 dark:bg-gray-700 text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">
+          <tr>
+            <th class="px-4 py-3 text-left">#</th>
+            <th class="px-4 py-3 text-left">{{t "cases.thTitle"}}</th>
+            <th class="px-4 py-3 text-left">{{t "common.status"}}</th>
+            <th class="px-4 py-3 text-left">{{t "cases.severity"}}</th>
+            <th class="px-4 py-3 text-left">{{t "cases.assignee"}}</th>
+            <th class="px-4 py-3 text-left">{{t "cases.tags"}}</th>
+            <th class="px-4 py-3 text-right">{{t "cases.links"}}</th>
+            <th class="px-4 py-3 text-left">{{t "cases.updated"}}</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-gray-50 dark:divide-gray-700">
+          {{range .Cases}}
+          <tr class="hover:bg-gray-50 dark:hover:bg-gray-700 align-top">
+            <td class="px-4 py-3 font-mono text-xs text-gray-500 dark:text-gray-400">
+              <a href="/cases/{{.ID}}" class="text-blue-600 dark:text-blue-400 hover:underline">#{{.ID}}</a>
+            </td>
+            <td class="px-4 py-3 max-w-md">
+              <a href="/cases/{{.ID}}" class="text-gray-800 dark:text-gray-100 hover:underline">{{.Title}}</a>
+              <div class="text-xs text-gray-400 mt-0.5">{{t "cases.openedBy" .CreatedBy (.CreatedAt.Format "Jan 02 15:04")}}</div>
+            </td>
+            <td class="px-4 py-3">
+              <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium
+                {{if eq .Status "open"}}bg-blue-100 text-blue-800
+                {{else if eq .Status "investigating"}}bg-amber-100 text-amber-800
+                {{else if eq .Status "resolved"}}bg-green-100 text-green-800
+                {{else}}bg-gray-200 text-gray-700{{end}}">{{.Status}}</span>
+            </td>
+            <td class="px-4 py-3">
+              <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium
+                {{if eq .Severity "critical"}}bg-red-100 text-red-800
+                {{else if eq .Severity "high"}}bg-orange-100 text-orange-800
+                {{else if eq .Severity "medium"}}bg-amber-100 text-amber-800
+                {{else}}bg-gray-100 text-gray-600{{end}}">{{.Severity}}</span>
+            </td>
+            <td class="px-4 py-3 text-xs text-gray-600 dark:text-gray-300">{{if .Assignee}}{{.Assignee}}{{else}}<span class="text-gray-400">{{t "cases.unassigned"}}</span>{{end}}</td>
+            <td class="px-4 py-3">
+              <div class="flex flex-wrap gap-1">
+                {{range .Tags}}<span class="px-1.5 py-0.5 rounded bg-gray-100 dark:bg-gray-700 text-xs text-gray-600 dark:text-gray-300">{{.}}</span>{{end}}
+              </div>
+            </td>
+            <td class="px-4 py-3 text-right font-mono text-xs text-gray-500 dark:text-gray-400">{{.LinkCount}}</td>
+            <td class="px-4 py-3 text-xs text-gray-500 dark:text-gray-400 whitespace-nowrap">{{.UpdatedAt.Format "Jan 02 15:04"}}</td>
+          </tr>
+          {{else}}
+          <tr><td colspan="8" class="px-4 py-8 text-center text-gray-400">{{t "cases.none"}}</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{if gt .Pages 1}}
+    <div class="flex items-center justify-between px-4 py-3 border-t border-gray-100 dark:border-gray-700 text-sm">
+      <span class="text-gray-500 dark:text-gray-400">{{t "common.page" .Page .Pages}}</span>
+      <div class="flex gap-2">
+        {{if .PrevURL}}<a href="{{.PrevURL}}" class="px-3 py-1 rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-700">{{t "common.prev"}}</a>{{end}}
+        {{if .NextURL}}<a href="{{.NextURL}}" class="px-3 py-1 rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-700">{{t "common.next"}}</a>{{end}}
+      </div>
+    </div>
+    {{end}}
+  </div>
+</main>
+{{template "scripts" .}}
+</body>
+</html>{{end}}

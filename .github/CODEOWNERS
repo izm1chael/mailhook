@@ -1,0 +1,10 @@
+# Replace or extend this owner when additional maintainers join.
+* @izm1chael
+
+# Security-sensitive areas require explicit maintainer visibility.
+/.github/ @izm1chael
+/app/auth/ @izm1chael
+/app/db/ @izm1chael
+/app/imap/ @izm1chael
+/app/web/ @izm1chael
+/app/Dockerfile* @izm1chael

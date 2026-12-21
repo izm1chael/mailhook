@@ -1,15 +1,15 @@
 {{define "settings.html"}}<!DOCTYPE html>
-<html lang="en">
+<html lang="{{.Lang}}" dir="{{.Dir}}">
 <head>{{template "head" .}}</head>
 <body class="bg-gray-100 text-gray-900 min-h-screen dark:bg-gray-900 dark:text-gray-100">
 {{template "nav" .}}
 <main class="max-w-4xl mx-auto px-4 py-6 space-y-5">
 
-  <h1 class="text-xl font-semibold text-gray-900 dark:text-gray-100">Settings</h1>
+  <h1 class="text-xl font-semibold text-gray-900 dark:text-gray-100">{{t "settings.title"}}</h1>
 
   <!-- 1. Integration Status -->
   <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-5" x-data="integrationStatus">
-    <h2 class="font-semibold text-gray-800 dark:text-gray-200 mb-4">Integration status</h2>
+    <h2 class="font-semibold text-gray-800 dark:text-gray-200 mb-4">{{t "settings.integrationStatus"}}</h2>
     <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3" x-show="loaded" x-cloak>
       <template x-for="card in cards" :key="card.name">
         <div class="rounded-lg border p-3 flex flex-col gap-1"
@@ -23,14 +23,64 @@
         </div>
       </template>
     </div>
-    <p x-show="notLoaded" class="text-sm text-gray-400">Loading...</p>
+    <p x-show="notLoaded" class="text-sm text-gray-400">{{t "common.loading"}}</p>
     <p x-show="loadErr" x-text="loadErr" class="text-sm text-red-500 mt-2" x-cloak></p>
+  </div>
+
+  <!-- 1b. Mailbox connectors -->
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-5" x-data="connectorStatus">
+    <div class="flex items-start justify-between gap-3 mb-1">
+      <div>
+        <h2 class="font-semibold text-gray-800 dark:text-gray-200">{{t "settings.mailboxConnectors"}}</h2>
+        <p class="text-sm text-gray-500 dark:text-gray-400 mt-1">{{t "settings.mailboxConnectorsHelp"}}</p>
+      </div>
+      <button @click="load" :disabled="loading"
+        class="px-3 py-1.5 border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-200 text-xs rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700 disabled:opacity-50">
+        <span x-text="refreshLabel"></span>
+      </button>
+    </div>
+
+    <div x-show="loading && rows.length === 0" class="text-sm text-gray-400 mt-4">{{t "settings.loadingConnectors"}}</div>
+    <div x-show="!loading && rows.length === 0 && !err" class="mt-4 rounded-lg border border-dashed border-gray-300 dark:border-gray-600 p-4 text-sm text-gray-500 dark:text-gray-400" x-cloak>{{t "settings.noConnectors"}}
+    </div>
+    <p x-show="err" x-text="err" class="text-sm text-red-600 dark:text-red-400 mt-3" x-cloak></p>
+
+    <div class="space-y-3 mt-4" x-show="rows.length > 0" x-cloak>
+      <template x-for="row in rows" :key="row.id">
+        <div class="rounded-lg border border-gray-200 dark:border-gray-700 p-4">
+          <div class="flex flex-col sm:flex-row sm:items-start gap-3">
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="w-2.5 h-2.5 rounded-full" :class="statusDot(row)"></span>
+                <span class="font-medium text-gray-900 dark:text-gray-100" x-text="row.name"></span>
+                <span class="text-xs px-2 py-0.5 rounded-full bg-gray-100 dark:bg-gray-700 text-gray-600 dark:text-gray-300" x-text="providerLabel(row.provider)"></span>
+                <span x-show="!row.enabled" class="text-xs px-2 py-0.5 rounded-full bg-gray-100 dark:bg-gray-700 text-gray-500">{{t "common.disabled"}}</span>
+              </div>
+              <div class="text-xs text-gray-500 dark:text-gray-400 mt-1">
+                <span x-text="row.organization || t('js.defaultOrganisation')"></span>
+                <span class="mx-1">·</span>
+                <span x-text="row.mailbox_count + (row.mailbox_count === 1 ? ' mailbox' : ' mailboxes')"></span>
+                <span class="mx-1">·</span>
+                <span x-text="row.mode || 'managed'"></span>
+              </div>
+              <p x-show="row.message" x-text="row.message" class="text-xs text-amber-700 dark:text-amber-300 mt-2 break-words"></p>
+            </div>
+            <div class="text-xs text-gray-500 dark:text-gray-400 sm:text-right space-y-1">
+              <div><span class="font-medium text-gray-700 dark:text-gray-300">{{t "common.status"}}:</span> <span x-text="statusLabel(row)"></span></div>
+              <div><span class="font-medium text-gray-700 dark:text-gray-300">{{t "settings.lastSync"}}:</span> <span x-text="formatTime(row.last_sync_at)"></span></div>
+              <div x-show="row.subscription_expiry"><span class="font-medium text-gray-700 dark:text-gray-300">{{t "settings.webhookExpires"}}:</span> <span x-text="formatTime(row.subscription_expiry)"></span></div>
+              <div x-show="row.throttled_until"><span class="font-medium text-gray-700 dark:text-gray-300">{{t "settings.throttledUntil"}}:</span> <span x-text="formatTime(row.throttled_until)"></span></div>
+            </div>
+          </div>
+        </div>
+      </template>
+    </div>
   </div>
 
   <!-- 2. Scanners -->
   <div class="bg-white rounded-xl shadow-sm p-5" x-data="scannerToggles">
-    <h2 class="font-semibold text-gray-800 mb-1">Scanners</h2>
-    <p class="text-sm text-gray-500 mb-4">Enable or disable individual scanning engines. Disabled scanners return <code class="bg-gray-100 px-1 rounded">skip</code> and do not affect verdicts. Changes take effect immediately.</p>
+    <h2 class="font-semibold text-gray-800 mb-1">{{t "settings.scanners"}}</h2>
+    <p class="text-sm text-gray-500 mb-4">{{t "settings.scannersHelp"}}</p>
     <div class="space-y-3">
       {{range .Scanners}}
       <div class="flex items-center justify-between py-2 border-b border-gray-100 last:border-0">
@@ -54,20 +104,20 @@
 
   <!-- 3. Verdict Thresholds -->
   <div class="bg-white rounded-xl shadow-sm p-5" x-data="thresholds" data-spam="{{.SpamScore}}" data-reject="{{.RejectScore}}">
-    <h2 class="font-semibold text-gray-800 mb-1">Verdict thresholds</h2>
-    <p class="text-sm text-gray-500 mb-4">Rspamd score at which emails are quarantined or deleted. Changes apply immediately and persist across restarts.</p>
+    <h2 class="font-semibold text-gray-800 mb-1">{{t "settings.thresholds"}}</h2>
+    <p class="text-sm text-gray-500 mb-4">{{t "settings.thresholdsHelp"}}</p>
     <div class="grid grid-cols-2 gap-4 mb-4">
       <div>
-        <label class="block text-sm font-medium text-gray-700 mb-1">Spam quarantine score</label>
+        <label class="block text-sm font-medium text-gray-700 mb-1">{{t "settings.spamScore"}}</label>
         <input type="number" step="0.5" min="1" max="30" x-model.number="spam"
           class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
-        <p class="text-xs text-gray-400 mt-1">Scores above this go to quarantine.</p>
+        <p class="text-xs text-gray-400 mt-1">{{t "settings.spamScoreHelp"}}</p>
       </div>
       <div>
-        <label class="block text-sm font-medium text-gray-700 mb-1">Reject score</label>
+        <label class="block text-sm font-medium text-gray-700 mb-1">{{t "settings.rejectScore"}}</label>
         <input type="number" step="0.5" min="1" max="50" x-model.number="reject"
           class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
-        <p class="text-xs text-gray-400 mt-1">Scores above this are deleted.</p>
+        <p class="text-xs text-gray-400 mt-1">{{t "settings.rejectScoreHelp"}}</p>
       </div>
     </div>
     <div class="flex items-center gap-3">
@@ -85,44 +135,44 @@
     data-vt-ok="{{if .VTConfigured}}true{{else}}false{{end}}"
     data-ip-ok="{{if .IPRepConfigured}}true{{else}}false{{end}}"
     data-pt-ok="{{if .PhishTankConfigured}}true{{else}}false{{end}}">
-    <h2 class="font-semibold text-gray-800 mb-1">API keys</h2>
-    <p class="text-sm text-gray-500 mb-4">Stored in the database and applied immediately. Leave a field blank to keep the existing key.</p>
+    <h2 class="font-semibold text-gray-800 mb-1">{{t "settings.apiKeys"}}</h2>
+    <p class="text-sm text-gray-500 mb-4">{{t "settings.apiKeysHelp"}}</p>
     <div class="space-y-4 mb-4">
       <div>
         <label class="block text-sm font-medium text-gray-700 mb-1">
-          VirusTotal API key
+          {{t "settings.vtKey"}}
           <span x-cloak class="ml-2 text-xs font-normal px-1.5 py-0.5 rounded"
             :class="vtStatusClass"
             x-text="vtStatusLabel"></span>
         </label>
-        <input type="password" x-model="vtKey" placeholder="Enter new key to update..."
+        <input type="password" x-model="vtKey" placeholder="{{t "settings.enterNewKey"}}"
           autocomplete="new-password"
           class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
-        <p class="text-xs text-gray-400 mt-1">Attachment hash lookups. Free tier: 4 req/min. Env: MAILHOOK_VT_API_KEY</p>
+        <p class="text-xs text-gray-400 mt-1">{{t "settings.vtKeyHelp"}} MAILHOOK_VT_API_KEY</p>
       </div>
       <div>
         <label class="block text-sm font-medium text-gray-700 mb-1">
-          AbuseIPDB API key
+          {{t "settings.abuseIPDBKey"}}
           <span x-cloak class="ml-2 text-xs font-normal px-1.5 py-0.5 rounded"
             :class="ipStatusClass"
             x-text="ipStatusLabel"></span>
         </label>
-        <input type="password" x-model="ipKey" placeholder="Enter new key to update..."
+        <input type="password" x-model="ipKey" placeholder="{{t "settings.enterNewKey"}}"
           autocomplete="new-password"
           class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
-        <p class="text-xs text-gray-400 mt-1">Sender IP reputation scoring. Env: MAILHOOK_ABUSEIPDB_KEY</p>
+        <p class="text-xs text-gray-400 mt-1">{{t "settings.abuseIPDBKeyHelp"}} MAILHOOK_ABUSEIPDB_KEY</p>
       </div>
       <div>
         <label class="block text-sm font-medium text-gray-700 mb-1">
-          PhishTank application key
+          {{t "settings.phishTankKey"}}
           <span x-cloak class="ml-2 text-xs font-normal px-1.5 py-0.5 rounded"
             :class="ptStatusClass"
             x-text="ptStatusLabel"></span>
         </label>
-        <input type="password" x-model="ptKey" placeholder="Enter new key to update..."
+        <input type="password" x-model="ptKey" placeholder="{{t "settings.enterNewKey"}}"
           autocomplete="new-password"
           class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
-        <p class="text-xs text-gray-400 mt-1">Phishing URL feed. Without a key the feed is rate-limited. Register at phishtank.com. Env: MAILHOOK_PHISHTANK_KEY</p>
+        <p class="text-xs text-gray-400 mt-1">{{t "settings.phishTankKeyHelp"}} MAILHOOK_PHISHTANK_KEY</p>
       </div>
     </div>
     <div class="flex items-center gap-3">
@@ -138,24 +188,24 @@
   <!-- 5. Notifications -->
   <div class="bg-white rounded-xl shadow-sm p-5" x-data="notifications"
     data-url="{{.NtfyURL}}" data-topic="{{.NtfyTopic}}">
-    <h2 class="font-semibold text-gray-800 mb-1">Push notifications</h2>
-    <p class="text-sm text-gray-500 mb-4">Send alerts via ntfy.sh or a self-hosted ntfy server. Leave URL blank to disable.</p>
+    <h2 class="font-semibold text-gray-800 mb-1">{{t "settings.pushNotifications"}}</h2>
+    <p class="text-sm text-gray-500 mb-4">{{t "settings.pushNotificationsHelp"}}</p>
     <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-4">
       <div>
-        <label class="block text-sm font-medium text-gray-700 mb-1">Server URL</label>
+        <label class="block text-sm font-medium text-gray-700 mb-1">{{t "settings.serverURL"}}</label>
         <input type="url" x-model="url" placeholder="https://ntfy.sh"
           class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
         <p class="text-xs text-gray-400 mt-1">Env: MAILHOOK_NTFY_URL</p>
       </div>
       <div>
-        <label class="block text-sm font-medium text-gray-700 mb-1">Topic</label>
+        <label class="block text-sm font-medium text-gray-700 mb-1">{{t "settings.topic"}}</label>
         <input type="text" x-model="topic" placeholder="mailhook"
           class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
         <p class="text-xs text-gray-400 mt-1">Env: MAILHOOK_NTFY_TOPIC</p>
       </div>
       <div>
-        <label class="block text-sm font-medium text-gray-700 mb-1">Access token</label>
-        <input type="password" x-model="token" placeholder="Leave blank to keep existing..."
+        <label class="block text-sm font-medium text-gray-700 mb-1">{{t "settings.accessToken"}}</label>
+        <input type="password" x-model="token" placeholder="{{t "settings.leaveBlank"}}"
           autocomplete="new-password"
           class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
         <p class="text-xs text-gray-400 mt-1">Env: MAILHOOK_NTFY_TOKEN</p>
@@ -177,19 +227,19 @@
 
   <!-- 5b. Webhook -->
   <div class="bg-white rounded-xl shadow-sm p-5" x-data="webhookSettings">
-    <h2 class="font-semibold text-gray-800 mb-1">Outbound webhook</h2>
-    <p class="text-sm text-gray-500 mb-4">POST a JSON payload to an external URL when a threat matches. Leave URL blank to disable.</p>
+    <h2 class="font-semibold text-gray-800 mb-1">{{t "settings.webhook"}}</h2>
+    <p class="text-sm text-gray-500 mb-4">{{t "settings.webhookHelp"}}</p>
     <div class="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-4">
       <div class="sm:col-span-2">
-        <label class="block text-sm font-medium text-gray-700 mb-1">Webhook URL</label>
+        <label class="block text-sm font-medium text-gray-700 mb-1">{{t "settings.webhookURL"}}</label>
         <input type="url" x-model="url" placeholder="https://example.com/webhook"
           class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
       </div>
       <div>
-        <label class="block text-sm font-medium text-gray-700 mb-1">Verdicts (comma-separated)</label>
+        <label class="block text-sm font-medium text-gray-700 mb-1">{{t "settings.verdicts"}}</label>
         <input type="text" x-model="verdicts" placeholder="MALWARE,PHISH"
           class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
-        <p class="text-xs text-gray-400 mt-1">Blank defaults to MALWARE,PHISH</p>
+        <p class="text-xs text-gray-400 mt-1">{{t "settings.verdictsHelp"}}</p>
       </div>
     </div>
     <div class="flex items-center gap-3">
@@ -202,23 +252,42 @@
     </div>
   </div>
 
-  <!-- 5c. Security / Password -->
+  <!-- 5c. Language -->
+  <div class="bg-white rounded-xl shadow-sm p-5" x-data="languagePref" data-locale="{{.LocalePref}}">
+    <h2 class="font-semibold text-gray-800 mb-1">{{t "settings.language"}}</h2>
+    <p class="text-sm text-gray-500 mb-4">{{t "settings.languageHelp"}}</p>
+    <div class="flex flex-wrap items-center gap-3">
+      <label class="text-sm font-medium text-gray-700" for="locale-select">{{t "settings.interfaceLanguage"}}</label>
+      <select id="locale-select" x-model="locale" class="border border-gray-300 rounded-lg px-3 py-2 text-sm">
+        <option value="">{{t "settings.followBrowser"}}</option>
+        {{range .Locales}}<option value="{{.Code}}">{{.Name}}</option>{{end}}
+      </select>
+      <button @click="save" :disabled="saving"
+        class="px-4 py-2 bg-gray-900 text-white text-sm rounded-lg hover:bg-gray-700 disabled:opacity-50">
+        <span x-text="saveLabel"></span>
+      </button>
+      <span x-show="flash" x-text="flash" class="text-sm text-green-600" x-cloak></span>
+      <span x-show="err" x-text="err" class="text-sm text-red-600" x-cloak></span>
+    </div>
+  </div>
+
+  <!-- 5d. Security / Password -->
   <div class="bg-white rounded-xl shadow-sm p-5" x-data="passwordChange">
-    <h2 class="font-semibold text-gray-800 mb-1">Security</h2>
-    <p class="text-sm text-gray-500 mb-4">Change the admin password. Minimum 12 characters.</p>
+    <h2 class="font-semibold text-gray-800 mb-1">{{t "settings.security"}}</h2>
+    <p class="text-sm text-gray-500 mb-4">{{t "settings.securityHelp"}}</p>
     <div class="space-y-3 max-w-sm mb-4">
       <div>
-        <label class="block text-sm font-medium text-gray-700 mb-1">Current password</label>
+        <label class="block text-sm font-medium text-gray-700 mb-1">{{t "settings.currentPassword"}}</label>
         <input type="password" x-model="current" autocomplete="current-password"
           class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
       </div>
       <div>
-        <label class="block text-sm font-medium text-gray-700 mb-1">New password</label>
+        <label class="block text-sm font-medium text-gray-700 mb-1">{{t "settings.newPassword"}}</label>
         <input type="password" x-model="newPw" autocomplete="new-password"
           class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
       </div>
       <div>
-        <label class="block text-sm font-medium text-gray-700 mb-1">Confirm new password</label>
+        <label class="block text-sm font-medium text-gray-700 mb-1">{{t "settings.confirmPassword"}}</label>
         <input type="password" x-model="confirm" autocomplete="new-password"
           class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
       </div>
@@ -233,16 +302,68 @@
     </div>
   </div>
 
+  <!-- 5d. SSO and passkeys -->
+  <div class="bg-white rounded-xl shadow-sm p-5" x-data="securityAuth">
+    <h2 class="font-semibold text-gray-800 mb-1">{{t "settings.ssoPasskeys"}}</h2>
+    <p class="text-sm text-gray-500 mb-4">{{t "settings.ssoPasskeysHelp"}}</p>
+    <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4">
+      <div class="rounded-lg border border-gray-200 p-3">
+        <div class="flex items-center gap-2">
+          <span class="w-2 h-2 rounded-full" :class="oidcEnabled ? 'bg-green-500' : 'bg-gray-300'"></span>
+          <span class="text-sm font-medium text-gray-800">{{t "settings.ssoOIDC"}}</span>
+        </div>
+        <p class="text-xs text-gray-500 mt-1" x-text="oidcEnabled ? (t('common.enabled') + (issuer ? ' · ' + issuer : '')) : t('common.disabled')"></p>
+      </div>
+      <div class="rounded-lg border border-gray-200 p-3">
+        <div class="flex items-center gap-2">
+          <span class="w-2 h-2 rounded-full" :class="webauthnEnabled ? 'bg-green-500' : 'bg-gray-300'"></span>
+          <span class="text-sm font-medium text-gray-800">{{t "settings.passkeys"}}</span>
+        </div>
+        <p class="text-xs text-gray-500 mt-1" x-text="webauthnEnabled ? t('common.enabled') : t('common.disabled')"></p>
+      </div>
+    </div>
+
+    <template x-if="webauthnEnabled">
+      <div>
+        <h3 class="text-sm font-semibold text-gray-800 mb-2">{{t "settings.registerPasskey"}}</h3>
+        <p class="text-xs text-gray-500 mb-2">{{t "settings.registerPasskeyHelp"}}</p>
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-4">
+          <input type="password" x-model="password" autocomplete="current-password" placeholder="{{t "settings.currentPassword"}}"
+            class="border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
+          <input type="text" x-model="passkeyName" maxlength="100" placeholder="{{t "settings.passkeyName"}}"
+            class="border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
+          <button @click="registerPasskey" :disabled="busy"
+            class="px-4 py-2 bg-gray-900 text-white text-sm rounded-lg hover:bg-gray-700 disabled:opacity-50">
+            <span x-text="busy ? t('js.registering') : t('settings.registerPasskeyButton')"></span>
+          </button>
+        </div>
+        <div class="space-y-1">
+          <template x-for="c in credentials" :key="c.id">
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 border-b border-gray-100 last:border-0 text-sm">
+              <span class="font-medium text-gray-800" x-text="c.name"></span>
+              <span class="text-xs text-gray-400" x-text="t('js.added', fmtDate(c.created_at))"></span>
+              <span class="text-xs text-gray-400" x-text="t('js.lastUsed') + ' ' + (c.last_used_at ? fmtDate(c.last_used_at) : t('js.never'))"></span>
+              <button @click="rename(c)" class="ml-auto text-xs text-gray-500 hover:text-gray-800">{{t "common.rename"}}</button>
+              <button @click="remove(c)" class="text-xs text-red-500 hover:text-red-700">{{t "common.delete"}}</button>
+            </div>
+          </template>
+          <p x-show="credentials.length === 0" class="text-sm text-gray-400">{{t "settings.noPasskeys"}}</p>
+        </div>
+      </div>
+    </template>
+    <p x-show="flash" x-text="flash" class="mt-3 text-sm text-green-600" x-cloak></p>
+    <p x-show="err" x-text="err" class="mt-3 text-sm text-red-600" x-cloak></p>
+  </div>
+
   <!-- 6. IMAP Accounts -->
   <div class="bg-white rounded-xl shadow-sm p-5" x-data="imapAccounts">
     <div class="flex items-center justify-between mb-1">
-      <h2 class="font-semibold text-gray-800">IMAP accounts</h2>
+      <h2 class="font-semibold text-gray-800">{{t "settings.imapAccounts"}}</h2>
       <button @click="openAdd"
-        class="px-3 py-1.5 bg-gray-900 text-white text-xs rounded-lg hover:bg-gray-700">
-        + Add account
+        class="px-3 py-1.5 bg-gray-900 text-white text-xs rounded-lg hover:bg-gray-700">{{t "settings.addAccount"}}
       </button>
     </div>
-    <p class="text-sm text-gray-500 mb-4">Add accounts here or via <code class="bg-gray-100 px-1 rounded">config.yaml</code>. Changes take effect immediately — no restart required.</p>
+    <p class="text-sm text-gray-500 mb-4">{{t "settings.imapAccountsHelp"}}</p>
 
     <!-- Account list -->
     <div class="space-y-2">
@@ -258,14 +379,14 @@
           <span class="text-gray-400 hidden sm:inline" x-text="a.mailboxRoute"></span>
           <div class="ml-auto flex gap-2">
             <button :data-idx="$index" @click="openEditByIdx"
-              class="text-xs px-2 py-1 border border-gray-200 rounded hover:bg-gray-50 text-gray-600">Edit</button>
+              class="text-xs px-2 py-1 border border-gray-200 rounded hover:bg-gray-50 text-gray-600">{{t "common.edit"}}</button>
             <button :data-idx="$index" @click="removeByIdx"
-              class="text-xs px-2 py-1 border border-red-200 rounded hover:bg-red-50 text-red-600">Delete</button>
+              class="text-xs px-2 py-1 border border-red-200 rounded hover:bg-red-50 text-red-600">{{t "common.delete"}}</button>
           </div>
         </div>
       </template>
-      <p x-show="accountsEmpty" class="text-sm text-gray-400">No accounts configured.</p>
-      <p x-show="loading" class="text-sm text-gray-400">Loading...</p>
+      <p x-show="accountsEmpty" class="text-sm text-gray-400">{{t "settings.noAccounts"}}</p>
+      <p x-show="loading" class="text-sm text-gray-400">{{t "common.loading"}}</p>
     </div>
 
     <p x-show="err" x-text="err" class="mt-3 text-sm text-red-600" x-cloak></p>
@@ -276,50 +397,89 @@
         <h3 class="font-semibold text-gray-900" x-text="formTitle"></h3>
         <div class="grid grid-cols-2 gap-3">
           <div class="col-span-2">
-            <label class="block text-xs font-medium text-gray-600 mb-1">Account name <span x-show="noEditName" class="text-gray-400">(unique, no spaces)</span></label>
+            <label class="block text-xs font-medium text-gray-600 mb-1">{{t "settings.accountName"}} <span x-show="noEditName" class="text-gray-400">{{t "settings.accountNameHelp"}}</span></label>
             <input type="text" x-model="form.name" :disabled="hasEditName" placeholder="work"
               class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900 disabled:bg-gray-50">
           </div>
           <div class="col-span-2 sm:col-span-1">
-            <label class="block text-xs font-medium text-gray-600 mb-1">Host</label>
+            <label class="block text-xs font-medium text-gray-600 mb-1">{{t "settings.host"}}</label>
             <input type="text" x-model="form.host" placeholder="imap.example.com"
               class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
           </div>
           <div>
-            <label class="block text-xs font-medium text-gray-600 mb-1">Port</label>
+            <label class="block text-xs font-medium text-gray-600 mb-1">{{t "settings.port"}}</label>
             <input type="number" x-model.number="form.port" placeholder="993"
               class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
           </div>
           <div class="col-span-2">
-            <label class="block text-xs font-medium text-gray-600 mb-1">Username</label>
+            <label class="block text-xs font-medium text-gray-600 mb-1">{{t "common.username"}}</label>
             <input type="text" x-model="form.user" autocomplete="off" placeholder="user@example.com"
               class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
           </div>
-          <div class="col-span-2">
+          <div>
+            <label class="block text-xs font-medium text-gray-600 mb-1">{{t "settings.auth"}}</label>
+            <select x-model="form.auth_mode"
+              class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
+              <option value="password">Password (LOGIN)</option>
+              <option value="xoauth2">OAuth2 (XOAUTH2)</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-gray-600 mb-1">{{t "settings.tlsMode"}}</label>
+            <select x-model="form.tls_mode"
+              @change="if (form.port === 993 || form.port === 143) form.port = form.tls_mode === 'starttls' ? 143 : 993"
+              class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
+              <option value="implicit">{{t "settings.implicitTLS"}}</option>
+              <option value="starttls">STARTTLS</option>
+            </select>
+          </div>
+          <div class="col-span-2" x-show="form.auth_mode !== 'xoauth2'">
             <label class="block text-xs font-medium text-gray-600 mb-1">
-              Password
-              <span x-show="hasEditName" class="text-gray-400">(leave blank to keep current)</span>
+              {{t "login.password"}}
+              <span x-show="hasEditName" class="text-gray-400">{{t "settings.leaveBlankCurrent"}}</span>
             </label>
             <input type="password" x-model="form.pass" autocomplete="new-password" placeholder="••••••••"
               class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
           </div>
+          <div class="col-span-2" x-show="form.auth_mode === 'xoauth2'" x-cloak>
+            <label class="block text-xs font-medium text-gray-600 mb-1">
+              {{t "settings.oauth2Token"}}
+              <span x-show="hasEditName && form.oauth2_access_token_set" class="text-gray-400">{{t "settings.configuredLeaveBlank"}}</span>
+            </label>
+            <input type="password" x-model="form.oauth2_access_token" autocomplete="off" placeholder="••••••••"
+              class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
+          </div>
+          <div class="col-span-2" x-show="form.auth_mode === 'xoauth2'" x-cloak>
+            <label class="block text-xs font-medium text-gray-600 mb-1">
+              {{t "settings.oauth2Command"}}
+              <span class="text-gray-400">{{t "settings.oauth2CommandHelp"}}</span>
+              <span x-show="hasEditName && form.oauth2_token_command_set" class="text-gray-400">{{t "settings.configuredLeaveBlank"}}</span>
+            </label>
+            <input type="text" x-model="form.oauth2_token_command" autocomplete="off" placeholder="vault read -field=token secret/mailhook"
+              class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
+          </div>
+          <div class="col-span-2">
+            <label class="block text-xs font-medium text-gray-600 mb-1">{{t "settings.caFile"}} <span class="text-gray-400">{{t "settings.caFileHelp"}}</span></label>
+            <input type="text" x-model="form.tls_ca_file" placeholder="/etc/mailhook/bridge-ca.pem"
+              class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
+          </div>
           <div>
-            <label class="block text-xs font-medium text-gray-600 mb-1">Mailbox</label>
+            <label class="block text-xs font-medium text-gray-600 mb-1">{{t "settings.mailbox"}}</label>
             <input type="text" x-model="form.mailbox" placeholder="INBOX"
               class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
           </div>
           <div>
-            <label class="block text-xs font-medium text-gray-600 mb-1">Quarantine folder</label>
+            <label class="block text-xs font-medium text-gray-600 mb-1">{{t "settings.quarantineFolder"}}</label>
             <input type="text" x-model="form.quarantine" placeholder="Quarantine"
               class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
           </div>
           <div class="col-span-2">
             <label class="flex items-center gap-2 cursor-pointer select-none">
               <input type="checkbox" x-model="form.tls_skip_verify" class="w-4 h-4 rounded border-gray-300 text-gray-900">
-              <span class="text-xs font-medium text-gray-600">Disable TLS certificate verification</span>
+              <span class="text-xs font-medium text-gray-600">{{t "settings.disableTLSVerify"}}</span>
             </label>
             <p x-show="form.tls_skip_verify" class="mt-1 text-xs text-red-600 font-medium" x-cloak>
-              Warning: disabling TLS verification exposes IMAP credentials to man-in-the-middle attacks. Only enable on trusted private networks.
+              {{t "settings.tlsWarning"}}
             </p>
           </div>
         </div>
@@ -332,7 +492,7 @@
             class="px-4 py-2 border border-gray-300 text-gray-700 text-sm rounded-lg hover:bg-gray-50 disabled:opacity-50">
             <span x-text="testLabel"></span>
           </button>
-          <button @click="cancelForm" class="text-sm text-gray-400 hover:text-gray-700 ml-auto">Cancel</button>
+          <button @click="cancelForm" class="text-sm text-gray-400 hover:text-gray-700 ml-auto">{{t "common.cancel"}}</button>
         </div>
         <p x-show="formFlash" x-text="formFlash" class="text-sm text-green-600" x-cloak></p>
         <p x-show="formErr" x-text="formErr" class="text-sm text-red-600" x-cloak></p>
@@ -343,25 +503,25 @@
   <!-- 7. Scanner Endpoints -->
   <div class="bg-white rounded-xl shadow-sm p-5" x-data="endpoints"
     data-rspamd="{{.RspamdURL}}" data-clamav="{{.ClamAVAddr}}" data-yara-dir="{{.YARARulesDir}}">
-    <h2 class="font-semibold text-gray-800 mb-1">Scanner endpoints</h2>
-    <p class="text-sm text-gray-500 mb-4">Update scanner addresses without restarting. Env vars are the default — UI values override and persist in the database.</p>
+    <h2 class="font-semibold text-gray-800 mb-1">{{t "settings.endpoints"}}</h2>
+    <p class="text-sm text-gray-500 mb-4">{{t "settings.endpointsHelp"}}</p>
     <div class="space-y-4 mb-4">
       <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div class="sm:col-span-2">
-          <label class="block text-sm font-medium text-gray-700 mb-1">Rspamd URL</label>
+          <label class="block text-sm font-medium text-gray-700 mb-1">{{t "settings.rspamdURL"}}</label>
           <input type="text" x-model="rspamd" placeholder="http://rspamd:11333"
             class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-gray-900">
           <p class="text-xs text-gray-400 mt-1">Env: MAILHOOK_RSPAMD_URL</p>
         </div>
         <div>
-          <label class="block text-sm font-medium text-gray-700 mb-1">ClamAV address</label>
+          <label class="block text-sm font-medium text-gray-700 mb-1">{{t "settings.clamavAddr"}}</label>
           <input type="text" x-model="clamav" placeholder="clamav:3310"
             class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-gray-900">
           <p class="text-xs text-gray-400 mt-1">Env: MAILHOOK_CLAMAV_ADDR</p>
         </div>
       </div>
       <div>
-        <label class="block text-sm font-medium text-gray-700 mb-1">YARA rules directory</label>
+        <label class="block text-sm font-medium text-gray-700 mb-1">{{t "settings.yaraDir"}}</label>
         <input type="text" x-model="yaraDir" placeholder="/rules"
           class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-gray-900">
         <p class="text-xs text-gray-400 mt-1">Env: MAILHOOK_YARA_RULES_DIR — changing this reloads rules immediately</p>
@@ -380,14 +540,14 @@
       <span x-show="err" x-text="err" class="text-sm text-red-600" x-cloak></span>
     </div>
     <dl class="mt-4 text-xs text-gray-400 space-y-1">
-      <div class="flex gap-3"><dt class="w-16 flex-shrink-0">Data dir</dt><dd class="font-mono">{{.DataDir}}</dd><dd class="ml-2">MAILHOOK_DATA_DIR (restart to change)</dd></div>
+      <div class="flex gap-3"><dt class="w-16 flex-shrink-0">{{t "settings.dataDir"}}</dt><dd class="font-mono">{{.DataDir}}</dd><dd class="ml-2">{{t "settings.dataDirHelp"}}</dd></div>
     </dl>
   </div>
 
   <!-- 8. Custom Threat Feed -->
   <div class="bg-white rounded-xl shadow-sm p-5" x-data="customFeed">
-    <h2 class="font-semibold text-gray-800 mb-1">Custom threat feed</h2>
-    <p class="text-sm text-gray-500 mb-4">Add domains or URLs to block in addition to the public feeds.</p>
+    <h2 class="font-semibold text-gray-800 mb-1">{{t "settings.customFeed"}}</h2>
+    <p class="text-sm text-gray-500 mb-4">{{t "settings.customFeedHelp"}}</p>
     <div class="flex gap-2 mb-4">
       <input type="text" x-model="entry" placeholder="evil.com or https://evil.com/phish"
         class="flex-1 border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
@@ -405,26 +565,172 @@
         <div class="flex items-center justify-between py-1.5 border-b border-gray-100 last:border-0 text-sm">
           <span class="font-mono text-gray-700 truncate" x-text="e.Entry"></span>
           <span class="text-xs text-gray-400 ml-2" x-text="e.EntryType"></span>
-          <button :data-entry-id="e.ID" @click="removeFromEvent" class="ml-3 text-xs text-red-500 hover:text-red-700">Remove</button>
+          <button :data-entry-id="e.ID" @click="removeFromEvent" class="ml-3 text-xs text-red-500 hover:text-red-700">{{t "common.remove"}}</button>
         </div>
       </template>
-      <p x-show="feedEmpty" class="text-sm text-gray-400">No custom entries.</p>
-      <p x-show="loading" class="text-sm text-gray-400">Loading...</p>
+      <p x-show="feedEmpty" class="text-sm text-gray-400">{{t "settings.noCustomEntries"}}</p>
+      <p x-show="loading" class="text-sm text-gray-400">{{t "common.loading"}}</p>
     </div>
     <p x-show="err" x-text="err" class="mt-2 text-sm text-red-600" x-cloak></p>
   </div>
 
-  <!-- 9. Maintenance -->
-  <div class="bg-white rounded-xl shadow-sm p-5">
-    <h2 class="font-semibold text-gray-800 mb-1">Maintenance</h2>
-    <p class="text-sm text-gray-500 mb-4">Trigger background operations that return immediately.</p>
-    <div x-data="maintenancePanel" class="flex items-center gap-3">
-      <button @click="refresh" :disabled="loading"
-        class="px-4 py-2 border border-gray-300 text-gray-700 text-sm rounded-lg hover:bg-gray-50 disabled:opacity-50">
-        <span x-text="refreshLabel"></span>
+  <!-- 8b. API tokens -->
+  <div class="bg-white rounded-xl shadow-sm p-5" x-data="apiTokens" data-default-role="{{.DefaultTokenRole}}">
+    <h2 class="font-semibold text-gray-800 mb-1">{{t "settings.apiTokens"}}</h2>
+    <p class="text-sm text-gray-500 mb-4">{{t "settings.apiTokensHelp"}}
+      <code class="bg-gray-100 px-1 rounded">Authorization: Bearer &lt;token&gt;</code> or
+      <code class="bg-gray-100 px-1 rounded">X-API-Key: &lt;token&gt;</code>.
+      {{t "settings.tokenOnceHelp"}}</p>
+    <div class="grid grid-cols-1 sm:grid-cols-4 gap-3 mb-4">
+      <div class="sm:col-span-2">
+        <label class="block text-sm font-medium text-gray-700 mb-1">{{t "common.name"}}</label>
+        <input type="text" x-model="name" placeholder="ci-pipeline" maxlength="100"
+          class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
+      </div>
+      <div>
+        <label class="block text-sm font-medium text-gray-700 mb-1">{{t "common.role"}}</label>
+        <select x-model="role"
+          class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
+          {{range .AssignableRoles}}<option value="{{.}}">{{.}}</option>{{end}}
+        </select>
+      </div>
+      <div>
+        <label class="block text-sm font-medium text-gray-700 mb-1">{{t "settings.expiresInDays"}}</label>
+        <input type="number" min="1" max="3650" x-model.number="expiresDays" placeholder="{{t "settings.never"}}"
+          class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
+      </div>
+    </div>
+    <div class="flex items-center gap-3">
+      <button @click="create" :disabled="creating"
+        class="px-4 py-2 bg-gray-900 text-white text-sm rounded-lg hover:bg-gray-700 disabled:opacity-50">
+        <span x-text="createLabel"></span>
       </button>
       <span x-show="flash" x-text="flash" class="text-sm text-green-600" x-cloak></span>
       <span x-show="err" x-text="err" class="text-sm text-red-600" x-cloak></span>
+    </div>
+
+    <div x-show="newToken" x-cloak class="mt-4 rounded-lg border border-amber-300 bg-amber-50 p-3">
+      <p class="text-xs font-medium text-amber-800">{{t "settings.copyToken"}}</p>
+      <div class="flex items-center gap-2 mt-2">
+        <input type="text" readonly :value="newToken"
+          class="flex-1 border border-amber-300 rounded-lg px-3 py-2 text-xs font-mono bg-white">
+        <button @click="copy" class="px-3 py-1.5 border border-amber-300 text-amber-800 text-xs rounded-lg hover:bg-amber-100">{{t "common.copy"}}</button>
+        <button @click="newToken = ''" class="text-xs text-amber-700 hover:text-amber-900">{{t "common.dismiss"}}</button>
+      </div>
+    </div>
+
+    <div class="space-y-1 mt-4">
+      <template x-for="tok in tokens" :key="tok.id">
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 border-b border-gray-100 last:border-0 text-sm">
+          <span class="font-medium text-gray-800" x-text="tok.name"></span>
+          <code class="text-xs bg-gray-100 px-1.5 py-0.5 rounded" x-text="tok.prefix + '…'"></code>
+          <span class="text-xs text-gray-500" x-text="tok.role"></span>
+          <span x-show="tok.username" class="text-xs text-gray-400" x-text="tok.username"></span>
+          <span class="text-xs text-gray-400" x-text="tok.expires_at ? t('js.expires', fmtDate(tok.expires_at)) : t('js.noExpiry')"></span>
+          <span class="text-xs text-gray-400" x-text="t('js.lastUsed') + ' ' + (tok.last_used_at ? fmtDate(tok.last_used_at) : t('js.never'))"></span>
+          <button x-show="!tok.revoked_at" @click="revoke(tok.id)"
+            class="ml-auto text-xs text-red-500 hover:text-red-700">{{t "common.revoke"}}</button>
+          <span x-show="tok.revoked_at" class="ml-auto text-xs text-gray-400">{{t "settings.revoked"}}</span>
+        </div>
+      </template>
+      <p x-show="tokensEmpty" class="text-sm text-gray-400">{{t "settings.noAPITokens"}}</p>
+      <p x-show="loading" class="text-sm text-gray-400">{{t "common.loading"}}</p>
+    </div>
+  </div>
+
+  <!-- 8c. SCIM provisioning -->
+  <div class="bg-white rounded-xl shadow-sm p-5" x-data="scimTokens">
+    <h2 class="font-semibold text-gray-800 mb-1">{{t "settings.scim"}}</h2>
+    <p class="text-sm text-gray-500 mb-4">{{t "settings.scimHelp"}}
+      <code class="bg-gray-100 px-1 rounded">Authorization: Bearer &lt;token&gt;</code> to
+      <code class="bg-gray-100 px-1 rounded">/scim</code>.
+      {{t "settings.tokenOnceHelp"}}</p>
+    <div class="grid grid-cols-1 sm:grid-cols-4 gap-3 mb-4">
+      <div class="sm:col-span-3">
+        <label class="block text-sm font-medium text-gray-700 mb-1">{{t "common.name"}}</label>
+        <input type="text" x-model="name" placeholder="okta-provisioning" maxlength="100"
+          class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
+      </div>
+      <div>
+        <label class="block text-sm font-medium text-gray-700 mb-1">{{t "settings.expiresInDays"}}</label>
+        <input type="number" min="1" max="3650" x-model.number="expiresDays" placeholder="{{t "settings.never"}}"
+          class="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-gray-900">
+      </div>
+    </div>
+    <div class="flex items-center gap-3">
+      <button @click="create" :disabled="creating"
+        class="px-4 py-2 bg-gray-900 text-white text-sm rounded-lg hover:bg-gray-700 disabled:opacity-50">
+        <span x-text="createLabel"></span>
+      </button>
+      <span x-show="flash" x-text="flash" class="text-sm text-green-600" x-cloak></span>
+      <span x-show="err" x-text="err" class="text-sm text-red-600" x-cloak></span>
+    </div>
+
+    <div x-show="newToken" x-cloak class="mt-4 rounded-lg border border-amber-300 bg-amber-50 p-3">
+      <p class="text-xs font-medium text-amber-800">{{t "settings.copyToken"}}</p>
+      <div class="flex items-center gap-2 mt-2">
+        <input type="text" readonly :value="newToken"
+          class="flex-1 border border-amber-300 rounded-lg px-3 py-2 text-xs font-mono bg-white">
+        <button @click="copy" class="px-3 py-1.5 border border-amber-300 text-amber-800 text-xs rounded-lg hover:bg-amber-100">{{t "common.copy"}}</button>
+        <button @click="newToken = ''" class="text-xs text-amber-700 hover:text-amber-900">{{t "common.dismiss"}}</button>
+      </div>
+    </div>
+
+    <div class="space-y-1 mt-4">
+      <template x-for="tok in tokens" :key="tok.id">
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 border-b border-gray-100 last:border-0 text-sm">
+          <span class="font-medium text-gray-800" x-text="tok.name"></span>
+          <code class="text-xs bg-gray-100 px-1.5 py-0.5 rounded" x-text="tok.prefix + '…'"></code>
+          <span class="text-xs text-gray-500" x-text="(tok.scopes || []).join(', ')"></span>
+          <span class="text-xs text-gray-400" x-text="tok.expires_at ? t('js.expires', fmtDate(tok.expires_at)) : t('js.noExpiry')"></span>
+          <span class="text-xs text-gray-400" x-text="t('js.lastUsed') + ' ' + (tok.last_used_at ? fmtDate(tok.last_used_at) : t('js.never'))"></span>
+          <button x-show="!tok.revoked_at" @click="revoke(tok.id)"
+            class="ml-auto text-xs text-red-500 hover:text-red-700">{{t "common.revoke"}}</button>
+          <span x-show="tok.revoked_at" class="ml-auto text-xs text-gray-400">{{t "settings.revoked"}}</span>
+        </div>
+      </template>
+      <p x-show="tokensEmpty" class="text-sm text-gray-400">{{t "settings.noSCIMTokens"}}</p>
+      <p x-show="loading" class="text-sm text-gray-400">{{t "common.loading"}}</p>
+    </div>
+  </div>
+
+  <!-- 9. Maintenance -->
+  <div class="bg-white rounded-xl shadow-sm p-5">
+    <h2 class="font-semibold text-gray-800 mb-1">{{t "settings.maintenance"}}</h2>
+    <p class="text-sm text-gray-500 mb-4">{{t "settings.maintenanceHelp"}}</p>
+    <div x-data="maintenancePanel" data-generation="{{.ConfigGeneration}}" class="space-y-3">
+      <div class="flex items-center gap-3">
+        <button @click="refresh" :disabled="loading"
+          class="px-4 py-2 border border-gray-300 text-gray-700 text-sm rounded-lg hover:bg-gray-50 disabled:opacity-50">
+          <span x-text="refreshLabel"></span>
+        </button>
+        <span x-show="flash" x-text="flash" class="text-sm text-green-600" x-cloak></span>
+        <span x-show="err" x-text="err" class="text-sm text-red-600" x-cloak></span>
+      </div>
+      <div class="flex flex-wrap items-center gap-3">
+        <button @click="reload" :disabled="reloading"
+          class="px-4 py-2 bg-gray-900 text-white text-sm rounded-lg hover:bg-gray-700 disabled:opacity-50">
+          <span x-text="reloadLabel"></span>
+        </button>
+        <span class="text-xs text-gray-500" x-text="statusText"></span>
+      </div>
+      <div x-show="restartRequired.length > 0" x-cloak
+        class="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-800">
+        <p class="font-medium">{{t "settings.reload.restartRequired"}}</p>
+        <ul class="list-disc ml-5 mt-1">
+          <template x-for="key in restartRequired" :key="key"><li x-text="key"></li></template>
+        </ul>
+      </div>
+      <div class="pt-3 border-t border-gray-200 dark:border-gray-700 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <p class="text-sm font-medium text-gray-800 dark:text-gray-200">{{t "backup.title"}}</p>
+          <p class="text-xs text-gray-500 dark:text-gray-400">{{t "backup.help"}}</p>
+        </div>
+        <a href="/backups"
+          class="px-3 py-1.5 border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-200 text-sm rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700">
+          {{t "backup.manage"}}
+        </a>
+      </div>
     </div>
   </div>
 
@@ -444,20 +750,63 @@ Alpine.data('integrationStatus', () => ({
         dotCls: ok ? 'bg-green-500' : 'bg-red-400'
       });
       const cards = [];
-      cards.push(mkCard('Database', c.database?.status==='healthy', c.database?.error || 'healthy'));
-      cards.push(mkCard('Rspamd', c.rspamd?.status==='healthy', c.rspamd?.error ? 'unreachable' : 'healthy'));
-      cards.push(mkCard('ClamAV', c.clamav?.status==='healthy', c.clamav?.error ? 'unreachable' : 'healthy'));
-      cards.push(mkCard('YARA', c.yara?.status==='healthy', (c.yara?.rule_count || 0)+' rules'));
+      cards.push(mkCard('Database', c.database?.status==='healthy', c.database?.error || t('js.healthy')));
+      cards.push(mkCard('Rspamd', c.rspamd?.status==='healthy', c.rspamd?.error ? t('js.unreachable') : t('js.healthy')));
+      cards.push(mkCard('ClamAV', c.clamav?.status==='healthy', c.clamav?.error ? t('js.unreachable') : t('js.healthy')));
+      cards.push(mkCard('YARA', c.yara?.status==='healthy', t('js.rulesCount', c.yara?.rule_count || 0)));
       const feeds = c.feeds?.counts || {};
       for (const [feed, count] of Object.entries(feeds)) {
-        cards.push(mkCard(feed.charAt(0).toUpperCase()+feed.slice(1), count > 0, count.toLocaleString()+' entries'));
+        cards.push(mkCard(feed.charAt(0).toUpperCase()+feed.slice(1), count > 0, t('js.entriesCount', count.toLocaleString())));
       }
       if (Object.keys(feeds).length === 0) {
-        cards.push(mkCard('Feeds', false, 'no data'));
+        cards.push(mkCard('Feeds', false, t('js.noData')));
       }
       this.cards = cards;
       this.loaded = true;
-    }).catch(e => { this.loadErr = 'Failed: '+e.message; this.loaded = true; });
+    }).catch(e => { this.loadErr = t('js.failed') + ' ' + e.message; this.loaded = true; });
+  }
+}))
+
+Alpine.data('connectorStatus', () => ({
+  rows: [], loading: true, err: '',
+  get refreshLabel() { return this.loading ? t('js.refreshing') : t('common.refresh'); },
+  async init() { await this.load(); },
+  async load() {
+    this.loading = true; this.err = '';
+    try {
+      const r = await fetch('/api/connectors', {headers: {'Accept':'application/json'}});
+      if (!r.ok) {
+        let msg = t('js.loadConnectorStatusFailed');
+        try { msg = (await r.json()).error || msg; } catch (_) {}
+        throw new Error(msg);
+      }
+      const data = await r.json();
+      this.rows = Array.isArray(data) ? data : [];
+    } catch (e) {
+      this.err = t('js.connectorStatusUnavailable') + ' ' + e.message;
+    } finally {
+      this.loading = false;
+    }
+  },
+  providerLabel(provider) {
+    const names = {microsoft365: 'Microsoft 365', google: 'Google Workspace', imap: 'IMAP'};
+    return names[provider] || provider || t('js.unknown');
+  },
+  statusLabel(row) {
+    if (!row.enabled) return t('common.disabled');
+    return row.status || t('js.pending');
+  },
+  statusDot(row) {
+    if (!row.enabled || row.status === 'disabled') return 'bg-gray-400';
+    if (row.status === 'active' || row.status === 'healthy') return 'bg-green-500';
+    if (row.status === 'degraded' || row.status === 'throttled') return 'bg-amber-500';
+    return 'bg-blue-400';
+  },
+  formatTime(value) {
+    if (!value) return t('js.never');
+    const d = new Date(value);
+    if (Number.isNaN(d.getTime())) return t('js.unknown');
+    return d.toLocaleString();
   }
 }))
 
@@ -473,7 +822,7 @@ Alpine.data('scannerToggles', () => ({
         body: JSON.stringify({[name]: enabled})
       });
       if (!r.ok) { const d = await r.json(); throw new Error(d.error || r.status); }
-      this.flash = name+' '+(enabled ? 'enabled' : 'disabled');
+      this.flash = t('js.scannerToggled', name, enabled ? t('common.enabled') : t('common.disabled'));
       setTimeout(() => this.flash = '', 3000);
     } catch(e) { this.err = e.message; }
   }
@@ -481,7 +830,7 @@ Alpine.data('scannerToggles', () => ({
 
 Alpine.data('thresholds', () => ({
   spam: 0, reject: 0, saving: false, flash: '', err: '',
-  get saveLabel() { return this.saving ? 'Saving...' : 'Save thresholds'; },
+  get saveLabel() { return this.saving ? t('js.saving') : t('settings.saveThresholds'); },
   init() {
     this.spam = parseFloat(this.$el.dataset.spam);
     this.reject = parseFloat(this.$el.dataset.reject);
@@ -495,7 +844,7 @@ Alpine.data('thresholds', () => ({
         body: JSON.stringify({spam_score: this.spam, reject_score: this.reject})
       });
       if (!r.ok) { const d = await r.json(); throw new Error(d.error || r.status); }
-      this.flash = 'Saved';
+      this.flash = t('js.saved');
       setTimeout(() => this.flash = '', 3000);
     } catch(e) { this.err = e.message; } finally { this.saving = false; }
   }
@@ -504,12 +853,12 @@ Alpine.data('thresholds', () => ({
 Alpine.data('apiKeys', () => ({
   vtKey: '', ipKey: '', ptKey: '', vtOk: false, ipOk: false, ptOk: false, saving: false, flash: '', err: '',
   get vtStatusClass() { return this.vtOk ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-500'; },
-  get vtStatusLabel() { return this.vtOk ? 'configured' : 'not set'; },
+  get vtStatusLabel() { return this.vtOk ? t('js.configured') : t('js.notSet'); },
   get ipStatusClass() { return this.ipOk ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-500'; },
-  get ipStatusLabel() { return this.ipOk ? 'configured' : 'not set'; },
+  get ipStatusLabel() { return this.ipOk ? t('js.configured') : t('js.notSet'); },
   get ptStatusClass() { return this.ptOk ? 'bg-green-100 text-green-700' : 'bg-gray-100 text-gray-500'; },
-  get ptStatusLabel() { return this.ptOk ? 'configured' : 'not set'; },
-  get saveLabel() { return this.saving ? 'Saving...' : 'Save API keys'; },
+  get ptStatusLabel() { return this.ptOk ? t('js.configured') : t('js.notSet'); },
+  get saveLabel() { return this.saving ? t('js.saving') : t('settings.saveAPIKeys'); },
   init() {
     this.vtOk = this.$el.dataset.vtOk === 'true';
     this.ipOk = this.$el.dataset.ipOk === 'true';
@@ -527,7 +876,7 @@ Alpine.data('apiKeys', () => ({
       const d = await r.json();
       this.vtOk = d.vt_configured; this.ipOk = d.ipRep_configured; this.ptOk = d.phishTank_configured;
       this.vtKey = ''; this.ipKey = ''; this.ptKey = '';
-      this.flash = 'Saved';
+      this.flash = t('js.saved');
       setTimeout(() => this.flash = '', 3000);
     } catch(e) { this.err = e.message; } finally { this.saving = false; }
   }
@@ -535,8 +884,8 @@ Alpine.data('apiKeys', () => ({
 
 Alpine.data('notifications', () => ({
   url: '', topic: '', token: '', saving: false, testing: false, flash: '', err: '',
-  get saveLabel() { return this.saving ? 'Saving...' : 'Save notifications'; },
-  get testLabel() { return this.testing ? 'Sending...' : 'Send test'; },
+  get saveLabel() { return this.saving ? t('js.saving') : t('settings.saveNotifications'); },
+  get testLabel() { return this.testing ? t('js.sending') : t('settings.sendTest'); },
   init() {
     this.url = this.$el.dataset.url || '';
     this.topic = this.$el.dataset.topic || '';
@@ -551,7 +900,7 @@ Alpine.data('notifications', () => ({
       });
       if (!r.ok) { const d = await r.json(); throw new Error(d.error || r.status); }
       this.token = '';
-      this.flash = 'Saved';
+      this.flash = t('js.saved');
       setTimeout(() => this.flash = '', 3000);
     } catch(e) { this.err = e.message; } finally { this.saving = false; }
   },
@@ -559,7 +908,7 @@ Alpine.data('notifications', () => ({
     this.testing = true; this.flash = ''; this.err = '';
     try {
       await apiPost('/api/settings/notify-test');
-      this.flash = 'Test sent';
+      this.flash = t('js.testSent');
       setTimeout(() => this.flash = '', 3000);
     } catch(e) { this.err = e.message; } finally { this.testing = false; }
   }
@@ -567,7 +916,7 @@ Alpine.data('notifications', () => ({
 
 Alpine.data('webhookSettings', () => ({
   url: '', verdicts: '', saving: false, flash: '', err: '',
-  get saveLabel() { return this.saving ? 'Saving...' : 'Save webhook'; },
+  get saveLabel() { return this.saving ? t('js.saving') : t('settings.saveWebhook'); },
   async save() {
     this.saving = true; this.flash = ''; this.err = '';
     try {
@@ -577,7 +926,7 @@ Alpine.data('webhookSettings', () => ({
         body: JSON.stringify({url: this.url.trim(), verdicts: this.verdicts.trim()})
       });
       if (!r.ok) { const d = await r.json(); throw new Error(d.error || r.status); }
-      this.flash = 'Saved';
+      this.flash = t('js.saved');
       setTimeout(() => this.flash = '', 3000);
     } catch(e) { this.err = e.message; } finally { this.saving = false; }
   }
@@ -585,7 +934,7 @@ Alpine.data('webhookSettings', () => ({
 
 Alpine.data('passwordChange', () => ({
   current: '', newPw: '', confirm: '', saving: false, flash: '', err: '',
-  get saveLabel() { return this.saving ? 'Saving...' : 'Change password'; },
+  get saveLabel() { return this.saving ? t('js.saving') : t('settings.changePassword'); },
   async save() {
     this.saving = true; this.flash = ''; this.err = '';
     try {
@@ -596,7 +945,7 @@ Alpine.data('passwordChange', () => ({
       });
       if (r.status === 204) {
         this.current = ''; this.newPw = ''; this.confirm = '';
-        this.flash = 'Password changed';
+        this.flash = t('js.passwordChanged');
         setTimeout(() => this.flash = '', 4000);
       } else {
         const text = await r.text();
@@ -608,18 +957,37 @@ Alpine.data('passwordChange', () => ({
   }
 }))
 
+Alpine.data('languagePref', () => ({
+  locale: '', saving: false, flash: '', err: '',
+  get saveLabel() { return this.saving ? t('js.saving') : t('settings.saveLanguage'); },
+  init() { this.locale = this.$el.dataset.locale || ''; },
+  async save() {
+    this.saving = true; this.flash = ''; this.err = '';
+    try {
+      const r = await fetch('/api/settings/locale', {
+        method: 'POST',
+        headers: {'Content-Type':'application/json','X-CSRF-Token':csrf()},
+        body: JSON.stringify({locale: this.locale})
+      });
+      if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.error || r.status); }
+      // The page is rendered server-side, so reload to apply the new locale.
+      window.location.reload();
+    } catch(e) { this.err = e.message; } finally { this.saving = false; }
+  }
+}))
+
 Alpine.data('imapAccounts', () => {
-  const blank = () => ({name:'',host:'',port:993,user:'',pass:'',mailbox:'INBOX',quarantine:'Quarantine',tls_skip_verify:false});
+  const blank = () => ({name:'',host:'',port:993,user:'',pass:'',mailbox:'INBOX',quarantine:'Quarantine',tls_skip_verify:false,tls_mode:'implicit',tls_ca_file:'',auth_mode:'password',oauth2_access_token:'',oauth2_token_command:''});
   return {
     accounts: [], loading: true, err: '',
     showForm: false, editName: '', form: blank(),
     saving: false, testing: false, formErr: '', formFlash: '',
     get accountsEmpty() { return this.accounts.length === 0 && !this.loading; },
-    get formTitle() { return this.editName ? 'Edit account — ' + this.editName : 'Add IMAP account'; },
+    get formTitle() { return this.editName ? t('settings.editAccount', this.editName) : t('settings.addIMAPAccount'); },
     get hasEditName() { return !!this.editName; },
     get noEditName() { return !this.editName; },
-    get saveButtonLabel() { return this.saving ? 'Saving...' : (this.editName ? 'Update' : 'Create'); },
-    get testLabel() { return this.testing ? 'Testing...' : 'Test connection'; },
+    get saveButtonLabel() { return this.saving ? t('js.saving') : (this.editName ? t('common.update') : t('common.create')); },
+    get testLabel() { return this.testing ? t('js.testing') : t('settings.testConnection'); },
     cancelForm() { this.showForm = false; this.formErr = ''; this.formFlash = ''; },
     openEditByIdx(event) { this.openEdit(this.accounts[Number(event.currentTarget.dataset.idx)]); },
     removeByIdx(event) { this.remove(this.accounts[Number(event.currentTarget.dataset.idx)].name); },
@@ -630,13 +998,13 @@ Alpine.data('imapAccounts', () => {
       this.loading = true;
       try {
         const r = await fetch('/api/settings/accounts');
-        if (!r.ok) throw new Error('failed to load');
+        if (!r.ok) throw new Error(t('js.loadFailed'));
         const data = await r.json();
         this.accounts = (data || []).map(a => ({ ...a, hostPort: a.host + ':' + a.port, mailboxRoute: a.mailbox + ' → ' + a.quarantine, statusDot: a.running ? 'bg-green-500' : 'bg-gray-300' }));
       } catch(e) { this.err = e.message; } finally { this.loading = false; }
     },
     openAdd() { this.form = blank(); this.editName = ''; this.formErr = ''; this.formFlash = ''; this.showForm = true; },
-    openEdit(a) { this.form = {...a, pass:''}; this.editName = a.name; this.formErr = ''; this.formFlash = ''; this.showForm = true; },
+    openEdit(a) { this.form = {...a, pass:'', oauth2_access_token:'', oauth2_token_command:''}; this.editName = a.name; this.formErr = ''; this.formFlash = ''; this.showForm = true; },
     async save() {
       this.saving = true; this.formErr = ''; this.formFlash = '';
       try {
@@ -660,7 +1028,7 @@ Alpine.data('imapAccounts', () => {
       } catch(e) { this.formErr = e.message; } finally { this.saving = false; }
     },
     async remove(name) {
-      if (!confirm('Delete account "'+name+'"? Its listener will stop immediately.')) return;
+      if (!confirm(t('js.confirmDeleteAccount', name))) return;
       this.err = '';
       try {
         const r = await fetch('/api/settings/accounts/'+encodeURIComponent(name), {
@@ -677,20 +1045,20 @@ Alpine.data('imapAccounts', () => {
         const r = await fetch('/api/settings/accounts/test', {
           method: 'POST',
           headers: {'Content-Type':'application/json','X-CSRF-Token':csrf()},
-          body: JSON.stringify({name:this.editName, host:this.form.host, port:this.form.port, user:this.form.user, pass:this.form.pass, tls_skip_verify:this.form.tls_skip_verify})
+          body: JSON.stringify({name:this.editName, host:this.form.host, port:this.form.port, user:this.form.user, pass:this.form.pass, tls_skip_verify:this.form.tls_skip_verify, tls_mode:this.form.tls_mode, tls_ca_file:this.form.tls_ca_file, auth_mode:this.form.auth_mode, oauth2_access_token:this.form.oauth2_access_token, oauth2_token_command:this.form.oauth2_token_command})
         });
         if (!r.ok) { const d = await r.json(); throw new Error(d.error || r.status); }
-        this.formFlash = 'Connection successful';
+        this.formFlash = t('js.connectionSuccessful');
         setTimeout(() => this.formFlash = '', 4000);
-      } catch(e) { this.formErr = 'Connection failed: '+e.message; } finally { this.testing = false; }
+      } catch(e) { this.formErr = t('js.connectionFailed') + ' ' + e.message; } finally { this.testing = false; }
     }
   }
 })
 
 Alpine.data('endpoints', () => ({
   rspamd: '', clamav: '', yaraDir: '', saving: false, reloading: false, flash: '', err: '',
-  get saveLabel() { return this.saving ? 'Saving...' : 'Save endpoints'; },
-  get reloadLabel() { return this.reloading ? 'Reloading...' : 'Reload YARA rules'; },
+  get saveLabel() { return this.saving ? t('js.saving') : t('settings.saveEndpoints'); },
+  get reloadLabel() { return this.reloading ? t('js.reloadingShort') : t('settings.reloadYARA'); },
   init() {
     this.rspamd = this.$el.dataset.rspamd || '';
     this.clamav = this.$el.dataset.clamav || '';
@@ -705,7 +1073,7 @@ Alpine.data('endpoints', () => ({
         body: JSON.stringify({rspamd_url:this.rspamd, clamav_addr:this.clamav, yara_rules_dir:this.yaraDir})
       });
       if (!r.ok) { const d = await r.json(); throw new Error(d.error || r.status); }
-      this.flash = 'Saved';
+      this.flash = t('js.saved');
       setTimeout(() => this.flash = '', 3000);
     } catch(e) { this.err = e.message; } finally { this.saving = false; }
   },
@@ -713,7 +1081,7 @@ Alpine.data('endpoints', () => ({
     this.reloading = true; this.flash = ''; this.err = '';
     try {
       await apiPost('/api/settings/yara-reload');
-      this.flash = 'Rules reloaded';
+      this.flash = t('js.rulesReloaded');
       setTimeout(() => this.flash = '', 3000);
     } catch(e) { this.err = e.message; } finally { this.reloading = false; }
   }
@@ -723,12 +1091,12 @@ Alpine.data('customFeed', () => ({
   entries: [], loading: true, err: '',
   entry: '', entryType: 'domain', adding: false,
   get feedEmpty() { return this.entries.length === 0 && !this.loading; },
-  get addLabel() { return this.adding ? 'Adding...' : 'Add'; },
+  get addLabel() { return this.adding ? t('js.adding') : t('common.add'); },
   async init() {
     this.loading = true;
     try {
       const r = await fetch('/api/settings/custom-feed');
-      if (!r.ok) throw new Error('failed to load');
+      if (!r.ok) throw new Error(t('js.loadFailed'));
       this.entries = await r.json() || [];
     } catch(e) { this.err = e.message; } finally { this.loading = false; }
   },
@@ -753,23 +1121,259 @@ Alpine.data('customFeed', () => ({
         method: 'DELETE',
         headers: {'X-CSRF-Token':csrf()}
       });
-      if (!r.ok) throw new Error('delete failed');
+      if (!r.ok) throw new Error(t('js.deleteFailedShort'));
       await this.init();
     } catch(e) { this.err = e.message; }
   },
   removeFromEvent(event) { this.remove(Number(event.currentTarget.dataset.entryId)); },
 }))
 
+Alpine.data('apiTokens', () => ({
+  tokens: [], loading: true, name: '', role: '', expiresDays: null,
+  creating: false, newToken: '', flash: '', err: '',
+  get tokensEmpty() { return this.tokens.length === 0 && !this.loading; },
+  get createLabel() { return this.creating ? t('js.creating') : t('settings.createToken'); },
+  init() {
+    this.role = this.$el.dataset.defaultRole || '';
+    this.load();
+  },
+  async load() {
+    this.loading = true;
+    try {
+      const r = await fetch('/api/settings/tokens', {headers: {'Accept':'application/json'}});
+      if (!r.ok) throw new Error(t('js.loadTokensFailed'));
+      this.tokens = await r.json() || [];
+    } catch(e) { this.err = e.message; } finally { this.loading = false; }
+  },
+  async create() {
+    this.creating = true; this.flash = ''; this.err = '';
+    try {
+      const r = await fetch('/api/settings/tokens', {
+        method: 'POST',
+        headers: {'Content-Type':'application/json','X-CSRF-Token':csrf()},
+        body: JSON.stringify({name: this.name.trim(), role: this.role, expires_in_days: Number(this.expiresDays) || 0})
+      });
+      if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.error || r.status); }
+      const d = await r.json();
+      this.newToken = d.token;
+      this.name = ''; this.expiresDays = null;
+      this.flash = t('js.tokenCreated');
+      setTimeout(() => this.flash = '', 3000);
+      await this.load();
+    } catch(e) { this.err = e.message; } finally { this.creating = false; }
+  },
+  async revoke(id) {
+    if (!confirm(t('js.confirmRevokeToken'))) return;
+    this.err = '';
+    try {
+      const r = await fetch('/api/settings/tokens/' + id, {
+        method: 'DELETE',
+        headers: {'X-CSRF-Token':csrf()}
+      });
+      if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.error || r.status); }
+      await this.load();
+    } catch(e) { this.err = e.message; }
+  },
+  fmtDate(v) {
+    const d = new Date(v);
+    return Number.isNaN(d.getTime()) ? t('js.unknown') : d.toLocaleString();
+  },
+  copy() {
+    if (navigator.clipboard) navigator.clipboard.writeText(this.newToken);
+  }
+}))
+
+Alpine.data('scimTokens', () => ({
+  tokens: [], loading: true, name: '', expiresDays: null,
+  creating: false, newToken: '', flash: '', err: '',
+  get tokensEmpty() { return this.tokens.length === 0 && !this.loading; },
+  get createLabel() { return this.creating ? t('js.creating') : t('settings.createSCIMToken'); },
+  init() { this.load(); },
+  async load() {
+    this.loading = true;
+    try {
+      const r = await fetch('/api/settings/scim-tokens', {headers: {'Accept':'application/json'}});
+      if (!r.ok) throw new Error(t('js.loadSCIMTokensFailed'));
+      this.tokens = await r.json() || [];
+    } catch(e) { this.err = e.message; } finally { this.loading = false; }
+  },
+  async create() {
+    this.creating = true; this.flash = ''; this.err = '';
+    try {
+      const r = await fetch('/api/settings/scim-tokens', {
+        method: 'POST',
+        headers: {'Content-Type':'application/json','X-CSRF-Token':csrf()},
+        body: JSON.stringify({name: this.name.trim(), expires_in_days: Number(this.expiresDays) || 0})
+      });
+      if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.error || r.status); }
+      const d = await r.json();
+      this.newToken = d.token;
+      this.name = ''; this.expiresDays = null;
+      this.flash = t('js.scimTokenCreated');
+      setTimeout(() => this.flash = '', 3000);
+      await this.load();
+    } catch(e) { this.err = e.message; } finally { this.creating = false; }
+  },
+  async revoke(id) {
+    if (!confirm(t('js.confirmRevokeSCIMToken'))) return;
+    this.err = '';
+    try {
+      const r = await fetch('/api/settings/scim-tokens/' + id, {
+        method: 'DELETE',
+        headers: {'X-CSRF-Token':csrf()}
+      });
+      if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.error || r.status); }
+      await this.load();
+    } catch(e) { this.err = e.message; }
+  },
+  fmtDate(v) {
+    const d = new Date(v);
+    return Number.isNaN(d.getTime()) ? t('js.unknown') : d.toLocaleString();
+  },
+  copy() {
+    if (navigator.clipboard) navigator.clipboard.writeText(this.newToken);
+  }
+}))
+
 Alpine.data('maintenancePanel', () => ({
   loading: false, flash: '', err: '',
-  get refreshLabel() { return this.loading ? 'Triggering...' : 'Refresh threat feeds'; },
+  reloading: false, generation: 0, applied: [], restartRequired: [],
+  init() {
+    this.generation = Number(this.$el.dataset.generation) || 0;
+    this.loadStatus();
+  },
+  get refreshLabel() { return this.loading ? t('js.triggering') : t('settings.refreshFeeds'); },
+  get reloadLabel() { return this.reloading ? t('js.reloading') : t('settings.reload.button'); },
+  get statusText() { return t('settings.reload.generation', String(this.generation)); },
+  async loadStatus() {
+    try {
+      const r = await fetch('/api/settings/config-status', {headers: {'Accept':'application/json'}});
+      if (!r.ok) return;
+      const d = await r.json();
+      this.generation = d.generation || 0;
+      this.applied = d.applied || [];
+      this.restartRequired = d.restart_required || [];
+    } catch (_) { /* status is advisory */ }
+  },
+  async reload() {
+    this.reloading = true; this.flash = ''; this.err = '';
+    try {
+      const r = await fetch('/api/settings/reload', {
+        method: 'POST', headers: {'X-CSRF-Token':csrf()}
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || t('js.reloadFailed'));
+      this.generation = d.generation || this.generation;
+      this.applied = d.applied || [];
+      this.restartRequired = d.restart_required || [];
+      this.flash = t('settings.reload.applied', String(this.applied.length));
+      setTimeout(() => this.flash = '', 3000);
+    } catch(e) { this.err = e.message; } finally { this.reloading = false; }
+  },
   async refresh() {
     this.loading = true; this.flash = ''; this.err = '';
     try {
       await apiPost('/api/settings/feeds-refresh');
-      this.flash = 'Triggered';
+      this.flash = t('js.triggered');
       setTimeout(() => this.flash = '', 3000);
     } catch(e) { this.err = e.message; } finally { this.loading = false; }
+  }
+}))
+
+Alpine.data('securityAuth', () => ({
+  loaded: false, oidcEnabled: false, webauthnEnabled: false, issuer: '',
+  credentials: [], password: '', passkeyName: '', busy: false, flash: '', err: '',
+  init() { this.load(); },
+  async load() {
+    try {
+      const r = await fetch('/api/settings/security', {headers: {'Accept':'application/json'}});
+      if (!r.ok) throw new Error(t('js.loadSecurityFailed'));
+      const d = await r.json();
+      this.oidcEnabled = !!d.oidc_enabled;
+      this.webauthnEnabled = !!d.webauthn_enabled;
+      this.issuer = d.oidc_issuer || '';
+      this.credentials = d.credentials || [];
+      this.loaded = true;
+    } catch(e) { this.err = e.message; }
+  },
+  b64ToBuf(value) {
+    let padded = value.replace(/-/g, '+').replace(/_/g, '/');
+    while (padded.length % 4) padded += '=';
+    const raw = window.atob(padded);
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    return bytes.buffer;
+  },
+  bufToB64(buffer) {
+    const bytes = new Uint8Array(buffer);
+    let raw = '';
+    for (let i = 0; i < bytes.length; i++) raw += String.fromCharCode(bytes[i]);
+    return window.btoa(raw).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  },
+  decodeOptions(options) {
+    options.challenge = this.b64ToBuf(options.challenge);
+    if (options.user && options.user.id) options.user.id = this.b64ToBuf(options.user.id);
+    (options.excludeCredentials || []).forEach(c => { c.id = this.b64ToBuf(c.id); });
+    (options.allowCredentials || []).forEach(c => { c.id = this.b64ToBuf(c.id); });
+    return options;
+  },
+  credentialJSON(credential) {
+    const r = credential.response;
+    const out = {id: credential.id, rawId: this.bufToB64(credential.rawId), type: credential.type,
+      response: {clientDataJSON: this.bufToB64(r.clientDataJSON),
+        attestationObject: this.bufToB64(r.attestationObject),
+        transports: r.getTransports ? r.getTransports() : []}};
+    return out;
+  },
+  async registerPasskey() {
+    this.flash = ''; this.err = ''; this.busy = true;
+    try {
+      const begin = await fetch('/api/settings/webauthn/register/begin', {
+        method: 'POST', headers: {'Content-Type':'application/json','X-CSRF-Token':csrf()},
+        body: JSON.stringify({password: this.password})
+      });
+      if (!begin.ok) { const d = await begin.json().catch(() => ({})); throw new Error(d.error || t('js.registrationFailed')); }
+      const opts = await begin.json();
+      const credential = await navigator.credentials.create({publicKey: this.decodeOptions(opts.publicKey)});
+      const payload = this.credentialJSON(credential);
+      payload.ceremony_id = opts.ceremony_id;
+      payload.name = this.passkeyName;
+      const finish = await fetch('/api/settings/webauthn/register/finish', {
+        method: 'POST', headers: {'Content-Type':'application/json','X-CSRF-Token':csrf()},
+        body: JSON.stringify(payload)
+      });
+      if (!finish.ok) { const d = await finish.json().catch(() => ({})); throw new Error(d.error || t('js.registrationFailed')); }
+      this.password = ''; this.passkeyName = ''; this.flash = t('js.passkeyRegistered');
+      await this.load();
+    } catch(e) { this.err = e.message; } finally { this.busy = false; }
+  },
+  async rename(c) {
+    const name = window.prompt(t('js.newPasskeyName'), c.name);
+    if (!name) return;
+    this.flash = ''; this.err = '';
+    try {
+      const r = await fetch('/api/settings/webauthn/credentials/' + c.id + '/rename', {
+        method: 'POST', headers: {'Content-Type':'application/json','X-CSRF-Token':csrf()},
+        body: JSON.stringify({name})
+      });
+      if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.error || t('js.renameFailed')); }
+      await this.load();
+    } catch(e) { this.err = e.message; }
+  },
+  async remove(c) {
+    if (!window.confirm(t('js.confirmDeletePasskey', c.name))) return;
+    this.flash = ''; this.err = '';
+    try {
+      const r = await fetch('/api/settings/webauthn/credentials/' + c.id, {
+        method: 'DELETE', headers: {'X-CSRF-Token':csrf()}
+      });
+      if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error(d.error || t('js.deleteFailedShort')); }
+      await this.load();
+    } catch(e) { this.err = e.message; }
+  },
+  fmtDate(v) {
+    const d = new Date(v);
+    return Number.isNaN(d.getTime()) ? t('js.unknown') : d.toLocaleString();
   }
 }))
 })

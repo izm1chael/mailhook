@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Report to MailHook</title>
+  <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+  <style>
+    :root { color-scheme: light dark; }
+    body { font-family: -apple-system, "Segoe UI", sans-serif; margin: 0; padding: 16px; font-size: 14px; }
+    h1 { font-size: 16px; margin: 0 0 4px; }
+    p.sub { margin: 0 0 14px; color: #6b7280; font-size: 12px; }
+    label { display: block; margin: 10px 0 4px; font-weight: 600; font-size: 12px; }
+    input, textarea { width: 100%; box-sizing: border-box; padding: 7px 9px; border: 1px solid #d1d5db;
+      border-radius: 6px; font: inherit; background: transparent; }
+    textarea { resize: vertical; min-height: 64px; }
+    button { margin-top: 14px; width: 100%; padding: 9px; border: 0; border-radius: 6px;
+      background: #2563eb; color: #fff; font-weight: 600; cursor: pointer; }
+    button:disabled { opacity: .5; cursor: default; }
+    #status { margin-top: 12px; font-size: 12px; white-space: pre-wrap; }
+    #status.ok { color: #047857; }
+    #status.err { color: #b91c1c; }
+    details { margin-top: 18px; font-size: 12px; color: #6b7280; }
+    code { font-family: ui-monospace, monospace; }
+  </style>
+</head>
+<body>
+  <h1>Report to MailHook</h1>
+  <p class="sub">The selected message's Message-ID is sent to your MailHook instance for triage.</p>
+
+  <label for="server">MailHook URL</label>
+  <input id="server" type="url" placeholder="https://mailhook.example.com" autocomplete="off">
+
+  <label for="token">API token</label>
+  <input id="token" type="password" placeholder="mh_…" autocomplete="off">
+  <p class="sub" style="margin-top:4px">Create one under Settings → API tokens. It is stored once in your Office roaming settings.</p>
+
+  <label for="note">Note (optional)</label>
+  <textarea id="note" maxlength="8192" placeholder="Why are you reporting this message?"></textarea>
+
+  <button id="send" type="button">Report message</button>
+  <div id="status" role="status"></div>
+
+  <details>
+    <summary>What gets sent?</summary>
+    <p>The Message-ID, your email address and display name, and the note. Message content stays on your mail server.</p>
+  </details>
+
+  <script src="taskpane.js"></script>
+</body>
+</html>

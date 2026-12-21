@@ -1,0 +1,33 @@
+{{/*
+Non-secret configuration only. Credentials live in the Secret referenced by
+.Values.existingSecret and are injected with envFrom in the Deployment.
+*/}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mailhook.fullname" . }}-config
+  labels:
+    {{- include "mailhook.labels" . | nindent 4 }}
+data:
+  {{- range $key, $value := .Values.config }}
+  {{- /* MAILHOOK_DB_PATH only applies to SQLite; the driver is set in the Deployment. */}}
+  {{- if not (and (eq $key "MAILHOOK_DB_PATH") (eq $.Values.database.driver "postgres")) }}
+  {{ $key }}: {{ $value | toString | quote }}
+  {{- end }}
+  {{- end }}
+---
+{{- if .Values.rules.files }}
+# Flat YARA rule files. ConfigMap keys cannot contain "/", so nested rule
+# directories must be shipped via a PVC instead (rules.existingClaim).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mailhook.fullname" . }}-rules
+  labels:
+    {{- include "mailhook.labels" . | nindent 4 }}
+data:
+  {{- range $name, $content := .Values.rules.files }}
+  {{ $name }}: |
+    {{- $content | nindent 4 }}
+  {{- end }}
+{{- end }}

@@ -1,0 +1,8 @@
+{
+  "schema": "mailhook.ai.eval/v1",
+  "model_checksums": {},
+  "corpus_digest": "50d84d916924c395f719976123950c8117c383d343322ae833f90395676146f0",
+  "samples_file": "scanners/testdata/ai_eval_samples.csv",
+  "note": "Placeholder: no ONNX models are committed, so this golden has no model entries. Regenerate on a machine with the models: go run -tags ai ./cmd/modeleval -model url -json > scanners/testdata/ai_golden_url.json",
+  "models": []
+}

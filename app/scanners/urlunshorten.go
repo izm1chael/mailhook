@@ -23,16 +23,16 @@ import (
 // applies SSRF protection, then scans the resolved final URL against threat feeds.
 // It runs after urlcheck so it only processes URLs that required redirect resolution.
 type URLUnshorten struct {
-	mu            sync.RWMutex
-	enabled       bool
-	feeds         feedManager
-	client        *http.Client
-	limiter        *rate.Limiter
-	maxHops       int
-	perURLTO      time.Duration
-	log           *slog.Logger
+	mu       sync.RWMutex
+	enabled  bool
+	feeds    feedManager
+	client   *http.Client
+	limiter  *rate.Limiter
+	maxHops  int
+	perURLTO time.Duration
+	log      *slog.Logger
 	// ssrfBlocked is the SSRF guard hook. It is swappable for testing.
-	ssrfBlocked   func(hostname string) bool
+	ssrfBlocked func(hostname string) bool
 }
 
 // newSSRFSafeHTTPClient returns an HTTP client whose DialContext resolves each
@@ -53,7 +53,7 @@ func newSSRFSafeHTTPClient(timeout time.Duration) *http.Client {
 				if err != nil {
 					return nil, fmt.Errorf("ssrf: invalid addr %q: %w", addr, err)
 				}
-				ips, err := net.LookupHost(host)
+				ips, err := net.LookupHost(host) // #nosec G704 -- host is resolved once here and the connection is pinned to the validated public IP
 				if err != nil || len(ips) == 0 {
 					return nil, fmt.Errorf("ssrf: cannot resolve %q: %w", host, err)
 				}
@@ -184,8 +184,8 @@ func (u *URLUnshorten) Scan(ctx context.Context, email *pipeline.Email) pipeline
 // addresses to prevent SSRF. Only HEAD requests are made; response bodies
 // are never read.
 //
-// IPv6 destinations are treated as non-public (blocked) because util.IsPublicIP
-// only validates IPv4. This is the safe default.
+// IPv4 and IPv6 are accepted only when they are globally routable unicast
+// addresses outside the explicitly blocked IANA special-use ranges.
 func (u *URLUnshorten) followRedirects(ctx context.Context, rawURL string) (finalURL string, hops int, blocked bool, err error) {
 	// Guard the initial URL before making any request — the loop below only
 	// guards redirect *targets*, leaving the first hop unprotected otherwise.
@@ -250,7 +250,7 @@ func (u *URLUnshorten) followRedirects(ctx context.Context, rawURL string) (fina
 // isSSRFTarget resolves hostname to IPs and returns true if any resolved IP
 // is not publicly routable (private, loopback, link-local, etc.).
 func (u *URLUnshorten) isSSRFTarget(hostname string) bool {
-	ips, err := net.LookupHost(hostname)
+	ips, err := net.LookupHost(hostname) // #nosec G704 -- this lookup is the SSRF guard: every resolved IP is rejected unless public
 	if err != nil {
 		// Resolution failure: treat as blocked to be safe.
 		return true

@@ -17,7 +17,6 @@ func SanitiseHTML(raw string) string {
 	return strictPolicy.Sanitize(raw)
 }
 
-
 // ExtractAndSanitizeHTML parses raw EML bytes, extracts the HTML body (falling
 // back to plain text), sanitizes it through bluemonday UGCPolicy, and returns
 // a safe HTML string suitable for embedding in a sandboxed iframe preview.

@@ -33,4 +33,4 @@ app/scanners/models/distilbert-phishing/__pycache__/
 .vscode/
 *.swp
 *.swo
-.claude
+.claude*.test

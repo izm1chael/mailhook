@@ -1,0 +1,200 @@
+{{- if .Values.backup.enabled }}
+{{- $postgres := eq .Values.database.driver "postgres" }}
+{{- if and (not $postgres) (not .Values.persistence.enabled) }}
+{{- fail "backup.enabled requires persistence.enabled for the SQLite snapshot backup (the job mounts the /data PVC). With database.driver=postgres only the backup destination PVC is needed." }}
+{{- end }}
+{{- /*
+SQLite: archive the newest verified SQLite snapshot MailHook produced with
+VACUUM INTO (/data/mailhook-backup-YYYY-MM-DD.db) plus the EML store. The live
+database and its WAL are never copied: copying them from a running process is
+not a consistent backup.
+
+PostgreSQL: pg_dump in custom format to the backup PVC. No /data mount and no
+podAffinity (the dump comes over the network). EMLs and audit anchors on /data
+must be backed up separately, e.g. with a PVC snapshot.
+*/}}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "mailhook.fullname" . }}-backup
+  labels:
+    {{- include "mailhook.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backup
+spec:
+  schedule: {{ .Values.backup.schedule | quote }}
+  suspend: {{ .Values.backup.suspend }}
+  concurrencyPolicy: {{ .Values.backup.concurrencyPolicy }}
+  successfulJobsHistoryLimit: {{ .Values.backup.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.backup.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      backoffLimit: {{ .Values.backup.backoffLimit }}
+      template:
+        metadata:
+          labels:
+            {{- include "mailhook.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: backup
+        spec:
+          restartPolicy: OnFailure
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          {{- if not $postgres }}
+          {{- /*
+          The data PVC is ReadWriteOnce. Co-locating the job with the MailHook
+          pod lets both mount it on the same node. If you use RWX storage (or a
+          ReadWriteOncePod claim, which this cannot work with), drop this.
+          */}}
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchLabels:
+                      {{- include "mailhook.selectorLabels" . | nindent 22 }}
+                  topologyKey: kubernetes.io/hostname
+          {{- end }}
+          containers:
+            - name: backup
+              {{- if $postgres }}
+              image: "{{ .Values.backup.postgresImage.repository }}:{{ .Values.backup.postgresImage.tag }}"
+              imagePullPolicy: {{ .Values.backup.postgresImage.pullPolicy }}
+              {{- else }}
+              image: "{{ .Values.backup.image.repository }}:{{ .Values.backup.image.tag }}"
+              imagePullPolicy: {{ .Values.backup.image.pullPolicy }}
+              {{- end }}
+              command:
+                - /bin/sh
+                - -ec
+              args:
+                {{- if $postgres }}
+                - |
+                  set -eu
+                  ts="$(date -u +%Y%m%dT%H%M%SZ)"
+                  base="/backup/${SUB_PATH}"
+                  dest="${base}/${ts}-postgres"
+                  mkdir -p "$dest"
+
+                  # Prefer a complete DSN from the Secret; otherwise use the
+                  # libpq parts (password comes from PGPASSWORD).
+                  set -- --format=custom --no-owner --no-privileges --file="$dest/mailhook.dump"
+                  if [ -n "${MAILHOOK_POSTGRES_DSN:-}" ]; then
+                    set -- "$@" --dbname="$MAILHOOK_POSTGRES_DSN"
+                  else
+                    set -- "$@" --host="$PGHOST" --port="$PGPORT" --username="$PGUSER" --dbname="$PGDATABASE"
+                  fi
+
+                  echo "dumping PostgreSQL database"
+                  if ! pg_dump "$@"; then
+                    rm -rf "$dest"
+                    echo "ERROR: pg_dump failed" >&2
+                    exit 1
+                  fi
+                  # Custom-format archives start with the PGDMP magic.
+                  if [ ! -s "$dest/mailhook.dump" ] || [ "$(head -c 5 "$dest/mailhook.dump")" != "PGDMP" ]; then
+                    rm -rf "$dest"
+                    echo "ERROR: pg_dump produced an invalid archive" >&2
+                    exit 1
+                  fi
+
+                  # Drop archives older than the retention window.
+                  find "$base" -mindepth 1 -maxdepth 1 -type d -mtime "+${RETENTION_DAYS}" -exec rm -rf {} +
+
+                  echo "backup complete: ${dest}"
+                {{- else }}
+                - |
+                  set -eu
+                  ts="$(date -u +%Y%m%dT%H%M%SZ)"
+                  base="/backup/${SUB_PATH}"
+                  dest="${base}/${ts}"
+                  mkdir -p "$dest"
+
+                  # Newest snapshot written by MailHook's daily maintenance.
+                  db="$(ls -1t /data/mailhook-backup-*.db 2>/dev/null | head -n 1 || true)"
+                  if [ -z "$db" ]; then
+                    echo "ERROR: no /data/mailhook-backup-*.db found; has MailHook completed a maintenance run?" >&2
+                    exit 1
+                  fi
+                  echo "copying consistent database snapshot ${db}"
+                  cp -p "$db" "$dest/"
+
+                  # EMLs are immutable once written, so a plain copy is fine.
+                  if [ -d /data/emls ]; then
+                    cp -a /data/emls "$dest/emls"
+                  fi
+
+                  # Drop archives older than the retention window.
+                  find "$base" -mindepth 1 -maxdepth 1 -type d -mtime "+${RETENTION_DAYS}" -exec rm -rf {} +
+
+                  echo "backup complete: ${dest}"
+                {{- end }}
+              env:
+                - name: SUB_PATH
+                  value: {{ .Values.backup.destination.subPath | quote }}
+                - name: RETENTION_DAYS
+                  value: {{ .Values.backup.retentionDays | quote }}
+                {{- if $postgres }}
+                - name: PGHOST
+                  value: {{ .Values.database.postgres.host | quote }}
+                - name: PGPORT
+                  value: {{ .Values.database.postgres.port | quote }}
+                - name: PGDATABASE
+                  value: {{ .Values.database.postgres.name | quote }}
+                - name: PGUSER
+                  value: {{ .Values.database.postgres.user | quote }}
+                - name: PGSSLMODE
+                  value: {{ .Values.database.postgres.sslmode | quote }}
+                - name: PGCONNECT_TIMEOUT
+                  value: "10"
+                # The job image has a read-only root filesystem; keep any
+                # driver scratch files in /tmp instead of $HOME.
+                - name: HOME
+                  value: /tmp
+                - name: MAILHOOK_POSTGRES_DSN
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "mailhook.postgresSecretName" . }}
+                      key: {{ .Values.database.postgres.dsnKey }}
+                      optional: true
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "mailhook.postgresSecretName" . }}
+                      key: {{ .Values.database.postgres.passwordKey }}
+                      optional: true
+                {{- end }}
+              volumeMounts:
+                {{- if not $postgres }}
+                - name: data
+                  mountPath: /data
+                  readOnly: true
+                {{- end }}
+                - name: backup
+                  mountPath: /backup
+                - name: tmp
+                  mountPath: /tmp
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              resources:
+                {{- toYaml .Values.backup.resources | nindent 16 }}
+          volumes:
+            {{- if not $postgres }}
+            - name: data
+              persistentVolumeClaim:
+                claimName: {{ include "mailhook.dataClaimName" . }}
+                readOnly: true
+            {{- end }}
+            - name: backup
+              persistentVolumeClaim:
+                claimName: {{ include "mailhook.backupClaimName" . }}
+            - name: tmp
+              emptyDir: {}
+{{- end }}

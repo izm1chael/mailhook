@@ -8,18 +8,20 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/pipeline"
 	"github.com/izm1chael/mailhook/scanners"
+	"github.com/izm1chael/mailhook/testdb"
 	"gorm.io/gorm"
 )
 
 func openVTTestDB(t *testing.T) *db.DB {
 	t.Helper()
-	gdb, err := db.Open(filepath.Join(t.TempDir(), "vt_test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(t.TempDir(), "vt_test.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
@@ -106,6 +108,33 @@ func TestVTCacheTTL_NotFoundExpiry(t *testing.T) {
 
 	if !apiCalled {
 		t.Error("expected API call for expired not-found cache entry, but API was not called")
+	}
+}
+
+// TestVTRateLimit_KeepsAccumulatedPositives asserts that a rate-limit denial
+// after an earlier attachment already produced positives returns those
+// positives instead of discarding them with a "skip".
+func TestVTRateLimit_KeepsAccumulatedPositives(t *testing.T) {
+	gdb := openVTTestDB(t)
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	sha1 := strings.Repeat("d", 64)
+	sha2 := strings.Repeat("e", 64)
+	// First lookup is served from cache (consumes the only limiter token),
+	// the second attachment then hits the exhausted limiter.
+	seedVTCache(t, gdb, sha1, 4, 70, time.Now())
+
+	vt := scanners.NewVirusTotal("test-key", gdb, log, 24*time.Hour, 4*time.Hour)
+	email := &pipeline.Email{Attachments: []pipeline.Attachment{
+		{SHA256: sha1, IsDangerous: true, Filename: "one.exe"},
+		{SHA256: sha2, IsDangerous: true, Filename: "two.exe"},
+	}}
+	res := vt.Scan(context.Background(), email)
+	if res.Verdict != "malicious" {
+		t.Fatalf("Verdict = %q, want \"malicious\" (accumulated positives must not be dropped)", res.Verdict)
+	}
+	if res.Score != 4 {
+		t.Errorf("Score = %v, want 4", res.Score)
 	}
 }
 

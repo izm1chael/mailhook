@@ -1,0 +1,53 @@
+# OCR sidecar: Tesseract behind the tiny HTTP server in cmd/ocrsidecar.
+# Build from the app directory:
+#   docker build -f Dockerfile.ocr -t mailhook-ocr .
+# or use the overlay:
+#   docker compose -f docker-compose.yml -f docker-compose.ocr.yml up -d
+#
+# Extra Tesseract language packs are a build arg (Debian package suffixes,
+# comma- or space-separated):
+#   docker compose build --build-arg TESSERACT_LANGS="eng deu osd" ocr
+FROM golang:1.26.3-bookworm@sha256:386d475a660466863d9f8c766fec64d7fdad3edac2c6a05020c09534d71edb4b AS builder
+
+WORKDIR /src
+# The sidecar imports only the standard library, so go.sum is not needed.
+COPY go.mod ./
+COPY cmd/ocrsidecar ./cmd/ocrsidecar
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/ocrsidecar ./cmd/ocrsidecar
+
+# Runtime: Debian slim + Tesseract. Tesseract only reads its traineddata from
+# /usr/share and writes scratch files to $TMPDIR, so the container runs
+# read-only with a tmpfs on /tmp.
+FROM debian:12-slim@sha256:0104b334637a5f19aa9c983a91b54c89887c0984081f2068983107a6f6c21eeb
+
+ARG TESSERACT_LANGS="eng osd"
+
+RUN set -eux; \
+    apt-get update -qq; \
+    apt-get install -y --no-install-recommends tesseract-ocr ca-certificates; \
+    for lang in $(echo "${TESSERACT_LANGS}" | tr ',' ' '); do \
+        case "$lang" in \
+            "") continue ;; \
+            *[!a-zA-Z0-9_+-]*) echo "invalid Tesseract language pack: $lang" >&2; exit 1 ;; \
+        esac; \
+        apt-get install -y --no-install-recommends "tesseract-ocr-${lang}"; \
+    done; \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/*; \
+    groupadd -r -g 10001 ocr; \
+    useradd -r -u 10001 -g ocr --no-create-home --shell /usr/sbin/nologin ocr
+
+COPY --from=builder /out/ocrsidecar /usr/local/bin/ocrsidecar
+
+# Tesseract is single-threaded here on purpose: one screenshot per request.
+ENV TMPDIR=/tmp \
+    OMP_THREAD_LIMIT=1
+
+USER ocr
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+    CMD ["/usr/local/bin/ocrsidecar", "-healthcheck", "-addr", "127.0.0.1:8080"]
+
+ENTRYPOINT ["/usr/local/bin/ocrsidecar"]
+CMD ["-addr", ":8080", "-lang", "eng"]

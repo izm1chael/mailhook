@@ -1,0 +1,47 @@
+# Persistent storage for MailHook.
+#
+# /data contains the SQLite database (plus WAL), the EML archive (unless S3),
+# sandbox artifacts, report EMLs, audit anchors and MailHook's daily VACUUM INTO
+# database snapshots. With SQLite it MUST be ReadWriteOnce and used by exactly
+# one MailHook pod: SQLite is single-writer.
+#
+# With PostgreSQL and more than one replica, switch to ReadWriteMany (or put
+# the EML archive on S3 and accept per-replica /data content) - see docs/HA.md.
+#
+# Set storageClassName to your cluster's class (or "-" for a static PV). 20Gi is
+# a starting point; EML retention dominates the real size.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mailhook-data
+  namespace: mailhook
+  labels:
+    app.kubernetes.io/name: mailhook
+    app.kubernetes.io/component: data
+spec:
+  accessModes:
+    # ReadWriteMany for multi-replica deployments; ReadWriteOnce otherwise.
+    - ReadWriteOnce
+  # storageClassName: standard
+  resources:
+    requests:
+      storage: 20Gi
+---
+# Optional threat-feed cache. Without it the Deployment uses an emptyDir and
+# feeds are re-downloaded after each restart. Uncomment the Deployment volume
+# to use this claim.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mailhook-feeds
+  namespace: mailhook
+  labels:
+    app.kubernetes.io/name: mailhook
+    app.kubernetes.io/component: feeds-cache
+spec:
+  accessModes:
+    - ReadWriteOnce
+  # storageClassName: standard
+  resources:
+    requests:
+      storage: 5Gi

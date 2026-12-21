@@ -1,0 +1,149 @@
+{{define "mail.html"}}<!DOCTYPE html>
+<html lang="{{.Lang}}" dir="{{.Dir}}">
+<head>{{template "head" .}}</head>
+<body class="bg-gray-100 text-gray-900 min-h-screen dark:bg-gray-900 dark:text-gray-100">
+{{template "nav" .}}
+<main class="max-w-7xl mx-auto px-4 py-6">
+
+  <div class="flex items-center justify-between mb-2">
+    <h1 class="text-xl font-semibold text-gray-900 dark:text-gray-100">
+      {{t "mail.title"}}
+      <span class="text-gray-400 font-normal text-base">({{tn "mail.messages" .Total}})</span>
+    </h1>
+  </div>
+  <p class="text-sm text-gray-500 dark:text-gray-400 mb-5">
+    {{t "mail.subtitle"}}
+  </p>
+
+  <!-- Filter bar: every field maps to applyScanFilters -->
+  <form method="GET" class="flex flex-wrap gap-2 mb-4 items-end">
+    <select name="verdict" class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500">
+      <option value="" {{if eq (index .Filters "verdict") ""}}selected{{end}}>{{t "mail.allVerdicts"}}</option>
+      {{range .VerdictOptions}}
+      <option value="{{.}}" {{if eq (index $.Filters "verdict") .}}selected{{end}}>{{.}}</option>
+      {{end}}
+    </select>
+    <select name="status" class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500">
+      <option value="" {{if eq (index .Filters "status") ""}}selected{{end}}>{{t "cases.allStatuses"}}</option>
+      {{range .StatusOptions}}
+      <option value="{{.}}" {{if eq (index $.Filters "status") .}}selected{{end}}>{{.}}</option>
+      {{end}}
+    </select>
+    <select name="source" class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500">
+      <option value="" {{if eq (index .Filters "source") ""}}selected{{end}}>{{t "mail.allSources"}}</option>
+      {{range .SourceOptions}}
+      <option value="{{.}}" {{if eq (index $.Filters "source") .}}selected{{end}}>{{if .}}{{.}}{{else}}{{t "mail.live"}}{{end}}</option>
+      {{end}}
+    </select>
+    <input type="text" name="q" value="{{index .Filters "q"}}" placeholder="{{t "mail.searchPlaceholder"}}"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500 w-64">
+    <label class="flex items-center gap-1 text-sm text-gray-600 dark:text-gray-300 px-1">
+      <input type="checkbox" name="body" value="1" {{if eq (index .Filters "body") "1"}}checked{{end}} class="rounded">
+      {{t "mail.body"}}
+    </label>
+    <input type="text" name="account" value="{{index .Filters "account"}}" placeholder="{{t "mail.accountPlaceholder"}}"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500 w-40">
+    <input type="text" name="from" value="{{index .Filters "from"}}" placeholder="{{t "mail.fromPlaceholder"}}"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500 w-40">
+    <input type="text" name="to" value="{{index .Filters "to"}}" placeholder="{{t "mail.toPlaceholder"}}"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500 w-40">
+    <input type="text" name="subject" value="{{index .Filters "subject"}}" placeholder="{{t "mail.subjectPlaceholder"}}"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500 w-40">
+    <input type="text" name="message_id" value="{{index .Filters "message_id"}}" placeholder="{{t "mail.messageIDPlaceholder"}}"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500 w-48">
+    <input type="date" name="from_date" value="{{index .Filters "from_date"}}"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500">
+    <input type="date" name="to_date" value="{{index .Filters "to_date"}}"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500">
+    <select name="page_size" class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500">
+      {{range .PageSizeOptions}}<option value="{{.}}" {{if eq $.Limit .}}selected{{end}}>{{t "mail.pageSize" .}}</option>{{end}}
+    </select>
+    <button type="submit" class="text-sm bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg transition-colors">{{t "common.filter"}}</button>
+    <a href="/mail" class="text-sm text-gray-500 hover:text-gray-700 dark:hover:text-gray-300 px-3 py-2">{{t "common.clear"}}</a>
+    <a href="/api/export" class="text-sm bg-gray-100 hover:bg-gray-200 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-700 dark:text-gray-300 px-3 py-2 rounded-lg transition-colors ml-auto">{{t "mail.exportCSV"}}</a>
+  </form>
+
+  {{template "saved-search" .}}
+
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm overflow-hidden">
+    <div class="overflow-x-auto">
+      <table class="min-w-full text-sm">
+        <thead class="bg-gray-50 dark:bg-gray-700 text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">
+          <tr>
+            <th class="px-4 py-3 text-left">{{t "common.date"}}</th>
+            <th class="px-4 py-3 text-left">{{t "common.from"}}</th>
+            <th class="px-4 py-3 text-left">{{t "common.to"}}</th>
+            <th class="px-4 py-3 text-left">{{t "common.subject"}}</th>
+            <th class="px-4 py-3 text-left">{{t "audit.messageID"}}</th>
+            <th class="px-4 py-3 text-left">{{t "mail.verdict"}}</th>
+            <th class="px-4 py-3 text-left">{{t "common.status"}}</th>
+            <th class="px-4 py-3 text-left">{{t "mail.account"}}</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-gray-50 dark:divide-gray-700">
+          {{range .Scans}}
+          <tr class="hover:bg-gray-50 dark:hover:bg-gray-700">
+            <td class="px-4 py-3 text-gray-400 dark:text-gray-500 text-xs whitespace-nowrap">
+              {{.CreatedAt.Format "Jan 02 15:04"}}
+              {{if .Source}}<div class="text-[10px] uppercase text-gray-400">{{.Source}}</div>{{end}}
+            </td>
+            <td class="px-4 py-3 font-mono text-xs text-gray-700 dark:text-gray-300 truncate max-w-xs" title="{{.From}}">{{.From}}</td>
+            <td class="px-4 py-3 font-mono text-xs text-gray-700 dark:text-gray-300 truncate max-w-xs" title="{{.To}}">{{.To}}</td>
+            <td class="px-4 py-3 text-gray-700 dark:text-gray-300 truncate max-w-sm">
+              <a href="/?scan={{.ID}}" class="hover:underline">{{if .Subject}}{{.Subject}}{{else}}{{t "mail.noSubject"}}{{end}}</a>
+              {{with .SearchSnippet}}<div class="text-xs text-gray-500 dark:text-gray-400 mt-1">{{call $.Highlight .}}</div>{{end}}
+            </td>
+            <td class="px-4 py-3 font-mono text-xs text-gray-500 dark:text-gray-400 truncate max-w-[14rem]" title="{{.MessageID}}">{{if .MessageID}}{{.MessageID}}{{else}}—{{end}}</td>
+            <td class="px-4 py-3">
+              <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium
+                {{if eq .Verdict "MALWARE"}}bg-red-100 text-red-800
+                {{else if eq .Verdict "PHISH"}}bg-orange-100 text-orange-800
+                {{else if eq .Verdict "SPAM"}}bg-yellow-100 text-yellow-800
+                {{else if eq .Verdict "SUSPICIOUS"}}bg-amber-100 text-amber-800
+                {{else}}bg-green-100 text-green-800{{end}}">
+                {{.Verdict}}
+              </span>
+            </td>
+            <td class="px-4 py-3">
+              <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium
+                {{if eq .Status "QUARANTINED"}}bg-red-100 text-red-700
+                {{else if eq .Status "INBOX"}}bg-green-100 text-green-700
+                {{else if eq .Status "DELETED"}}bg-gray-100 text-gray-600
+                {{else if eq .Status "RELEASED"}}bg-blue-100 text-blue-700
+                {{else if eq .Status "LEARNED_HAM"}}bg-teal-100 text-teal-700
+                {{else if eq .Status "LEARNED_SPAM"}}bg-purple-100 text-purple-700
+                {{else}}bg-gray-100 text-gray-600{{end}}">
+                {{if .Status}}{{.Status}}{{else}}—{{end}}
+              </span>
+            </td>
+            <td class="px-4 py-3 text-xs text-gray-600 dark:text-gray-300">
+              <div class="truncate max-w-[12rem]">{{.AccountName}}</div>
+              <div class="text-[10px] text-gray-400 font-mono truncate max-w-[12rem]">
+                {{if .IMAPMailbox}}{{.IMAPMailbox}} · {{end}}{{if .IMAPUID}}{{t "mail.uid" .IMAPUID}}{{else}}{{.ProviderMessageID}}{{end}}
+              </div>
+            </td>
+          </tr>
+          {{else}}
+          <tr>
+            <td colspan="8" class="px-4 py-10 text-center text-gray-400 text-sm">{{t "mail.none"}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+
+    {{if gt .Pages 1}}
+    <div class="px-5 py-4 border-t border-gray-100 dark:border-gray-700 flex items-center justify-between text-sm">
+      <span class="text-gray-500 dark:text-gray-400">{{t "common.page" .Page .Pages}}</span>
+      <div class="flex gap-2">
+        {{if .PrevURL}}<a href="{{.PrevURL}}" class="px-3 py-1 rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-700">{{t "common.prev"}}</a>{{end}}
+        {{if .NextURL}}<a href="{{.NextURL}}" class="px-3 py-1 rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-700">{{t "common.next"}}</a>{{end}}
+      </div>
+    </div>
+    {{end}}
+  </div>
+
+</main>
+{{template "scripts" .}}
+</body>
+</html>{{end}}

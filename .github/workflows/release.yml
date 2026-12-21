@@ -17,9 +17,9 @@ jobs:
     env:
       CGO_ENABLED: "1"
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: app/go.mod
           cache: true
@@ -31,10 +31,9 @@ jobs:
           sudo apt-get install -y libyara-dev libssl-dev
 
       - name: govulncheck
-        uses: golang/govulncheck-action@b625fbe08f3bccbe446d94fbf87fcc875a4f50ee # v1
-        with:
-          go-version-file: app/go.mod
-          work-dir: app
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.3.0
+          cd app && govulncheck ./...
 
       # Run gosec on the host (matching ci.yml) so it can load the cgo go-yara
       # package, and apply the same exclusions: G104 is noise (redundant with go
@@ -70,9 +69,9 @@ jobs:
             nfpm_arch: arm64
 
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: app/go.mod
           cache: true
@@ -82,10 +81,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y libyara-dev libssl-dev
-          echo 'deb [trusted=yes] https://repo.goreleaser.com/apt/ /' \
-            | sudo tee /etc/apt/sources.list.d/goreleaser.list
-          sudo apt-get update -qq
-          sudo apt-get install -y nfpm
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.43.4
 
       - name: Set version
         id: version
@@ -101,14 +97,14 @@ jobs:
           mkdir -p bin
           cd app
           CGO_ENABLED=1 go build \
-            -tags yara_static \
+            -tags "yara_static sqlite_fts5" \
             -trimpath \
             -ldflags="-s -w -X main.version=${VERSION}" \
             -o "../bin/mailhook" \
             .
 
       - name: Run tests
-        run: cd app && CGO_ENABLED=1 go test ./... -timeout 60s
+        run: cd app && CGO_ENABLED=1 go test -tags sqlite_fts5 ./... -timeout 60s
 
       - name: Package (deb + rpm)
         env:
@@ -132,7 +128,7 @@ jobs:
         run: mv bin/mailhook "bin/mailhook-linux-${GOARCH}"
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: packages-${{ matrix.goarch }}
           path: |
@@ -160,9 +156,9 @@ jobs:
             nfpm_arch: arm64
 
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: app/go.mod
           cache: true
@@ -171,20 +167,17 @@ jobs:
       - name: Install build & packaging dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y libyara-dev libssl-dev python3 python3-pip curl
-          echo 'deb [trusted=yes] https://repo.goreleaser.com/apt/ /' \
-            | sudo tee /etc/apt/sources.list.d/goreleaser.list
-          sudo apt-get update -qq
-          sudo apt-get install -y nfpm
+          sudo apt-get install -y libyara-dev libssl-dev python3 python3-pip curl jq
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.43.4
 
       - name: Install ONNX Runtime
         env:
-          ONNX_VERSION: "1.18.0"
+          ONNX_VERSION: "1.25.0"
           ONNX_ARCH: ${{ matrix.onnx_arch }}
         run: |
-          curl -fsSL \
-            "https://github.com/microsoft/onnxruntime/releases/download/v${ONNX_VERSION}/onnxruntime-linux-${ONNX_ARCH}-${ONNX_VERSION}.tgz" \
-            | sudo tar xz --strip-components=1 -C /usr/local
+          asset="onnxruntime-linux-${ONNX_ARCH}-${ONNX_VERSION}.tgz"
+          scripts/download-github-release-asset.sh microsoft/onnxruntime "v${ONNX_VERSION}" "$asset" "/tmp/$asset"
+          sudo tar xzf "/tmp/$asset" --strip-components=1 -C /usr/local
           sudo ldconfig
 
       - name: Set version
@@ -195,7 +188,7 @@ jobs:
 
       - name: Restore AI models cache
         id: cache-models
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: app/scanners/models
           key: ai-models-bert-v2.4.1-dga-1M-${{ matrix.goarch }}
@@ -223,7 +216,7 @@ jobs:
             CGO_CFLAGS="-I/usr/local/include/onnxruntime" \
             CGO_LDFLAGS="-L/usr/local/lib -lonnxruntime" \
             go build \
-            -tags "yara_static ai" \
+            -tags "yara_static ai sqlite_fts5" \
             -trimpath \
             -ldflags="-s -w -X main.version=${VERSION}" \
             -o "../bin/mailhook-ai" \
@@ -251,7 +244,7 @@ jobs:
         run: mv bin/mailhook-ai "bin/mailhook-ai-linux-${GOARCH}"
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: packages-ai-${{ matrix.goarch }}
           path: |
@@ -266,16 +259,17 @@ jobs:
     name: Docker (multi-arch)
     runs-on: ubuntu-24.04
     permissions:
+      contents: read
       packages: write
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
-      - uses: docker/setup-qemu-action@ce360397dd3f832beb865e1373c09c0e9f86d70a # v4.0.0
+      - uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4.2.0
 
       - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
 
       - name: Log in to GHCR
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -283,7 +277,7 @@ jobs:
 
       - name: Docker metadata
         id: meta
-        uses: docker/metadata-action@80c7e94dd9b9319bd5eb7a0e0fe9291e23a2a2e9 # v6.1.0
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/izm1chael/mailhook
           tags: |
@@ -309,6 +303,8 @@ jobs:
           build-args: VERSION=${{ steps.bv.outputs.VERSION }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          provenance: mode=max
+          sbom: true
 
 
   # ─── All-in-one Docker image ─────────────────────────────────────────────────
@@ -317,16 +313,17 @@ jobs:
     name: Docker all-in-one (multi-arch)
     runs-on: ubuntu-24.04
     permissions:
+      contents: read
       packages: write
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
-      - uses: docker/setup-qemu-action@ce360397dd3f832beb865e1373c09c0e9f86d70a # v4.0.0
+      - uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4.2.0
 
       - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
 
       - name: Log in to GHCR
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -334,7 +331,7 @@ jobs:
 
       - name: Docker metadata
         id: meta
-        uses: docker/metadata-action@80c7e94dd9b9319bd5eb7a0e0fe9291e23a2a2e9 # v6.1.0
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/izm1chael/mailhook
           flavor: |
@@ -362,6 +359,8 @@ jobs:
           build-args: VERSION=${{ steps.bv.outputs.VERSION }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          provenance: mode=max
+          sbom: true
 
   # ─── AI Docker image (multi-arch) ────────────────────────────────────────────
   docker-ai:
@@ -369,16 +368,17 @@ jobs:
     name: Docker AI (multi-arch)
     runs-on: ubuntu-24.04
     permissions:
+      contents: read
       packages: write
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
-      - uses: docker/setup-qemu-action@ce360397dd3f832beb865e1373c09c0e9f86d70a # v4.0.0
+      - uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4.2.0
 
       - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
 
       - name: Log in to GHCR
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -386,7 +386,7 @@ jobs:
 
       - name: Docker metadata
         id: meta
-        uses: docker/metadata-action@80c7e94dd9b9319bd5eb7a0e0fe9291e23a2a2e9 # v6.1.0
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/izm1chael/mailhook
           flavor: |
@@ -404,7 +404,7 @@ jobs:
 
       - name: Restore AI models cache (amd64 — base for QEMU cross-build)
         id: cache-models
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: app/scanners/models
           key: ai-models-distilbert-v2.4.1-amd64
@@ -439,6 +439,8 @@ jobs:
           build-args: VERSION=${{ steps.bv.outputs.VERSION }}
           cache-from: type=gha,scope=ai
           cache-to: type=gha,scope=ai,mode=max
+          provenance: mode=max
+          sbom: true
 
   # ─── All-in-one AI Docker image (multi-arch) ────────────────────────────────
   docker-allinone-ai:
@@ -449,14 +451,14 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
-      - uses: docker/setup-qemu-action@ce360397dd3f832beb865e1373c09c0e9f86d70a # v4.0.0
+      - uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4.2.0
 
       - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
 
       - name: Log in to GHCR
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -464,7 +466,7 @@ jobs:
 
       - name: Docker metadata
         id: meta
-        uses: docker/metadata-action@80c7e94dd9b9319bd5eb7a0e0fe9291e23a2a2e9 # v6.1.0
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/izm1chael/mailhook
           flavor: |
@@ -482,7 +484,7 @@ jobs:
 
       - name: Restore AI models cache (amd64 — base for QEMU cross-build)
         id: cache-models
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: app/scanners/models
           key: ai-models-distilbert-v2.4.1-amd64
@@ -517,6 +519,8 @@ jobs:
           build-args: VERSION=${{ steps.bv.outputs.VERSION }}
           cache-from: type=gha,scope=allinone-ai
           cache-to: type=gha,scope=allinone-ai,mode=max
+          provenance: mode=max
+          sbom: true
 
   # ─── GitHub Release ───────────────────────────────────────────────────────────
   release:
@@ -527,10 +531,16 @@ jobs:
       contents: write
       id-token: write # required for keyless cosign signing via Sigstore OIDC
     steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: app/go.mod
+          cache: true
+          cache-dependency-path: app/go.sum
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
 
       # Only the package artifacts — not the *.dockerbuild build records that
       # docker/build-push-action uploads, which download-artifact@v4 fails to
@@ -550,6 +560,11 @@ jobs:
                -o -name "mailhook-ai-linux-*" \) \
             -exec cp {} release/ \;
           ls -lh release/
+
+      - name: Generate source SBOM
+        run: |
+          go install github.com/anchore/syft/cmd/syft@v1.44.0
+          syft dir:. -o cyclonedx-json=release/mailhook-source.cdx.json
 
       - name: Create checksums
         run: |

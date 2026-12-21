@@ -46,6 +46,38 @@ func TestEncryptSetting(t *testing.T) {
 	}
 }
 
+// TestUpdateWebhookEncryptsURL verifies webhook_url is stored through the same
+// encryption path as ntfy_url/tokens instead of as plaintext.
+func TestUpdateWebhookEncryptsURL(t *testing.T) {
+	gdb := newTestDB(t)
+	setTestEncryptionKey(t)
+	h := &SettingsHandler{gdb: gdb, log: testLogger()}
+
+	const url = "https://hooks.example.com/mailhook"
+	body := `{"url":"` + url + `","verdicts":"PHISH,MALWARE"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/settings/webhook", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	h.UpdateWebhook(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+
+	var setting db.AppSetting
+	if err := gdb.Where("key = ?", "webhook_url").First(&setting).Error; err != nil {
+		t.Fatalf("webhook_url setting: %v", err)
+	}
+	if setting.Value == url || !strings.HasPrefix(setting.Value, "enc:") {
+		t.Fatalf("webhook_url stored as %q, want encrypted envelope", setting.Value)
+	}
+	var es db.EncryptedString
+	if err := es.Scan(setting.Value); err != nil {
+		t.Fatalf("decrypt stored webhook_url: %v", err)
+	}
+	if string(es) != url {
+		t.Errorf("decrypted webhook_url = %q, want %q", es, url)
+	}
+}
+
 // trackingRefresher records whether Refresh was called and captures the context
 // it was called with so we can verify it outlives the HTTP request.
 // It blocks inside Refresh until release is closed so the test can inspect the

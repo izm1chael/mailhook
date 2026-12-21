@@ -12,6 +12,7 @@ import (
 	"github.com/izm1chael/mailhook/config"
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/pipeline"
+	"github.com/izm1chael/mailhook/testdb"
 )
 
 // newTestNRDDB creates a temporary SQLite DB for NRD scanner tests.
@@ -24,7 +25,7 @@ func newTestNRDDB(t *testing.T) (*db.DB, func()) {
 	f.Close()
 	path := f.Name()
 
-	gdb, err := db.Open(path)
+	gdb, err := testdb.OpenPath(t, path)
 	if err != nil {
 		os.Remove(path)
 		t.Fatalf("open db: %v", err)
@@ -395,6 +396,48 @@ func TestNRDCheck_RDAPServerError_5xx_NotCached(t *testing.T) {
 
 	if callCount != 2 {
 		t.Errorf("expected 2 RDAP calls (5xx not cached), got %d", callCount)
+	}
+}
+
+func TestNRDCheck_RateLimit429_NotCached(t *testing.T) {
+	callCount := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callCount++
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	gdb, cleanup := newTestNRDDB(t)
+	defer cleanup()
+	s := newNRDScanner(t, gdb, srv.URL+"/", 14)
+
+	email := &pipeline.Email{From: "user@rate-limited.com"}
+	s.Scan(context.Background(), email)
+	s.Scan(context.Background(), email)
+	if callCount != 2 {
+		t.Errorf("expected 2 RDAP calls (429 must not be negative-cached), got %d", callCount)
+	}
+}
+
+func TestNRDCheck_MalformedJSON_NotCached(t *testing.T) {
+	callCount := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callCount++
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{invalid json!!!`)) // nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter
+	}))
+	defer srv.Close()
+
+	gdb, cleanup := newTestNRDDB(t)
+	defer cleanup()
+	s := newNRDScanner(t, gdb, srv.URL+"/", 14)
+
+	email := &pipeline.Email{From: "user@malformed-cache.com"}
+	s.Scan(context.Background(), email)
+	s.Scan(context.Background(), email)
+	if callCount != 2 {
+		t.Errorf("expected 2 RDAP calls (malformed JSON must not be negative-cached), got %d", callCount)
 	}
 }
 

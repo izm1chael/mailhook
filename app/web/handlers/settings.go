@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 
 	"github.com/izm1chael/mailhook/auth"
@@ -17,7 +16,9 @@ import (
 	"github.com/izm1chael/mailhook/db"
 	imaplib "github.com/izm1chael/mailhook/imap"
 	"github.com/izm1chael/mailhook/notify"
+	"github.com/izm1chael/mailhook/util"
 	"github.com/izm1chael/mailhook/web"
+	"github.com/izm1chael/mailhook/web/i18n"
 )
 
 // FeedRefresher can trigger an immediate feed refresh.
@@ -75,6 +76,13 @@ type SessionInvalidator interface {
 	DeleteAll()
 }
 
+// ConfigReloader reloads the runtime configuration from the environment,
+// YAML file and persisted settings. It is implemented by *config.Reloader.
+type ConfigReloader interface {
+	Reload(reason string) (*config.ReloadResult, error)
+	Status() config.ReloadStatus
+}
+
 // SettingsHandler serves the settings page and settings mutation API.
 type SettingsHandler struct {
 	gdb        *db.DB
@@ -93,6 +101,7 @@ type SettingsHandler struct {
 	registry   *AccountRegistry
 	sessions   SessionInvalidator
 	middleware *auth.Middleware
+	reloader   ConfigReloader
 	log        *slog.Logger
 }
 
@@ -128,6 +137,20 @@ func NewSettingsHandler(
 	}
 }
 
+// SetReloader wires the configuration reloader. Without one, settings
+// mutations still persist to the database but do not take effect until the
+// next process start (used by unit tests that only exercise persistence).
+func (h *SettingsHandler) SetReloader(r ConfigReloader) { h.reloader = r }
+
+// reload applies persisted settings through the single reload path. It
+// returns nil when no reloader is wired.
+func (h *SettingsHandler) reload(reason string) (*config.ReloadResult, error) {
+	if h.reloader == nil {
+		return nil, nil
+	}
+	return h.reloader.Reload(reason)
+}
+
 type scannerState struct {
 	Name    string
 	Enabled bool
@@ -140,26 +163,119 @@ func (h *SettingsHandler) GetSettings(w http.ResponseWriter, r *http.Request) {
 	for _, s := range h.scanners {
 		scannerStates = append(scannerStates, scannerState{Name: s.Name(), Enabled: s.IsEnabled()})
 	}
+	assignableRoles := []string{}
+	defaultTokenRole := ""
+	localePref := ""
+	if sess := auth.SessionFromContext(r); sess != nil {
+		assignableRoles = auth.AssignableRoles(sess.Role)
+		if len(assignableRoles) > 0 {
+			// Least privilege by default: the lowest role the caller may grant.
+			defaultTokenRole = assignableRoles[len(assignableRoles)-1]
+		}
+		var user db.User
+		if err := h.gdb.Select("locale").First(&user, sess.UserID).Error; err == nil {
+			localePref = user.Locale
+		}
+	}
+	hot := h.cfg.Hot()
 	web.Render(w, r, "settings.html", map[string]interface{}{
 		"CSRFToken":           csrfToken,
-		"SpamScore":           h.cfg.SpamScore,
-		"RejectScore":         h.cfg.RejectScore,
-		"NtfyURL":             h.cfg.NtfyURL,
-		"NtfyTopic":           h.cfg.NtfyTopic,
-		"VTConfigured":        h.cfg.VTAPIKey != "",
-		"IPRepConfigured":     h.cfg.AbuseIPDBKey != "",
-		"PhishTankConfigured": h.cfg.PhishTankKey != "",
-		"RspamdURL":           h.cfg.RspamdURL,
-		"ClamAVAddr":          h.cfg.ClamAVAddr,
-		"YARARulesDir":        h.cfg.YARARulesDir,
+		"SpamScore":           hot.SpamScore,
+		"RejectScore":         hot.RejectScore,
+		"NtfyURL":             hot.NtfyURL,
+		"NtfyTopic":           hot.NtfyTopic,
+		"VTConfigured":        hot.VTAPIKey != "",
+		"IPRepConfigured":     hot.AbuseIPDBKey != "",
+		"PhishTankConfigured": hot.PhishTankKey != "",
+		"RspamdURL":           hot.RspamdURL,
+		"ClamAVAddr":          hot.ClamAVAddr,
+		"YARARulesDir":        hot.YARARulesDir,
 		"DataDir":             h.cfg.DataDir,
+		"ConfigGeneration":    h.cfg.Generation(),
+		"ConfigStatus":        h.configStatus(),
 		"Nav":                 "settings",
 		"Scanners":            scannerStates,
+		"AssignableRoles":     assignableRoles,
+		"DefaultTokenRole":    defaultTokenRole,
+		"LocalePref":          localePref,
 	})
 }
 
-// UpdateThresholds handles POST /api/settings/thresholds
-// Updates spam/reject score thresholds in memory for the current process lifetime.
+// configStatus merges the reloader's last outcome with the live generation.
+func (h *SettingsHandler) configStatus() config.ReloadStatus {
+	status := config.ReloadStatus{}
+	if h.reloader != nil {
+		status = h.reloader.Status()
+	}
+	status.Generation = h.cfg.Generation()
+	return status
+}
+
+// ReloadConfig handles POST /api/settings/reload (admin + CSRF). It re-reads
+// the environment, YAML file and persisted settings and applies every hot
+// value; restart-only changes are reported, never applied.
+func (h *SettingsHandler) ReloadConfig(w http.ResponseWriter, r *http.Request) {
+	if h.reloader == nil {
+		respondJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "configuration reload is unavailable"})
+		return
+	}
+	result, err := h.reloader.Reload("settings")
+	if err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]interface{}{
+			"error":      err.Error(),
+			"generation": h.cfg.Generation(),
+		})
+		return
+	}
+	respondJSON(w, http.StatusOK, result)
+}
+
+// GetConfigStatus handles GET /api/settings/config-status (admin).
+func (h *SettingsHandler) GetConfigStatus(w http.ResponseWriter, r *http.Request) {
+	respondJSON(w, http.StatusOK, h.configStatus())
+}
+
+// UpdateLocale handles POST /api/settings/locale. It changes only the
+// signed-in user's own UI language, validates the tag against the compiled
+// catalogs and mirrors the choice into the mailhook_lang cookie.
+func (h *SettingsHandler) UpdateLocale(w http.ResponseWriter, r *http.Request) {
+	sess := auth.SessionFromContext(r)
+	if sess == nil {
+		respondJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		return
+	}
+	var req struct {
+		Locale string `json:"locale"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	locale := strings.TrimSpace(req.Locale)
+	if locale != "" && !i18n.Supported(locale) {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported locale"})
+		return
+	}
+	if err := h.gdb.Model(&db.User{}).Where("id = ?", sess.UserID).Update("locale", locale).Error; err != nil {
+		h.log.Error("save user locale failed", "err", err, "user_id", sess.UserID)
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not save locale"})
+		return
+	}
+	if locale == "" {
+		// Clearing the preference returns the user to Accept-Language
+		// negotiation, so expire the cookie instead of storing an empty value.
+		http.SetCookie(w, &http.Cookie{ // #nosec G124 -- HttpOnly + SameSite=Lax always set; Secure follows the request scheme
+			Name: i18n.CookieName, Value: "", Path: "/", MaxAge: -1,
+			HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: r.TLS != nil,
+		})
+	} else {
+		i18n.SetCookie(w, r, locale)
+	}
+	respondJSON(w, http.StatusOK, map[string]string{"locale": locale})
+}
+
+// UpdateThresholds handles POST /api/settings/thresholds. It persists the
+// verdict thresholds and applies them through the reload pipeline, so the
+// settings handlers never mutate the live config directly.
 func (h *SettingsHandler) UpdateThresholds(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		SpamScore   float64 `json:"spam_score"`
@@ -174,21 +290,32 @@ func (h *SettingsHandler) UpdateThresholds(w http.ResponseWriter, r *http.Reques
 		})
 		return
 	}
-	h.cfg.SetSpamScore(req.SpamScore)
-	h.cfg.SetRejectScore(req.RejectScore)
 
 	actor := actorFromRequest(r)
 	now := time.Now()
-	h.gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
-		tx.Save(&db.AppSetting{Key: "spam_score", Value: fmt.Sprintf("%.4f", req.SpamScore), UpdatedAt: now, UpdatedBy: actor})
-		tx.Save(&db.AppSetting{Key: "reject_score", Value: fmt.Sprintf("%.4f", req.RejectScore), UpdatedAt: now, UpdatedBy: actor})
-		return nil
-	})
+	if err := h.gdb.Write(func(tx *gorm.DB) error {
+		if err := tx.Save(&db.AppSetting{Key: "spam_score", Value: fmt.Sprintf("%.4f", req.SpamScore), UpdatedAt: now, UpdatedBy: actor}).Error; err != nil {
+			return err
+		}
+		return tx.Save(&db.AppSetting{Key: "reject_score", Value: fmt.Sprintf("%.4f", req.RejectScore), UpdatedAt: now, UpdatedBy: actor}).Error
+	}); err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "db write failed"})
+		return
+	}
+	if _, err := h.reload("settings"); err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 
-	h.log.Info("thresholds updated", "spam", req.SpamScore, "reject", req.RejectScore, "by", actor)
+	h.log.Info("thresholds updated",
+		"spam", util.LogSafe(strconv.FormatFloat(req.SpamScore, 'f', -1, 64)),
+		"reject", util.LogSafe(strconv.FormatFloat(req.RejectScore, 'f', -1, 64)),
+		"by", util.LogSafe(actor))
+	hot := h.cfg.Hot()
 	respondJSON(w, http.StatusOK, map[string]interface{}{
-		"spam_score":   h.cfg.GetSpamScore(),
-		"reject_score": h.cfg.GetRejectScore(),
+		"spam_score":   hot.SpamScore,
+		"reject_score": hot.RejectScore,
+		"generation":   h.cfg.Generation(),
 	})
 }
 
@@ -207,7 +334,8 @@ func encryptSetting(plaintext string) string {
 }
 
 // UpdateAPIKeys handles POST /api/settings/api-keys
-// Persists VirusTotal, AbuseIPDB, and PhishTank keys to DB and applies them immediately.
+// Persists VirusTotal, AbuseIPDB, and PhishTank keys to DB and applies them
+// through the reload pipeline.
 func (h *SettingsHandler) UpdateAPIKeys(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		VTAPIKey     string `json:"vt_api_key"`
@@ -231,28 +359,22 @@ func (h *SettingsHandler) UpdateAPIKeys(w http.ResponseWriter, r *http.Request) 
 		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "db write failed"})
 		return
 	}
-	h.cfg.VTAPIKey = req.VTAPIKey
-	h.cfg.AbuseIPDBKey = req.AbuseIPDBKey
-	h.cfg.PhishTankKey = req.PhishTankKey
-	if h.vt != nil {
-		h.vt.SetAPIKey(req.VTAPIKey)
-	}
-	if h.ipRep != nil {
-		h.ipRep.SetAPIKey(req.AbuseIPDBKey)
-	}
-	if h.phishTank != nil {
-		h.phishTank.SetPhishTankKey(req.PhishTankKey)
+	if _, err := h.reload("settings"); err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
 	}
 	h.log.Info("api keys updated", "by", actor)
+	hot := h.cfg.Hot()
 	respondJSON(w, http.StatusOK, map[string]interface{}{
-		"vt_configured":        h.cfg.VTAPIKey != "",
-		"ipRep_configured":     h.cfg.AbuseIPDBKey != "",
-		"phishTank_configured": h.cfg.PhishTankKey != "",
+		"vt_configured":        hot.VTAPIKey != "",
+		"ipRep_configured":     hot.AbuseIPDBKey != "",
+		"phishTank_configured": hot.PhishTankKey != "",
+		"generation":           h.cfg.Generation(),
 	})
 }
 
 // UpdateNotifications handles POST /api/settings/notifications
-// Persists ntfy configuration to DB and applies it immediately (Notifier reads cfg).
+// Persists ntfy configuration to DB and applies it through the reload pipeline.
 func (h *SettingsHandler) UpdateNotifications(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		NtfyURL   string `json:"ntfy_url"`
@@ -276,21 +398,24 @@ func (h *SettingsHandler) UpdateNotifications(w http.ResponseWriter, r *http.Req
 		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "db write failed"})
 		return
 	}
-	h.cfg.NtfyURL = req.NtfyURL
-	h.cfg.NtfyTopic = req.NtfyTopic
-	h.cfg.NtfyToken = req.NtfyToken
+	if _, err := h.reload("settings"); err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	h.log.Info("notifications updated", "by", actor)
+	hot := h.cfg.Hot()
 	respondJSON(w, http.StatusOK, map[string]interface{}{
-		"ntfy_url":   h.cfg.NtfyURL,
-		"ntfy_topic": h.cfg.NtfyTopic,
-		"enabled":    h.cfg.NtfyURL != "",
+		"ntfy_url":   hot.NtfyURL,
+		"ntfy_topic": hot.NtfyTopic,
+		"enabled":    hot.NtfyURL != "",
+		"generation": h.cfg.Generation(),
 	})
 }
 
 // NotifyTest handles POST /api/settings/notify-test
 // Sends a test notification to confirm ntfy is reachable.
 func (h *SettingsHandler) NotifyTest(w http.ResponseWriter, r *http.Request) {
-	if h.notifier == nil || h.cfg.NtfyURL == "" {
+	if h.notifier == nil || h.cfg.Hot().NtfyURL == "" {
 		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "notifications not configured"})
 		return
 	}
@@ -353,7 +478,8 @@ func (h *SettingsHandler) UpdateScanners(w http.ResponseWriter, r *http.Request)
 }
 
 // UpdateEndpoints handles POST /api/settings/endpoints
-// Updates rspamd URL, ClamAV address, and YARA rules directory at runtime.
+// Updates rspamd URL, ClamAV address, and YARA rules directory through the
+// reload pipeline so every reader sees one consistent snapshot.
 func (h *SettingsHandler) UpdateEndpoints(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		RspamdURL    string `json:"rspamd_url"`
@@ -377,31 +503,16 @@ func (h *SettingsHandler) UpdateEndpoints(w http.ResponseWriter, r *http.Request
 		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "db write failed"})
 		return
 	}
-	if req.RspamdURL != "" {
-		h.cfg.RspamdURL = req.RspamdURL
-		if h.rspamd != nil {
-			h.rspamd.SetURL(req.RspamdURL)
-		}
-	}
-	if req.ClamAVAddr != "" {
-		h.cfg.ClamAVAddr = req.ClamAVAddr
-		if h.clamav != nil {
-			h.clamav.SetAddr(req.ClamAVAddr)
-		}
-	}
-	if req.YARARulesDir != "" {
-		h.cfg.YARARulesDir = req.YARARulesDir
-		if h.yara != nil {
-			if err := h.yara.SetRulesDir(req.YARARulesDir); err != nil {
-				h.log.Warn("YARA reload after dir change failed", "err", err)
-			}
-		}
+	if _, err := h.reload("settings"); err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
 	}
 	h.log.Info("endpoints updated", "by", actor)
+	hot := h.cfg.Hot()
 	respondJSON(w, http.StatusOK, map[string]string{
-		"rspamd_url":     h.cfg.RspamdURL,
-		"clamav_addr":    h.cfg.ClamAVAddr,
-		"yara_rules_dir": h.cfg.YARARulesDir,
+		"rspamd_url":     hot.RspamdURL,
+		"clamav_addr":    hot.ClamAVAddr,
+		"yara_rules_dir": hot.YARARulesDir,
 	})
 }
 
@@ -413,7 +524,74 @@ type accountResponse struct {
 	Mailbox       string `json:"mailbox"`
 	Quarantine    string `json:"quarantine"`
 	TLSSkipVerify bool   `json:"tls_skip_verify"`
-	Running       bool   `json:"running"`
+	TLSMode       string `json:"tls_mode"`
+	TLSCAFile     string `json:"tls_ca_file"`
+	AuthMode      string `json:"auth_mode"`
+	// Secrets are never echoed back; the UI only needs to know whether they are set.
+	OAuth2AccessTokenSet  bool `json:"oauth2_access_token_set"`
+	OAuth2TokenCommandSet bool `json:"oauth2_token_command_set"`
+	Running               bool `json:"running"`
+}
+
+func newAccountResponse(a db.Account, running bool) accountResponse {
+	return accountResponse{
+		Name: a.Name, Host: a.Host, Port: a.Port,
+		User: a.User, Mailbox: a.Mailbox, Quarantine: a.Quarantine,
+		TLSSkipVerify: a.TLSSkipVerify,
+		TLSMode:       a.TLSMode, TLSCAFile: a.TLSCAFile, AuthMode: a.AuthMode,
+		OAuth2AccessTokenSet:  a.OAuth2AccessToken != "",
+		OAuth2TokenCommandSet: a.OAuth2TokenCommand != "",
+		Running:               running,
+	}
+}
+
+// accountConfig converts a persisted account row into the runtime IMAP config.
+func accountConfig(a db.Account) config.AccountConfig {
+	return config.AccountConfig{
+		Name: a.Name, Host: a.Host, Port: a.Port,
+		User: a.User, Pass: string(a.Pass),
+		Mailbox: a.Mailbox, Quarantine: a.Quarantine,
+		TLSSkipVerify: a.TLSSkipVerify,
+		TLSMode:       a.TLSMode, TLSCAFile: a.TLSCAFile,
+		Auth:               a.AuthMode,
+		OAuth2AccessToken:  string(a.OAuth2AccessToken),
+		OAuth2TokenCommand: string(a.OAuth2TokenCommand),
+		BackfillDays:       a.BackfillDays,
+	}
+}
+
+func validAccountTLSMode(mode string) bool {
+	return mode == "" || mode == config.TLSModeImplicit || mode == config.TLSModeStartTLS
+}
+
+func validAccountAuthMode(mode string) bool {
+	return mode == "" || mode == config.AuthPassword || mode == config.AuthXOAuth2
+}
+
+func effectiveAccountTLSMode(mode string) string {
+	if mode == "" {
+		return config.TLSModeImplicit
+	}
+	return mode
+}
+
+func effectiveAccountAuthMode(mode string) string {
+	if mode == "" {
+		return config.AuthPassword
+	}
+	return mode
+}
+
+// defaultAccountPort picks the conventional port for the TLS mode when the
+// request does not specify one.
+func defaultAccountPort(mode string, port int) int {
+	if port != 0 {
+		return port
+	}
+	if effectiveAccountTLSMode(mode) == config.TLSModeStartTLS {
+		return 143
+	}
+	return 993
 }
 
 // GetAccounts handles GET /api/settings/accounts
@@ -425,12 +603,7 @@ func (h *SettingsHandler) GetAccounts(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := make([]accountResponse, 0, len(accounts))
 	for _, a := range accounts {
-		resp = append(resp, accountResponse{
-			Name: a.Name, Host: a.Host, Port: a.Port,
-			User: a.User, Mailbox: a.Mailbox, Quarantine: a.Quarantine,
-			TLSSkipVerify: a.TLSSkipVerify,
-			Running:       h.accountMgr != nil && h.accountMgr.IsRunning(a.Name),
-		})
+		resp = append(resp, newAccountResponse(a, h.accountMgr != nil && h.accountMgr.IsRunning(a.Name)))
 	}
 	respondJSON(w, http.StatusOK, resp)
 }
@@ -438,29 +611,49 @@ func (h *SettingsHandler) GetAccounts(w http.ResponseWriter, r *http.Request) {
 // CreateAccount handles POST /api/settings/accounts
 func (h *SettingsHandler) CreateAccount(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name          string `json:"name"`
-		Host          string `json:"host"`
-		Port          int    `json:"port"`
-		User          string `json:"user"`
-		Pass          string `json:"pass"`
-		Mailbox       string `json:"mailbox"`
-		Quarantine    string `json:"quarantine"`
-		TLSSkipVerify bool   `json:"tls_skip_verify"`
+		Name               string `json:"name"`
+		Host               string `json:"host"`
+		Port               int    `json:"port"`
+		User               string `json:"user"`
+		Pass               string `json:"pass"`
+		Mailbox            string `json:"mailbox"`
+		Quarantine         string `json:"quarantine"`
+		TLSSkipVerify      bool   `json:"tls_skip_verify"`
+		TLSMode            string `json:"tls_mode"`
+		TLSCAFile          string `json:"tls_ca_file"`
+		AuthMode           string `json:"auth_mode"`
+		OAuth2AccessToken  string `json:"oauth2_access_token"`
+		OAuth2TokenCommand string `json:"oauth2_token_command"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if req.Name == "" || req.Host == "" || req.User == "" || req.Pass == "" {
-		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "name, host, user, and pass are required"})
+	if req.Name == "" || req.Host == "" || req.User == "" {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "name, host, and user are required"})
 		return
 	}
 	if strings.ContainsAny(req.Name, " /\\") {
 		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "name must not contain spaces or slashes"})
 		return
 	}
-	if req.Port == 0 {
-		req.Port = 993
+	if !validAccountTLSMode(req.TLSMode) {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "tls_mode must be implicit or starttls"})
+		return
 	}
+	if !validAccountAuthMode(req.AuthMode) {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "auth_mode must be password or xoauth2"})
+		return
+	}
+	if effectiveAccountAuthMode(req.AuthMode) == config.AuthXOAuth2 {
+		if req.OAuth2AccessToken == "" && req.OAuth2TokenCommand == "" {
+			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "xoauth2 requires an access token or token command"})
+			return
+		}
+	} else if req.Pass == "" {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "pass is required for password authentication"})
+		return
+	}
+	req.Port = defaultAccountPort(req.TLSMode, req.Port)
 	if req.Mailbox == "" {
 		req.Mailbox = "INBOX"
 	}
@@ -473,6 +666,10 @@ func (h *SettingsHandler) CreateAccount(w http.ResponseWriter, r *http.Request) 
 		User: req.User, Pass: db.EncryptedString(req.Pass),
 		Mailbox: req.Mailbox, Quarantine: req.Quarantine,
 		TLSSkipVerify: req.TLSSkipVerify,
+		TLSMode:       req.TLSMode, TLSCAFile: strings.TrimSpace(req.TLSCAFile),
+		AuthMode:           req.AuthMode,
+		OAuth2AccessToken:  db.EncryptedString(req.OAuth2AccessToken),
+		OAuth2TokenCommand: db.EncryptedString(req.OAuth2TokenCommand),
 	}
 	if err := h.gdb.Write(func(tx *gorm.DB) error {
 		return tx.Create(&acc).Error
@@ -481,24 +678,14 @@ func (h *SettingsHandler) CreateAccount(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	cfg := config.AccountConfig{
-		Name: acc.Name, Host: acc.Host, Port: acc.Port,
-		User: acc.User, Pass: string(acc.Pass),
-		Mailbox: acc.Mailbox, Quarantine: acc.Quarantine,
-		TLSSkipVerify: acc.TLSSkipVerify,
-	}
+	cfg := accountConfig(acc)
 	if h.accountMgr != nil && h.makeEmail != nil {
 		if err := h.accountMgr.Start(cfg, h.makeEmail(cfg)); err != nil {
-			h.log.Warn("account created but listener failed to start", "account", acc.Name, "err", err)
+			h.log.Warn("account created but listener failed to start", "account", util.LogSafe(acc.Name), "err", util.LogSafe(err.Error()))
 		}
 	}
-	h.log.Info("account created", "account", acc.Name, "by", actorFromRequest(r))
-	respondJSON(w, http.StatusCreated, accountResponse{
-		Name: acc.Name, Host: acc.Host, Port: acc.Port,
-		User: acc.User, Mailbox: acc.Mailbox, Quarantine: acc.Quarantine,
-		TLSSkipVerify: acc.TLSSkipVerify,
-		Running:       h.accountMgr != nil && h.accountMgr.IsRunning(acc.Name),
-	})
+	h.log.Info("account created", "account", util.LogSafe(acc.Name), "by", util.LogSafe(actorFromRequest(r)))
+	respondJSON(w, http.StatusCreated, newAccountResponse(acc, h.accountMgr != nil && h.accountMgr.IsRunning(acc.Name)))
 }
 
 // UpdateAccount handles PUT /api/settings/accounts/{name}
@@ -509,13 +696,18 @@ func (h *SettingsHandler) UpdateAccount(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req struct {
-		Host          string `json:"host"`
-		Port          int    `json:"port"`
-		User          string `json:"user"`
-		Pass          string `json:"pass"`
-		Mailbox       string `json:"mailbox"`
-		Quarantine    string `json:"quarantine"`
-		TLSSkipVerify *bool  `json:"tls_skip_verify"`
+		Host               string  `json:"host"`
+		Port               int     `json:"port"`
+		User               string  `json:"user"`
+		Pass               string  `json:"pass"`
+		Mailbox            string  `json:"mailbox"`
+		Quarantine         string  `json:"quarantine"`
+		TLSSkipVerify      *bool   `json:"tls_skip_verify"`
+		TLSMode            string  `json:"tls_mode"`
+		TLSCAFile          *string `json:"tls_ca_file"`
+		AuthMode           string  `json:"auth_mode"`
+		OAuth2AccessToken  string  `json:"oauth2_access_token"`
+		OAuth2TokenCommand string  `json:"oauth2_token_command"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -546,30 +738,55 @@ func (h *SettingsHandler) UpdateAccount(w http.ResponseWriter, r *http.Request) 
 	if req.TLSSkipVerify != nil {
 		acc.TLSSkipVerify = *req.TLSSkipVerify
 	}
+	if req.TLSMode != "" {
+		if !validAccountTLSMode(req.TLSMode) {
+			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "tls_mode must be implicit or starttls"})
+			return
+		}
+		acc.TLSMode = req.TLSMode
+	}
+	if req.TLSCAFile != nil {
+		acc.TLSCAFile = strings.TrimSpace(*req.TLSCAFile)
+	}
+	if req.AuthMode != "" {
+		if !validAccountAuthMode(req.AuthMode) {
+			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "auth_mode must be password or xoauth2"})
+			return
+		}
+		acc.AuthMode = req.AuthMode
+	}
+	if req.OAuth2AccessToken != "" {
+		acc.OAuth2AccessToken = db.EncryptedString(req.OAuth2AccessToken)
+	}
+	if req.OAuth2TokenCommand != "" {
+		acc.OAuth2TokenCommand = db.EncryptedString(req.OAuth2TokenCommand)
+	}
+	switch effectiveAccountAuthMode(acc.AuthMode) {
+	case config.AuthXOAuth2:
+		if acc.OAuth2AccessToken == "" && acc.OAuth2TokenCommand == "" {
+			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "xoauth2 requires an access token or token command"})
+			return
+		}
+	default:
+		if acc.Pass == "" {
+			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "pass is required for password authentication"})
+			return
+		}
+	}
 	if err := h.gdb.Write(func(tx *gorm.DB) error {
 		return tx.Save(&acc).Error
 	}); err != nil {
 		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "db error"})
 		return
 	}
-	cfg := config.AccountConfig{
-		Name: acc.Name, Host: acc.Host, Port: acc.Port,
-		User: acc.User, Pass: string(acc.Pass),
-		Mailbox: acc.Mailbox, Quarantine: acc.Quarantine,
-		TLSSkipVerify: acc.TLSSkipVerify,
-	}
+	cfg := accountConfig(acc)
 	if h.accountMgr != nil && h.makeEmail != nil {
 		if err := h.accountMgr.Restart(cfg, h.makeEmail(cfg)); err != nil {
 			h.log.Warn("account updated but listener restart failed", "account", acc.Name, "err", err)
 		}
 	}
 	h.log.Info("account updated", "account", acc.Name, "by", actorFromRequest(r))
-	respondJSON(w, http.StatusOK, accountResponse{
-		Name: acc.Name, Host: acc.Host, Port: acc.Port,
-		User: acc.User, Mailbox: acc.Mailbox, Quarantine: acc.Quarantine,
-		TLSSkipVerify: acc.TLSSkipVerify,
-		Running:       h.accountMgr != nil && h.accountMgr.IsRunning(acc.Name),
-	})
+	respondJSON(w, http.StatusOK, newAccountResponse(acc, h.accountMgr != nil && h.accountMgr.IsRunning(acc.Name)))
 }
 
 // DeleteAccount handles DELETE /api/settings/accounts/{name}
@@ -591,7 +808,7 @@ func (h *SettingsHandler) DeleteAccount(w http.ResponseWriter, r *http.Request) 
 	if h.registry != nil {
 		h.registry.Remove(name)
 	}
-	h.log.Info("account deleted", "account", name, "by", actorFromRequest(r))
+	h.log.Info("account deleted", "account", util.LogSafe(name), "by", util.LogSafe(actorFromRequest(r)))
 	respondJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 }
 
@@ -608,7 +825,7 @@ func (h *SettingsHandler) UpdateWebhook(w http.ResponseWriter, r *http.Request) 
 	actor := actorFromRequest(r)
 	now := time.Now()
 	if err := h.gdb.Write(func(tx *gorm.DB) error {
-		if err := tx.Save(&db.AppSetting{Key: "webhook_url", Value: req.URL, UpdatedAt: now, UpdatedBy: actor}).Error; err != nil {
+		if err := tx.Save(&db.AppSetting{Key: "webhook_url", Value: encryptSetting(req.URL), UpdatedAt: now, UpdatedBy: actor}).Error; err != nil {
 			return err
 		}
 		return tx.Save(&db.AppSetting{Key: "webhook_verdicts", Value: req.Verdicts, UpdatedAt: now, UpdatedBy: actor}).Error
@@ -634,7 +851,13 @@ func (h *SettingsHandler) ChangePassword(w http.ResponseWriter, r *http.Request)
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(h.cfg.GetAdminPasswordBcrypt()), []byte(req.Current)); err != nil {
+	sess := auth.SessionFromContext(r)
+	if sess == nil || sess.UserID == 0 {
+		respondJSON(w, http.StatusUnauthorized, map[string]string{"error": "named user session required"})
+		return
+	}
+	var user db.User
+	if err := h.gdb.First(&user, sess.UserID).Error; err != nil || !auth.VerifyPassword(req.Current, user.PasswordHash) {
 		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "current password incorrect"})
 		return
 	}
@@ -646,21 +869,442 @@ func (h *SettingsHandler) ChangePassword(w http.ResponseWriter, r *http.Request)
 		respondJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "password must be at least 12 characters"})
 		return
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.New), bcrypt.DefaultCost)
+	hash, err := auth.HashPassword(req.New)
 	if err != nil {
 		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "hash error"})
 		return
 	}
 	actor := actorFromRequest(r)
-	now := time.Now()
-	h.gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
-		tx.Save(&db.AppSetting{Key: "admin_password_bcrypt", Value: string(hash), UpdatedAt: now, UpdatedBy: actor})
-		return nil
-	})
-	h.cfg.SetAdminPasswordBcrypt(string(hash))
+	now := time.Now().UTC()
+	user.PasswordHash = string(hash)
+	user.PasswordChangedAt = &now
+	if err := h.gdb.Write(func(tx *gorm.DB) error {
+		if err := tx.Save(&user).Error; err != nil {
+			return err
+		}
+		if user.Role != db.RoleAdmin {
+			// Non-admin users may change their own password, but must never
+			// rotate the bootstrap administrator setting below.
+			return nil
+		}
+		// Keep the bootstrap AppSetting in sync with the User row. On startup
+		// loadPersistedSettings re-applies it to cfg.AdminPasswordBcrypt and
+		// EnsureBootstrapAdmin would otherwise rotate the User row back to the
+		// old hash, silently reverting the password after a restart.
+		// This value is plaintext because main.go loads the key with loadStr;
+		// if it is ever encrypted, add "admin_password_bcrypt" to
+		// encryptedSettingKeys and switch that loader to loadSecret.
+		return tx.Save(&db.AppSetting{Key: "admin_password_bcrypt", Value: string(hash), UpdatedAt: now, UpdatedBy: actor}).Error
+	}); err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "password update failed"})
+		return
+	}
+	_ = h.gdb.AuditEnterprise(&db.EnterpriseAuditLog{OrganizationID: user.OrganizationID, UserID: user.ID, Actor: actor, Action: "USER_PASSWORD_CHANGED", ResourceType: "user", ResourceID: user.Username, IPAddress: h.middleware.ClientIP(r), UserAgent: r.UserAgent()})
 	// Invalidate all active sessions so anyone holding an old session must re-authenticate.
 	h.sessions.DeleteAll()
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// maxTokenExpiryDays bounds token lifetime to avoid time.AddDate overflow and
+// accidental effectively-eternal credentials.
+const maxTokenExpiryDays = 3650
+
+// apiTokenResponse is the safe projection of an API token for the management
+// UI and API. Neither the raw token nor its hash is ever part of it.
+type apiTokenResponse struct {
+	ID         uint       `json:"id"`
+	Name       string     `json:"name"`
+	Prefix     string     `json:"prefix"`
+	Role       string     `json:"role"`
+	Username   string     `json:"username,omitempty"`
+	LastUsedAt *time.Time `json:"last_used_at"`
+	ExpiresAt  *time.Time `json:"expires_at"`
+	RevokedAt  *time.Time `json:"revoked_at"`
+	CreatedAt  time.Time  `json:"created_at"`
+}
+
+func apiTokenView(tok db.APIToken) apiTokenResponse {
+	return apiTokenResponse{
+		ID: tok.ID, Name: tok.Name, Prefix: tok.Prefix, Role: tok.Role,
+		LastUsedAt: tok.LastUsedAt, ExpiresAt: tok.ExpiresAt,
+		RevokedAt: tok.RevokedAt, CreatedAt: tok.CreatedAt,
+	}
+}
+
+// clientIP is nil-safe so handlers remain usable in unit tests without a
+// middleware.
+func (h *SettingsHandler) clientIP(r *http.Request) string {
+	if h.middleware == nil {
+		return ""
+	}
+	return h.middleware.ClientIP(r)
+}
+
+// ListAPITokens handles GET /api/settings/tokens. Administrators see every
+// token in their organization; other roles see only their own.
+func (h *SettingsHandler) ListAPITokens(w http.ResponseWriter, r *http.Request) {
+	sess := auth.SessionFromContext(r)
+	if sess == nil {
+		respondJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		return
+	}
+	query := h.gdb.Where("organization_id = ?", sess.OrganizationID)
+	if sess.Role != db.RoleAdmin {
+		query = query.Where("user_id = ?", sess.UserID)
+	}
+	var tokens []db.APIToken
+	if err := query.Order("created_at DESC, id DESC").Find(&tokens).Error; err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "db error"})
+		return
+	}
+
+	usernames := make(map[uint]string)
+	if len(tokens) > 0 {
+		ids := make([]uint, 0, len(tokens))
+		seen := make(map[uint]struct{}, len(tokens))
+		for _, tok := range tokens {
+			if _, ok := seen[tok.UserID]; !ok {
+				seen[tok.UserID] = struct{}{}
+				ids = append(ids, tok.UserID)
+			}
+		}
+		var users []db.User
+		if err := h.gdb.Where("id IN ?", ids).Find(&users).Error; err == nil {
+			for _, u := range users {
+				usernames[u.ID] = u.Username
+			}
+		}
+	}
+
+	resp := make([]apiTokenResponse, 0, len(tokens))
+	for _, tok := range tokens {
+		view := apiTokenView(tok)
+		view.Username = usernames[tok.UserID]
+		resp = append(resp, view)
+	}
+	respondJSON(w, http.StatusOK, resp)
+}
+
+// CreateAPIToken handles POST /api/settings/tokens. The raw token is returned
+// exactly once; the database stores only its SHA-256 digest.
+func (h *SettingsHandler) CreateAPIToken(w http.ResponseWriter, r *http.Request) {
+	sess := auth.SessionFromContext(r)
+	if sess == nil || sess.UserID == 0 {
+		respondJSON(w, http.StatusUnauthorized, map[string]string{"error": "named user session required"})
+		return
+	}
+	var req struct {
+		Name          string `json:"name"`
+		Role          string `json:"role"`
+		ExpiresInDays int    `json:"expires_in_days"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" || len(name) > 100 {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "name is required (max 100 characters)"})
+		return
+	}
+	role := strings.ToLower(strings.TrimSpace(req.Role))
+	if role == "" {
+		role = sess.Role
+	}
+	if !db.ValidRole(role) {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid role"})
+		return
+	}
+	if !auth.RoleAtMost(role, sess.Role) {
+		respondJSON(w, http.StatusForbidden, map[string]string{"error": "token role may not exceed your own role"})
+		return
+	}
+	if req.ExpiresInDays < 0 || req.ExpiresInDays > maxTokenExpiryDays {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "expires_in_days must be between 0 and 3650"})
+		return
+	}
+
+	raw, prefix, hash := auth.GenerateAPIToken()
+	now := time.Now().UTC()
+	tok := db.APIToken{
+		OrganizationID: sess.OrganizationID,
+		UserID:         sess.UserID,
+		Name:           name,
+		Prefix:         prefix,
+		TokenHash:      hash,
+		Role:           role,
+		CreatedAt:      now,
+	}
+	if req.ExpiresInDays > 0 {
+		expires := now.AddDate(0, 0, req.ExpiresInDays)
+		tok.ExpiresAt = &expires
+	}
+	if err := h.gdb.Write(func(tx *gorm.DB) error {
+		if err := tx.Create(&tok).Error; err != nil {
+			return err
+		}
+		return tx.Create(&db.EnterpriseAuditLog{
+			OrganizationID: sess.OrganizationID,
+			UserID:         sess.UserID,
+			Actor:          "user:" + sess.Username,
+			Action:         "TOKEN_CREATE",
+			ResourceType:   "api_token",
+			ResourceID:     strconv.FormatUint(uint64(tok.ID), 10),
+			IPAddress:      h.clientIP(r),
+			UserAgent:      r.UserAgent(),
+			Details:        db.AuditDetails(map[string]any{"name": name, "role": role, "prefix": prefix}),
+			CreatedAt:      now,
+		}).Error
+	}); err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "db write failed"})
+		return
+	}
+	h.log.Info("api token created", "token_id", tok.ID, "role", util.LogSafe(role), "by", util.LogSafe(actorFromRequest(r)))
+	respondJSON(w, http.StatusCreated, map[string]any{
+		"token":      raw,
+		"token_type": "Bearer",
+		"id":         tok.ID,
+		"name":       tok.Name,
+		"prefix":     tok.Prefix,
+		"role":       tok.Role,
+		"expires_at": tok.ExpiresAt,
+		"created_at": tok.CreatedAt,
+	})
+}
+
+// RevokeAPIToken handles DELETE /api/settings/tokens/{id}. Administrators may
+// revoke any token in their organization; other roles only their own.
+func (h *SettingsHandler) RevokeAPIToken(w http.ResponseWriter, r *http.Request) {
+	sess := auth.SessionFromContext(r)
+	if sess == nil {
+		respondJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		return
+	}
+	parts := strings.Split(strings.TrimSuffix(r.URL.Path, "/"), "/")
+	idVal, err := strconv.Atoi(parts[len(parts)-1])
+	if err != nil || idVal <= 0 {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
+		return
+	}
+	query := h.gdb.Where("id = ? AND organization_id = ?", uint(idVal), sess.OrganizationID)
+	if sess.Role != db.RoleAdmin {
+		query = query.Where("user_id = ?", sess.UserID)
+	}
+	var tok db.APIToken
+	if err := query.First(&tok).Error; err != nil {
+		// Same response for missing, foreign-org and other-user tokens so an
+		// id probe cannot reveal what exists elsewhere.
+		respondJSON(w, http.StatusNotFound, map[string]string{"error": "token not found"})
+		return
+	}
+	now := time.Now().UTC()
+	if err := h.gdb.Write(func(tx *gorm.DB) error {
+		res := tx.Model(&db.APIToken{}).
+			Where("id = ? AND revoked_at IS NULL", tok.ID).
+			Update("revoked_at", now)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return nil // already revoked: idempotent, no duplicate audit row
+		}
+		return tx.Create(&db.EnterpriseAuditLog{
+			OrganizationID: sess.OrganizationID,
+			UserID:         sess.UserID,
+			Actor:          "user:" + sess.Username,
+			Action:         "TOKEN_REVOKE",
+			ResourceType:   "api_token",
+			ResourceID:     strconv.FormatUint(uint64(tok.ID), 10),
+			IPAddress:      h.clientIP(r),
+			UserAgent:      r.UserAgent(),
+			Details:        db.AuditDetails(map[string]any{"name": tok.Name, "role": tok.Role, "prefix": tok.Prefix}),
+			CreatedAt:      now,
+		}).Error
+	}); err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "db write failed"})
+		return
+	}
+	h.log.Info("api token revoked", "token_id", tok.ID, "by", actorFromRequest(r))
+	respondJSON(w, http.StatusOK, map[string]any{"status": "revoked", "id": tok.ID})
+}
+
+// scimTokenResponse is the safe projection of a SCIM provisioning token for
+// the settings UI/API. Neither the raw token nor its hash is ever part of it.
+type scimTokenResponse struct {
+	ID         uint       `json:"id"`
+	Name       string     `json:"name"`
+	Prefix     string     `json:"prefix"`
+	Scopes     []string   `json:"scopes"`
+	LastUsedAt *time.Time `json:"last_used_at"`
+	ExpiresAt  *time.Time `json:"expires_at"`
+	RevokedAt  *time.Time `json:"revoked_at"`
+	CreatedAt  time.Time  `json:"created_at"`
+}
+
+func scimTokenView(tok db.SCIMToken) scimTokenResponse {
+	return scimTokenResponse{
+		ID: tok.ID, Name: tok.Name, Prefix: tok.Prefix,
+		Scopes:     auth.ParseSCIMScopes(tok.Scopes),
+		LastUsedAt: tok.LastUsedAt, ExpiresAt: tok.ExpiresAt,
+		RevokedAt: tok.RevokedAt, CreatedAt: tok.CreatedAt,
+	}
+}
+
+// ListSCIMTokens handles GET /api/settings/scim-tokens (admin).
+func (h *SettingsHandler) ListSCIMTokens(w http.ResponseWriter, r *http.Request) {
+	sess := auth.SessionFromContext(r)
+	if sess == nil {
+		respondJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		return
+	}
+	var tokens []db.SCIMToken
+	if err := h.gdb.Where("organization_id = ?", sess.OrganizationID).
+		Order("created_at DESC, id DESC").Find(&tokens).Error; err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "db error"})
+		return
+	}
+	resp := make([]scimTokenResponse, 0, len(tokens))
+	for _, tok := range tokens {
+		resp = append(resp, scimTokenView(tok))
+	}
+	respondJSON(w, http.StatusOK, resp)
+}
+
+// CreateSCIMToken handles POST /api/settings/scim-tokens (admin). The raw token
+// is returned exactly once; only its SHA-256 digest is stored.
+func (h *SettingsHandler) CreateSCIMToken(w http.ResponseWriter, r *http.Request) {
+	sess := auth.SessionFromContext(r)
+	if sess == nil || sess.UserID == 0 {
+		respondJSON(w, http.StatusUnauthorized, map[string]string{"error": "named user session required"})
+		return
+	}
+	var req struct {
+		Name          string   `json:"name"`
+		Scopes        []string `json:"scopes"`
+		ExpiresInDays int      `json:"expires_in_days"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" || len(name) > 100 {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "name is required (max 100 characters)"})
+		return
+	}
+	if req.ExpiresInDays < 0 || req.ExpiresInDays > maxTokenExpiryDays {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "expires_in_days must be between 0 and 3650"})
+		return
+	}
+	scopes := req.Scopes
+	if len(scopes) == 0 {
+		scopes = auth.SCIMScopes()
+	}
+	normalizedScopes := make([]string, 0, len(scopes))
+	seen := make(map[string]bool, len(scopes))
+	for _, scope := range scopes {
+		scope = strings.ToLower(strings.TrimSpace(scope))
+		if !auth.ValidSCIMScope(scope) {
+			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid scope: " + scope})
+			return
+		}
+		if !seen[scope] {
+			seen[scope] = true
+			normalizedScopes = append(normalizedScopes, scope)
+		}
+	}
+
+	raw, prefix, hash := auth.GenerateSCIMToken()
+	now := time.Now().UTC()
+	tok := db.SCIMToken{
+		OrganizationID: sess.OrganizationID,
+		Name:           name,
+		Prefix:         prefix,
+		TokenHash:      hash,
+		Scopes:         strings.Join(normalizedScopes, ","),
+		CreatedAt:      now,
+	}
+	if req.ExpiresInDays > 0 {
+		expires := now.AddDate(0, 0, req.ExpiresInDays)
+		tok.ExpiresAt = &expires
+	}
+	if err := h.gdb.Write(func(tx *gorm.DB) error {
+		if err := tx.Create(&tok).Error; err != nil {
+			return err
+		}
+		return tx.Create(&db.EnterpriseAuditLog{
+			OrganizationID: sess.OrganizationID,
+			UserID:         sess.UserID,
+			Actor:          "user:" + sess.Username,
+			Action:         ActionSCIMTokenCreated,
+			ResourceType:   "scim_token",
+			ResourceID:     strconv.FormatUint(uint64(tok.ID), 10),
+			IPAddress:      h.clientIP(r),
+			UserAgent:      r.UserAgent(),
+			Details:        db.AuditDetails(map[string]any{"name": name, "prefix": prefix, "scopes": normalizedScopes}),
+			CreatedAt:      now,
+		}).Error
+	}); err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "db write failed"})
+		return
+	}
+	h.log.Info("scim token created", "token_id", tok.ID, "by", actorFromRequest(r))
+	respondJSON(w, http.StatusCreated, map[string]any{
+		"token":      raw,
+		"token_type": "Bearer",
+		"id":         tok.ID,
+		"name":       tok.Name,
+		"prefix":     tok.Prefix,
+		"scopes":     normalizedScopes,
+		"expires_at": tok.ExpiresAt,
+		"created_at": tok.CreatedAt,
+	})
+}
+
+// RevokeSCIMToken handles DELETE /api/settings/scim-tokens/{id} (admin). It is
+// idempotent: an already-revoked token answers 200 without a duplicate audit row.
+func (h *SettingsHandler) RevokeSCIMToken(w http.ResponseWriter, r *http.Request) {
+	sess := auth.SessionFromContext(r)
+	if sess == nil {
+		respondJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		return
+	}
+	parts := strings.Split(strings.TrimSuffix(r.URL.Path, "/"), "/")
+	idVal, err := strconv.Atoi(parts[len(parts)-1])
+	if err != nil || idVal <= 0 {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
+		return
+	}
+	var tok db.SCIMToken
+	if err := h.gdb.Where("id = ? AND organization_id = ?", uint(idVal), sess.OrganizationID).First(&tok).Error; err != nil {
+		respondJSON(w, http.StatusNotFound, map[string]string{"error": "token not found"})
+		return
+	}
+	now := time.Now().UTC()
+	if err := h.gdb.Write(func(tx *gorm.DB) error {
+		res := tx.Model(&db.SCIMToken{}).Where("id = ? AND revoked_at IS NULL", tok.ID).Update("revoked_at", now)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return nil // already revoked: idempotent, no duplicate audit row
+		}
+		return tx.Create(&db.EnterpriseAuditLog{
+			OrganizationID: sess.OrganizationID,
+			UserID:         sess.UserID,
+			Actor:          "user:" + sess.Username,
+			Action:         ActionSCIMTokenRevoked,
+			ResourceType:   "scim_token",
+			ResourceID:     strconv.FormatUint(uint64(tok.ID), 10),
+			IPAddress:      h.clientIP(r),
+			UserAgent:      r.UserAgent(),
+			Details:        db.AuditDetails(map[string]any{"name": tok.Name, "prefix": tok.Prefix}),
+			CreatedAt:      now,
+		}).Error
+	}); err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "db write failed"})
+		return
+	}
+	h.log.Info("scim token revoked", "token_id", tok.ID, "by", actorFromRequest(r))
+	respondJSON(w, http.StatusOK, map[string]any{"status": "revoked", "id": tok.ID})
 }
 
 // ListCustomFeed handles GET /api/settings/custom-feed
@@ -741,12 +1385,17 @@ func (h *SettingsHandler) DeleteCustomFeed(w http.ResponseWriter, r *http.Reques
 // the stored password is looked up from the DB so the user doesn't need to re-enter it.
 func (h *SettingsHandler) TestAccount(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name          string `json:"name"`
-		Host          string `json:"host"`
-		Port          int    `json:"port"`
-		User          string `json:"user"`
-		Pass          string `json:"pass"`
-		TLSSkipVerify bool   `json:"tls_skip_verify"`
+		Name               string `json:"name"`
+		Host               string `json:"host"`
+		Port               int    `json:"port"`
+		User               string `json:"user"`
+		Pass               string `json:"pass"`
+		TLSSkipVerify      bool   `json:"tls_skip_verify"`
+		TLSMode            string `json:"tls_mode"`
+		TLSCAFile          string `json:"tls_ca_file"`
+		AuthMode           string `json:"auth_mode"`
+		OAuth2AccessToken  string `json:"oauth2_access_token"`
+		OAuth2TokenCommand string `json:"oauth2_token_command"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -755,21 +1404,57 @@ func (h *SettingsHandler) TestAccount(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "host and user are required"})
 		return
 	}
-	// When editing an existing account, pass may be blank — look it up from DB.
-	if req.Pass == "" && req.Name != "" {
+	// When editing an existing account, secret fields may be blank (the UI never
+	// receives them) — fill them from the stored row.
+	if req.Name != "" {
 		var acc db.Account
 		if err := h.gdb.Where("name = ?", req.Name).First(&acc).Error; err == nil {
-			req.Pass = string(acc.Pass)
+			if req.Pass == "" {
+				req.Pass = string(acc.Pass)
+			}
+			if req.TLSMode == "" {
+				req.TLSMode = acc.TLSMode
+			}
+			if req.TLSCAFile == "" {
+				req.TLSCAFile = acc.TLSCAFile
+			}
+			if req.AuthMode == "" {
+				req.AuthMode = acc.AuthMode
+			}
+			if req.OAuth2AccessToken == "" {
+				req.OAuth2AccessToken = string(acc.OAuth2AccessToken)
+			}
+			if req.OAuth2TokenCommand == "" {
+				req.OAuth2TokenCommand = string(acc.OAuth2TokenCommand)
+			}
 		}
 	}
-	if req.Pass == "" {
+	if !validAccountTLSMode(req.TLSMode) {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "tls_mode must be implicit or starttls"})
+		return
+	}
+	if !validAccountAuthMode(req.AuthMode) {
+		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "auth_mode must be password or xoauth2"})
+		return
+	}
+	if effectiveAccountAuthMode(req.AuthMode) == config.AuthXOAuth2 {
+		if req.OAuth2AccessToken == "" && req.OAuth2TokenCommand == "" {
+			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "xoauth2 requires an access token or token command"})
+			return
+		}
+	} else if req.Pass == "" {
 		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "password is required"})
 		return
 	}
-	if req.Port == 0 {
-		req.Port = 993
+	req.Port = defaultAccountPort(req.TLSMode, req.Port)
+	cfg := config.AccountConfig{
+		Host: req.Host, Port: req.Port, User: req.User, Pass: req.Pass,
+		TLSSkipVerify: req.TLSSkipVerify,
+		TLSMode:       req.TLSMode, TLSCAFile: req.TLSCAFile,
+		Auth:               req.AuthMode,
+		OAuth2AccessToken:  req.OAuth2AccessToken,
+		OAuth2TokenCommand: req.OAuth2TokenCommand,
 	}
-	cfg := config.AccountConfig{Host: req.Host, Port: req.Port, User: req.User, Pass: req.Pass, TLSSkipVerify: req.TLSSkipVerify}
 	if h.accountMgr == nil {
 		respondJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "account manager unavailable"})
 		return

@@ -1,2 +1,7 @@
 #!/command/with-contenv sh
+# Use the mounted IMAP config when present; otherwise the app skips it.
+if [ -f /etc/mailhook/config.yaml ]; then
+    MAILHOOK_CONFIG=/etc/mailhook/config.yaml
+    export MAILHOOK_CONFIG
+fi
 exec /command/s6-setuidgid mailhook /usr/local/bin/mailhook

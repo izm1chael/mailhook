@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -77,6 +78,33 @@ func TestDecide_ClamAVMalware(t *testing.T) {
 	}
 }
 
+func TestDecide_OLEMacroMalicious(t *testing.T) {
+	vd := Decide(defaultThresholds, &Email{}, []ScanResult{
+		{Scanner: "oleinspect", Verdict: "malicious", Detail: "VBA macro with auto-exec"},
+	})
+	if vd.Verdict != "MALWARE" || vd.Decision != "quarantine" {
+		t.Errorf("expected MALWARE/quarantine, got %s/%s", vd.Verdict, vd.Decision)
+	}
+}
+
+func TestDecide_PDFSuspicious(t *testing.T) {
+	vd := Decide(defaultThresholds, &Email{}, []ScanResult{
+		{Scanner: "pdfinspect", Verdict: "suspicious", Detail: "JavaScript + OpenAction"},
+	})
+	if vd.Verdict != "SUSPICIOUS" || vd.Decision != "quarantine" {
+		t.Errorf("expected SUSPICIOUS/quarantine, got %s/%s", vd.Verdict, vd.Decision)
+	}
+}
+
+func TestDecide_PDFQRAloneFlags(t *testing.T) {
+	vd := Decide(defaultThresholds, &Email{}, []ScanResult{
+		{Scanner: "pdfqr", Verdict: "suspicious", Detail: "QR URL https://evil.example"},
+	})
+	if vd.Verdict != "SUSPICIOUS" || vd.Decision != "flag" {
+		t.Errorf("expected SUSPICIOUS/flag for a lone QR signal, got %s/%s", vd.Verdict, vd.Decision)
+	}
+}
+
 func TestDecide_YARAMalware(t *testing.T) {
 	email := &Email{}
 	results := []ScanResult{
@@ -102,16 +130,21 @@ func TestDecide_VTMalware_HighCount(t *testing.T) {
 	}
 }
 
-func TestDecide_VTMalware_LowCount(t *testing.T) {
-	email := &Email{}
+func TestDecide_VTSuspicious_LowCountPlusSuspiciousIP(t *testing.T) {
+	// The VT scanner only emits "suspicious" for 1-2 positives; its Score must
+	// still be recorded so it counts as a weak signal.
+	email := &Email{SPFResult: "pass", DKIMResult: "pass", DMARCResult: "pass"}
 	results := []ScanResult{
-		{Scanner: "virustotal", Verdict: "malicious", Score: 1, Detail: "1/72"},
+		{Scanner: "virustotal", Verdict: "suspicious", Score: 1, Detail: "1/72"},
 		{Scanner: "ipreputation", Verdict: "suspicious", Detail: "AbuseScore:40"},
 	}
-	// Two suspicious signals → SUSPICIOUS flag
+	// Two suspicious signals → quarantine SUSPICIOUS
 	vd := Decide(defaultThresholds, email, results)
 	if vd.Verdict != "SUSPICIOUS" {
 		t.Errorf("expected SUSPICIOUS for 2 weak signals, got %s", vd.Verdict)
+	}
+	if vd.Decision != "quarantine" {
+		t.Errorf("expected quarantine for 2 weak signals, got %s", vd.Decision)
 	}
 }
 
@@ -569,5 +602,239 @@ func TestDecide_HTMLSmuggling_WinsOverPriority6(t *testing.T) {
 	vd := Decide(defaultThresholds, email, results)
 	if vd.Confidence != 0.80 {
 		t.Errorf("expected HTML smuggling confidence 0.80 (not P6 confidence 0.60), got %f", vd.Confidence)
+	}
+}
+
+func TestDecide_VTSuspicious_AloneFlag(t *testing.T) {
+	// A single "suspicious" VT result (1-2 positives) must register as a weak
+	// signal instead of being dropped.
+	email := &Email{SPFResult: "pass", DKIMResult: "pass", DMARCResult: "pass"}
+	results := []ScanResult{
+		{Scanner: "virustotal", Verdict: "suspicious", Score: 2, Detail: "VirusTotal: 2 engine(s) flagged attachment"},
+	}
+	vd := Decide(defaultThresholds, email, results)
+	if vd.Verdict != "SUSPICIOUS" {
+		t.Errorf("expected SUSPICIOUS for VT suspicious, got %s", vd.Verdict)
+	}
+	if vd.Decision != "flag" {
+		t.Errorf("expected flag for a single VT suspicious signal, got %s", vd.Decision)
+	}
+}
+
+func TestDecide_CriticalScannerError_WinsOverSingleSignal(t *testing.T) {
+	// A single weak signal would normally flag; a critical scanner error must
+	// fail closed to quarantine instead.
+	email := &Email{SPFResult: "pass", DKIMResult: "pass", DMARCResult: "pass"}
+	results := []ScanResult{
+		{Scanner: "nrdcheck", Verdict: "suspicious", Detail: "newevil.xyz (1d old)"},
+		{Scanner: "clamav", Verdict: "error", Detail: "timeout"},
+	}
+	vd := Decide(defaultThresholds, email, results)
+	if vd.Decision != "quarantine" {
+		t.Errorf("critical scanner error must win over a single weak signal, got %s (%s)", vd.Decision, vd.Reason)
+	}
+	if vd.Verdict != "SUSPICIOUS" {
+		t.Errorf("expected SUSPICIOUS, got %s", vd.Verdict)
+	}
+}
+
+func TestDecide_MIMEErrors_SingleSignalFlag(t *testing.T) {
+	email := &Email{
+		HadMIMEErrors: true,
+		SPFResult:     "pass", DKIMResult: "pass", DMARCResult: "pass",
+	}
+	vd := Decide(defaultThresholds, email, nil)
+	if vd.Verdict != "SUSPICIOUS" {
+		t.Errorf("expected SUSPICIOUS for incomplete MIME parse, got %s", vd.Verdict)
+	}
+	if vd.Decision != "flag" {
+		t.Errorf("expected flag for a single MIME signal, got %s", vd.Decision)
+	}
+}
+
+func TestDecide_MIMEErrors_PlusSignalQuarantine(t *testing.T) {
+	email := &Email{HadMIMEErrors: true}
+	results := []ScanResult{
+		{Scanner: "nrdcheck", Verdict: "suspicious", Detail: "newevil.xyz (1d old)"},
+	}
+	vd := Decide(defaultThresholds, email, results)
+	if vd.Decision != "quarantine" {
+		t.Errorf("expected quarantine for MIME errors + second signal, got %s", vd.Decision)
+	}
+}
+
+func TestDecide_AuthAbsent_NotFlagged(t *testing.T) {
+	// No Authentication-Results header at all: absent is not a failure.
+	for _, email := range []*Email{
+		{},
+		{SPFResult: "none", DKIMResult: "none", DMARCResult: "none"},
+	} {
+		vd := Decide(defaultThresholds, email, nil)
+		if vd.Verdict != "CLEAN" || vd.Decision != "pass" {
+			t.Errorf("absent auth results must not be treated as failure, got %s/%s (%s)",
+				vd.Verdict, vd.Decision, vd.Reason)
+		}
+	}
+}
+
+func TestDecide_TruncatedAttachment_Suspicious(t *testing.T) {
+	// A truncated attachment was only partially scanned: one suspicious signal
+	// flags, and it combines with another signal to quarantine.
+	email := &Email{
+		SPFResult: "pass", DKIMResult: "pass", DMARCResult: "pass",
+		Attachments: []Attachment{{Filename: "a.bin", Truncated: true}},
+	}
+	if vd := Decide(defaultThresholds, email, nil); vd.Decision != "flag" ||
+		vd.Verdict != "SUSPICIOUS" || !strings.Contains(vd.Reason, "truncated") {
+		t.Errorf("truncated attachment alone: got %s/%s (%s), want SUSPICIOUS/flag mentioning truncation",
+			vd.Verdict, vd.Decision, vd.Reason)
+	}
+
+	email.SPFResult, email.DKIMResult, email.DMARCResult = "fail", "fail", "fail"
+	if vd := Decide(defaultThresholds, email, nil); vd.Decision != "quarantine" {
+		t.Errorf("truncated attachment + auth failure: got %s (%s), want quarantine", vd.Decision, vd.Reason)
+	}
+}
+
+func TestFindingRiskScore_NormalizesUnits(t *testing.T) {
+	cases := []struct {
+		scanner string
+		score   float64
+		want    float64
+	}{
+		{"onnx", 0.87, 87},
+		{"htmlsmuggling", 0.80, 80},
+		{"hiddentextdetect", 0.50, 50},
+		{"nrdcheck", 0.6, 60},
+		{"malwarebazaar", 1.0, 100},
+		{"identityrisk", 65, 65},
+		{"ipreputation", 40, 40},
+		{"archiveinspect", 35, 35},
+		{"rspamd", 20, 20},
+		{"rspamd", 120, 100},
+		{"virustotal", 5, 5},
+		{"clamav", 0, 0},
+		{"onnx", -0.1, 0},
+	}
+	for _, tc := range cases {
+		if got := findingRiskScore(tc.scanner, tc.score); got != tc.want {
+			t.Errorf("findingRiskScore(%q, %v) = %v, want %v", tc.scanner, tc.score, got, tc.want)
+		}
+	}
+}
+
+func TestFindingRiskScoreForResult(t *testing.T) {
+	cases := []struct {
+		name string
+		in   ScanResult
+		want float64
+	}{
+		{"onnx clean carries no risk", ScanResult{Scanner: "onnx", Verdict: "clean", Score: 0.9}, 0},
+		{"skip carries no risk", ScanResult{Scanner: "rspamd", Verdict: "skip", Score: 5}, 0},
+		{"onnx malicious probability scaled", ScanResult{Scanner: "onnx", Verdict: "malicious", Score: 0.9}, 90},
+		{"identity risk passthrough", ScanResult{Scanner: "identityrisk", Verdict: "suspicious", Score: 65}, 65},
+	}
+	for _, tc := range cases {
+		if got := findingRiskScoreForResult(tc.in); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestDecide_AuthExplicitFailure_Flagged(t *testing.T) {
+	// An explicit failure (even a single one) remains a weak signal.
+	email := &Email{SPFResult: "fail", DKIMResult: "none", DMARCResult: "none"}
+	vd := Decide(defaultThresholds, email, nil)
+	if vd.Decision != "flag" {
+		t.Errorf("expected flag for explicit SPF failure, got %s (%s)", vd.Decision, vd.Reason)
+	}
+}
+
+func TestDecide_DMARCFailureWithEnforcingPolicy_Quarantines(t *testing.T) {
+	email := &Email{
+		FromAddress: "ceo@bigcorp.example",
+		SPFResult:   "fail",
+		DKIMResult:  "fail",
+		DMARCResult: "fail",
+		DMARCPolicy: "reject",
+	}
+	results := []ScanResult{{Scanner: "rspamd", Verdict: "clean", Score: 1.0}}
+	vd := Decide(defaultThresholds, email, results)
+	if vd.Verdict != "PHISH" || vd.Decision != "quarantine" {
+		t.Errorf("expected PHISH/quarantine for DMARC reject failure, got %s/%s (%s)", vd.Verdict, vd.Decision, vd.Reason)
+	}
+}
+
+func TestDecide_DMARCFailureWithoutPolicy_NotStrong(t *testing.T) {
+	// p=none (or unknown policy) explicitly asks receivers not to act on
+	// failure, so this stays a single suspicious signal.
+	email := &Email{
+		FromAddress: "ceo@bigcorp.example",
+		SPFResult:   "fail",
+		DKIMResult:  "fail",
+		DMARCResult: "fail",
+		DMARCPolicy: "none",
+	}
+	results := []ScanResult{{Scanner: "rspamd", Verdict: "clean", Score: 1.0}}
+	vd := Decide(defaultThresholds, email, results)
+	if vd.Decision != "flag" {
+		t.Errorf("expected flag without enforcing policy, got %s (%s)", vd.Decision, vd.Reason)
+	}
+}
+
+func TestDecide_VerifiedDMARCFailureBeatsTrustedHeaderPass(t *testing.T) {
+	email := &Email{
+		FromAddress:   "ceo@bigcorp.example",
+		SPFResult:     "pass",
+		DKIMResult:    "pass",
+		DMARCResult:   "pass",
+		VerifiedDMARC: "fail",
+		DMARCPolicy:   "quarantine",
+	}
+	results := []ScanResult{{Scanner: "rspamd", Verdict: "clean", Score: 1.0}}
+	vd := Decide(defaultThresholds, email, results)
+	if vd.Verdict != "PHISH" || vd.Decision != "quarantine" {
+		t.Errorf("verified DMARC failure should beat a trusted header pass, got %s/%s", vd.Verdict, vd.Decision)
+	}
+}
+
+func TestDecide_AlignedDKIMPassMitigatesAuthFailures(t *testing.T) {
+	email := &Email{
+		FromAddress:  "alice@example.com",
+		SPFResult:    "fail",
+		DKIMResult:   "fail",
+		DMARCResult:  "fail",
+		VerifiedDKIM: "pass",
+		DKIMDomain:   "example.com",
+	}
+	results := []ScanResult{
+		{Scanner: "rspamd", Verdict: "clean", Score: 1.0},
+		{Scanner: "hiddentextdetect", Verdict: "suspicious", Score: 0.5, Detail: "hidden text"},
+	}
+	vd := Decide(defaultThresholds, email, results)
+	// The aligned DKIM pass cancels the auth-failure signal, leaving one
+	// suspicious reason → flag instead of quarantine.
+	if vd.Decision != "flag" {
+		t.Errorf("expected flag (aligned DKIM mitigates auth failures), got %s (%s)", vd.Decision, vd.Reason)
+	}
+}
+
+func TestDecide_SafeBrowsingHit_Quarantines(t *testing.T) {
+	results := []ScanResult{
+		{Scanner: "safebrowsing", Verdict: "malicious", Score: 100, Detail: "https://evil.example flagged by safebrowsing"},
+	}
+	vd := Decide(defaultThresholds, &Email{}, results)
+	if vd.Verdict != "PHISH" || vd.Decision != "quarantine" {
+		t.Errorf("expected PHISH/quarantine for Safe Browsing hit, got %s/%s", vd.Verdict, vd.Decision)
+	}
+}
+
+func TestDecide_DomainRepHit_Flags(t *testing.T) {
+	results := []ScanResult{
+		{Scanner: "domainrep", Verdict: "suspicious", Score: 60, Detail: "203.0.113.5 listed in zen.spamhaus.org"},
+	}
+	vd := Decide(defaultThresholds, &Email{}, results)
+	if vd.Verdict != "SUSPICIOUS" || vd.Decision != "flag" {
+		t.Errorf("expected SUSPICIOUS/flag for a single DNSBL hit, got %s/%s", vd.Verdict, vd.Decision)
 	}
 }

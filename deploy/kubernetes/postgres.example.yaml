@@ -1,0 +1,180 @@
+# OPTIONAL PostgreSQL example for deploy/kubernetes.
+#
+# This file is NOT part of kustomization.yaml, so `kubectl apply -k
+# deploy/kubernetes` keeps running SQLite exactly as before.
+#
+# To try it:
+#   1. In secret.yaml uncomment MAILHOOK_POSTGRES_PASSWORD (and either the
+#      MAILHOOK_POSTGRES_DSN line or keep the parts form), and replace the
+#      REPLACE_ME values. In configmap.yaml uncomment MAILHOOK_DB_DRIVER and
+#      the MAILHOOK_POSTGRES_* parts.
+#   2. kubectl apply -k deploy/kubernetes      # namespace + existing manifests
+#   3. kubectl apply -f deploy/kubernetes/postgres.example.yaml
+#   4. kubectl rollout restart deployment/mailhook -n mailhook
+#
+# For production prefer a managed/external PostgreSQL and create only the
+# Secret + ConfigMap keys (see docs/POSTGRES.md). This example is a single
+# unmanaged instance with no HA, no backups and no TLS.
+#
+# /data is still required with PostgreSQL: EML files, sandbox artifacts,
+# report EMLs and audit anchors stay on the mailhook-data PVC.
+
+# Headless Service: stable DNS for the StatefulSet pod.
+apiVersion: v1
+kind: Service
+metadata:
+  name: mailhook-postgres
+  namespace: mailhook
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/instance: mailhook
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/instance: mailhook
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mailhook-postgres
+  namespace: mailhook
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/instance: mailhook
+spec:
+  serviceName: mailhook-postgres
+  # One PostgreSQL instance. Do not add MailHook replicas because of this.
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+      app.kubernetes.io/instance: mailhook
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres
+        app.kubernetes.io/instance: mailhook
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          # Pin a digest in production (multi-arch manifest of postgres:16).
+          image: postgres:16
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: postgres
+              containerPort: 5432
+              protocol: TCP
+          env:
+            - name: POSTGRES_DB
+              value: mailhook
+            - name: POSTGRES_USER
+              value: mailhook
+            # Same password MailHook uses in its DSN/parts (secret.yaml).
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mailhook-secrets
+                  key: MAILHOOK_POSTGRES_PASSWORD
+            # Keep the cluster out of the volume root (lost+found breaks initdb).
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        # storageClassName: standard
+        resources:
+          requests:
+            storage: 10Gi
+---
+# Allow MailHook (and the backup job, which shares its labels) to reach
+# PostgreSQL. This policy is additive to networkpolicy.yaml.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mailhook-postgres-egress
+  namespace: mailhook
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: mailhook
+      app.kubernetes.io/instance: mailhook
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: postgres
+              app.kubernetes.io/instance: mailhook
+      ports:
+        - port: 5432
+          protocol: TCP
+---
+# Restrict who can reach PostgreSQL. Without this, postgres is reachable from
+# every pod in the cluster on 5432.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mailhook-postgres
+  namespace: mailhook
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+      app.kubernetes.io/instance: mailhook
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: mailhook
+              app.kubernetes.io/instance: mailhook
+      ports:
+        - port: 5432
+          protocol: TCP

@@ -1,0 +1,20 @@
+# Apply everything with:
+#   kubectl apply -k deploy/kubernetes
+# Kustomize resolves the namespace/CRD ordering for you. With plain
+# `kubectl apply -f` you must apply namespace.yaml first.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: mailhook
+resources:
+  - namespace.yaml
+  - pvc.yaml
+  - secret.yaml
+  - configmap.yaml
+  - deployment.yaml
+  - service.yaml
+  - pdb.yaml
+  - ingress.yaml
+  - networkpolicy.yaml
+  # Optional PostgreSQL example (Secret template, StatefulSet, Service,
+  # NetworkPolicies). Read postgres.example.yaml first, then uncomment:
+  # - postgres.example.yaml

@@ -1,0 +1,90 @@
+# Opt-in PostgreSQL override. SQLite remains the default: use this file only
+# together with the base compose file:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.postgres.yml up -d
+#
+# It adds a postgres:16 service on the private backend network (no host port)
+# and points MailHook at it. The /data volume is still required: EML files,
+# sandbox artifacts, report EMLs and audit anchors stay on disk even when the
+# relational database lives in PostgreSQL.
+#
+# Set these in .env (never commit real credentials):
+#   MAILHOOK_POSTGRES_PASSWORD=...        # required
+# Optional (defaults shown):
+#   MAILHOOK_POSTGRES_USER=mailhook
+#   MAILHOOK_POSTGRES_DB=mailhook
+#   MAILHOOK_POSTGRES_SSLMODE=disable     # fine for this private Docker network
+#   MAILHOOK_DB_MAX_OPEN_CONNS=10
+#   MAILHOOK_DB_MAX_IDLE_CONNS=5
+#   MAILHOOK_DB_CONN_MAX_LIFETIME=30m
+#   MAILHOOK_DB_CONN_MAX_IDLE_TIME=5m
+#   MAILHOOK_DB_STATEMENT_TIMEOUT=30s
+#
+# Going back to SQLite: stop the stack and start with only docker-compose.yml.
+# The SQLite database in the mailhook-data volume is untouched by this
+# override, but it will NOT contain changes written to PostgreSQL in the
+# meantime - migrate or restore instead of silently switching back.
+
+services:
+  mailhook:
+    environment:
+      # This file is the opt-in switch, so the driver is forced here rather
+      # than inherited from .env (which documents sqlite as the default).
+      MAILHOOK_DB_DRIVER: postgres
+      # Assembled from .env parts so the password is defined once and never
+      # baked into a file. Keyword/value form avoids URL-encoding the password;
+      # it is single-quoted so spaces and @ : / are safe (avoid ' in the
+      # password, or provide your own MAILHOOK_POSTGRES_DSN via an override).
+      MAILHOOK_POSTGRES_DSN: "host=postgres port=5432 user=${MAILHOOK_POSTGRES_USER:-mailhook} password='${MAILHOOK_POSTGRES_PASSWORD:?set MAILHOOK_POSTGRES_PASSWORD in .env}' dbname=${MAILHOOK_POSTGRES_DB:-mailhook} sslmode=${MAILHOOK_POSTGRES_SSLMODE:-disable}"
+      MAILHOOK_DB_MAX_OPEN_CONNS: ${MAILHOOK_DB_MAX_OPEN_CONNS:-10}
+      MAILHOOK_DB_MAX_IDLE_CONNS: ${MAILHOOK_DB_MAX_IDLE_CONNS:-5}
+      MAILHOOK_DB_CONN_MAX_LIFETIME: ${MAILHOOK_DB_CONN_MAX_LIFETIME:-30m}
+      MAILHOOK_DB_CONN_MAX_IDLE_TIME: ${MAILHOOK_DB_CONN_MAX_IDLE_TIME:-5m}
+      MAILHOOK_DB_STATEMENT_TIMEOUT: ${MAILHOOK_DB_STATEMENT_TIMEOUT:-30s}
+    depends_on:
+      # Merges with the base file's rspamd/clamav dependencies.
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    # Digest resolved from the local image store (same multi-arch manifest as
+    # postgres:16). Bump tag and digest together, deliberately.
+    image: postgres:16@sha256:9e2cf6287f25c3151f4c9421ccce2b17f3e60061c111a29165e0d2cdd9ff0a97
+    container_name: mailhook-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${MAILHOOK_POSTGRES_DB:-mailhook}
+      POSTGRES_USER: ${MAILHOOK_POSTGRES_USER:-mailhook}
+      POSTGRES_PASSWORD: ${MAILHOOK_POSTGRES_PASSWORD:?set MAILHOOK_POSTGRES_PASSWORD in .env}
+    # No ports: only services on the backend network can reach PostgreSQL.
+    # Use `docker compose exec postgres psql ...` for administration.
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks:
+      - backend
+    # PostgreSQL uses /dev/shm for parallel queries; the Docker default (64 MB)
+    # is small for larger scans and maintenance.
+    shm_size: 256mb
+    healthcheck:
+      # $$ escapes compose interpolation so the container's own env is used.
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    stop_grace_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1g
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "3"
+
+volumes:
+  postgres-data:

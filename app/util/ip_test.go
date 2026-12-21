@@ -10,31 +10,44 @@ func TestIsPublicIP(t *testing.T) {
 		ip     string
 		public bool
 	}{
-		// Public IPs
 		{"1.1.1.1", true},
 		{"8.8.8.8", true},
-		{"203.0.113.1", true},
 		{"45.33.32.156", true},
-		// Private / special
+		{"2606:4700:4700::1111", true},
+		{"2001:4860:4860::8888", true},
 		{"10.0.0.1", false},
-		{"10.255.255.255", false},
-		{"172.16.0.1", false},
 		{"172.31.255.255", false},
 		{"192.168.0.1", false},
-		{"192.168.255.255", false},
 		{"127.0.0.1", false},
-		{"127.0.0.0", false},
 		{"169.254.0.1", false},
 		{"100.64.0.1", false},
 		{"0.0.0.0", false},
+		{"192.0.2.1", false},
+		{"198.18.0.1", false},
+		{"198.51.100.99", false},
+		{"203.0.113.1", false},
+		{"224.0.0.1", false},
+		{"240.0.0.1", false},
+		{"::1", false},
+		{"fe80::1", false},
+		{"fc00::1", false},
+		{"2001:db8::1", false},
+		{"ff02::1", false},
+		// IPv4-embedded / transition ranges that can reach private IPv4 space.
+		{"64:ff9b::1.2.3.4", false},  // NAT64
+		{"2002:0808:0808::1", false}, // 6to4
+		{"2001::1", false},           // Teredo
+		{"::1.2.3.4", false},         // IPv4-compatible
+		{"::192.168.1.1", false},     // IPv4-compatible private
 	}
 
 	for _, tc := range cases {
-		ip := net.ParseIP(tc.ip)
-		got := IsPublicIP(ip)
-		if got != tc.public {
-			t.Errorf("IsPublicIP(%s) = %v, want %v", tc.ip, got, tc.public)
-		}
+		t.Run(tc.ip, func(t *testing.T) {
+			got := IsPublicIP(net.ParseIP(tc.ip))
+			if got != tc.public {
+				t.Errorf("IsPublicIP(%s) = %v, want %v", tc.ip, got, tc.public)
+			}
+		})
 	}
 }
 
@@ -45,63 +58,49 @@ func TestIsPublicIP_Nil(t *testing.T) {
 }
 
 func TestExtractSendingIP_SingleHop(t *testing.T) {
-	headers := []string{
-		"from mail.example.com ([203.0.113.1]) by mx.mailhook.test with ESMTP",
-	}
+	headers := []string{"from mail.example.com ([8.8.8.8]) by mx.mailhook.test with ESMTP"}
 	ip := ExtractSendingIP(headers)
-	if ip == nil {
-		t.Fatal("expected IP, got nil")
-	}
-	if !ip.Equal(net.ParseIP("203.0.113.1")) {
-		t.Errorf("got %v, want 203.0.113.1", ip)
+	if ip == nil || !ip.Equal(net.ParseIP("8.8.8.8")) {
+		t.Fatalf("got %v, want 8.8.8.8", ip)
 	}
 }
 
-func TestExtractSendingIP_MultiHop_InnerMostFirst(t *testing.T) {
-	// Header slice: index 0 = most recent (added by our MX), index N = oldest
-	// The true sender is the innermost (highest index) public IP
+func TestExtractSendingIP_IPv6(t *testing.T) {
+	headers := []string{"from mail.example.com ([IPv6:2606:4700:4700::1111]) by mx.mailhook.test"}
+	ip := ExtractSendingIP(headers)
+	if ip == nil || !ip.Equal(net.ParseIP("2606:4700:4700::1111")) {
+		t.Fatalf("got %v, want 2606:4700:4700::1111", ip)
+	}
+}
+
+func TestExtractSendingIP_IgnoresForgedOlderPublicHeader(t *testing.T) {
 	headers := []string{
-		// Our MX (most recent): added after delivery
 		"from mx.mailhook.test ([127.0.0.1]) by internal.mailhook.test",
-		// Relay (middle)
-		"from relay.example.com ([198.51.100.99]) by mx.mailhook.test",
-		// True sender (oldest, innermost)
+		"from relay.example.com ([1.1.1.1]) by mx.mailhook.test",
 		"from smtp.attacker.example ([45.33.32.156]) by relay.example.com",
 	}
 	ip := ExtractSendingIP(headers)
-	if ip == nil {
-		t.Fatal("expected IP, got nil")
-	}
-	// Should return the innermost public IP (attacker's)
-	if !ip.Equal(net.ParseIP("45.33.32.156")) {
-		t.Errorf("got %v, want 45.33.32.156 (innermost public IP)", ip)
+	if ip == nil || !ip.Equal(net.ParseIP("1.1.1.1")) {
+		t.Fatalf("got %v, want trusted ingress hop 1.1.1.1", ip)
 	}
 }
 
-func TestExtractSendingIP_SkipsPrivate(t *testing.T) {
+func TestExtractSendingIP_SkipsPrivateAndDocumentation(t *testing.T) {
 	headers := []string{
 		"from localhost ([127.0.0.1]) by internal.test",
 		"from internal ([192.168.1.1]) by internal.test",
+		"from docs ([203.0.113.8]) by internal.test",
 	}
-	ip := ExtractSendingIP(headers)
-	if ip != nil {
-		t.Errorf("expected nil for all-private headers, got %v", ip)
+	if ip := ExtractSendingIP(headers); ip != nil {
+		t.Errorf("expected nil, got %v", ip)
 	}
 }
 
-func TestExtractSendingIP_Empty(t *testing.T) {
-	ip := ExtractSendingIP(nil)
-	if ip != nil {
+func TestExtractSendingIP_EmptyOrMissing(t *testing.T) {
+	if ip := ExtractSendingIP(nil); ip != nil {
 		t.Errorf("expected nil for empty headers, got %v", ip)
 	}
-}
-
-func TestExtractSendingIP_NoIPInHeader(t *testing.T) {
-	headers := []string{
-		"from mail.example.com by mx.mailhook.test",
-	}
-	ip := ExtractSendingIP(headers)
-	if ip != nil {
-		t.Errorf("expected nil when no IP brackets, got %v", ip)
+	if ip := ExtractSendingIP([]string{"from mail.example.com by mx.mailhook.test"}); ip != nil {
+		t.Errorf("expected nil when no bracketed IP exists, got %v", ip)
 	}
 }

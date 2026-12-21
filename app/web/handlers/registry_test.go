@@ -4,23 +4,32 @@ import (
 	"context"
 	"sync"
 	"testing"
+
+	"github.com/izm1chael/mailhook/connectors"
 )
 
 // stubActions is a no-op IMAPActions for testing.
 type stubActions struct{ name string }
 
-func (s *stubActions) MoveToQuarantine(_ context.Context, _ string, _ uint32) (uint32, string, error) {
-	return 0, "", nil
+func (s *stubActions) MoveToQuarantine(_ context.Context, ref connectors.MessageRef) (connectors.MessageRef, error) {
+	return ref, nil
 }
-func (s *stubActions) ReleaseToInbox(_ context.Context, _ uint32) error                  { return nil }
-func (s *stubActions) DeleteMessage(_ context.Context, _ string, _ uint32) error          { return nil }
-func (s *stubActions) BulkReleaseToInbox(_ context.Context, _ []uint32) error             { return nil }
-func (s *stubActions) BulkDeleteMessages(_ context.Context, _ string, _ []uint32) error   { return nil }
+func (s *stubActions) ReleaseToInbox(_ context.Context, ref connectors.MessageRef) (connectors.MessageRef, error) {
+	return ref, nil
+}
+func (s *stubActions) DeleteMessage(_ context.Context, _ connectors.MessageRef) error { return nil }
+func (s *stubActions) FlagMessage(_ context.Context, _ connectors.MessageRef) error   { return nil }
+func (s *stubActions) BulkReleaseToInbox(_ context.Context, _ []connectors.MessageRef) error {
+	return nil
+}
+func (s *stubActions) BulkDeleteMessages(_ context.Context, _ []connectors.MessageRef) error {
+	return nil
+}
 
 // stubProcessor is a no-op EmailProcessor for testing.
 type stubProcessor struct{ name string }
 
-func (s *stubProcessor) Process(_ context.Context, _ string, _ []byte, _ uint32, _ string) {}
+func (s *stubProcessor) ProcessMessage(_ context.Context, _ connectors.InboundMessage) {}
 
 func TestRegistry_AddGetRemove(t *testing.T) {
 	r := NewAccountRegistry()

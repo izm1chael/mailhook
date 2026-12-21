@@ -3,6 +3,7 @@ package scanners
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -16,11 +17,26 @@ import (
 	"github.com/izm1chael/mailhook/pipeline"
 )
 
+const (
+	// yaraMaxScanDuration bounds the total YARA work for one message across the
+	// raw body and every attachment. Individual ScanMem calls derive their
+	// timeout from the same aggregate deadline.
+	yaraMaxScanDuration = 8 * time.Second
+	// yaraMinScanTimeout is the smallest per-ScanMem timeout we pass. go-yara
+	// truncates the timeout to whole seconds, and 0 means "no timeout at all",
+	// so anything below 1s must be clamped up.
+	yaraMinScanTimeout = time.Second
+	// yaraMaxScans caps how many ScanMem calls one message may trigger (the raw
+	// body plus attachments), bounding worst-case CPU per message.
+	yaraMaxScans = 64
+)
+
 // YARA scans email raw bytes and attachment bytes against a compiled rule set.
 // Rules are hot-reloaded when .yar files in rulesDir change.
 type YARA struct {
 	mu         sync.RWMutex
 	rules      *yara.Rules // nil if no rules are loaded (valid empty state)
+	loadErr    error       // last rule-load failure, surfaced by Scan when rules == nil
 	ruleCount  int
 	lastLoaded time.Time
 	rulesDir   string
@@ -59,47 +75,71 @@ func (y *YARA) Scan(ctx context.Context, email *pipeline.Email) pipeline.ScanRes
 
 	y.mu.RLock()
 	rules := y.rules
+	loadErr := y.loadErr
 	y.mu.RUnlock()
 
 	if rules == nil {
-		// No rules compiled — scanner is disabled, not failed. Return clean so
-		// the fail-closed verdict logic (which only triggers on "error") is not
-		// tripped for intentionally unconfigured deployments.
-		return pipeline.ScanResult{Scanner: y.Name(), Verdict: "clean", Detail: "no rules loaded"}
+		// A configured rules directory that could not be loaded is a failure,
+		// not a clean scan. An empty (but readable) directory is an intentional
+		// unconfigured state and is reported as "skip" so the fail-closed
+		// verdict logic is not tripped.
+		if loadErr != nil {
+			return pipeline.ScanResult{Scanner: y.Name(), Verdict: "error", Detail: "no YARA rules available: " + loadErr.Error()}
+		}
+		return pipeline.ScanResult{Scanner: y.Name(), Verdict: "skip", Detail: "no YARA rules configured"}
 	}
 
-	// Derive scan timeout from the context deadline so a slow scan cannot exceed
-	// the pipeline's per-stage budget. A floor of 500ms prevents the timeout from
-	// being set so low that YARA can't complete even a trivial scan, which would
-	// cause fail-closed quarantine of clean mail under load.
-	const yaraMinTimeout = 500 * time.Millisecond
-	scanTimeout := 8 * time.Second
-	if dl, ok := ctx.Deadline(); ok {
-		if rem := time.Until(dl) - 50*time.Millisecond; rem > 0 && rem < scanTimeout {
-			if rem < yaraMinTimeout {
-				rem = yaraMinTimeout
-			}
-			scanTimeout = rem
+	// One aggregate deadline per message: the earliest of our own budget and
+	// the context deadline. Every ScanMem call draws from it, so N attachments
+	// can never each get a fresh full timeout.
+	deadline := time.Now().Add(yaraMaxScanDuration)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+
+	timeoutFor := func() time.Duration {
+		rem := time.Until(deadline)
+		if rem < yaraMinScanTimeout {
+			rem = yaraMinScanTimeout
 		}
+		return rem
+	}
+
+	scans := 0
+	scanMem := func(data []byte, cb *matchCollector) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if time.Now().After(deadline) {
+			return context.DeadlineExceeded
+		}
+		scans++
+		return rules.ScanMem(data, 0, timeoutFor(), cb)
 	}
 
 	var matched []string
 
 	// Scan full raw message
 	cb := &matchCollector{}
-	if err := rules.ScanMem(email.Raw, 0, scanTimeout, cb); err != nil {
+	if err := scanMem(email.Raw, cb); err != nil {
 		y.log.Warn("yara scan error on message body", "err", err)
 		return pipeline.ScanResult{Scanner: y.Name(), Verdict: "error", Detail: err.Error()}
 	}
 	matched = append(matched, cb.names...)
 
 	// Scan each attachment
-	for _, att := range email.Attachments {
+	truncated := false
+	for i, att := range email.Attachments {
 		if len(att.Raw) == 0 {
 			continue
 		}
+		if scans >= yaraMaxScans {
+			y.log.Warn("yara scan limit reached", "attachments_unscanned", len(email.Attachments)-i)
+			truncated = true
+			break
+		}
 		attCB := &matchCollector{}
-		if err := rules.ScanMem(att.Raw, 0, scanTimeout, attCB); err != nil {
+		if err := scanMem(att.Raw, attCB); err != nil {
 			y.log.Warn("yara scan error on attachment", "filename", att.Filename, "err", err)
 			return pipeline.ScanResult{Scanner: y.Name(), Verdict: "error", Detail: err.Error()}
 		}
@@ -107,6 +147,12 @@ func (y *YARA) Scan(ctx context.Context, email *pipeline.Email) pipeline.ScanRes
 	}
 
 	if len(matched) == 0 {
+		if truncated {
+			// Nothing matched, but part of the message was never scanned:
+			// fail closed rather than report clean.
+			return pipeline.ScanResult{Scanner: y.Name(), Verdict: "error",
+				Detail: fmt.Sprintf("YARA scan limit of %d reached with no matches; message not fully scanned", yaraMaxScans)}
+		}
 		return pipeline.ScanResult{Scanner: y.Name(), Verdict: "clean"}
 	}
 
@@ -161,7 +207,10 @@ func (y *YARA) WatchRules(ctx context.Context) {
 			return nil
 		})
 	}
-	addWatchDirs(y.rulesDir)
+	y.mu.RLock()
+	rulesDir := y.rulesDir
+	y.mu.RUnlock()
+	addWatchDirs(rulesDir)
 
 	debounce := time.NewTimer(0)
 	<-debounce.C // drain the initial fire
@@ -244,6 +293,26 @@ func ruleModTimesEqual(a, b map[string]time.Time) bool {
 }
 
 func (y *YARA) loadRules() error {
+	err := y.compileRules()
+	y.mu.Lock()
+	y.loadErr = err
+	y.mu.Unlock()
+	return err
+}
+
+func (y *YARA) compileRules() error {
+	y.mu.RLock()
+	dir := y.rulesDir
+	y.mu.RUnlock()
+
+	info, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("yara rules dir %q: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("yara rules dir %q is not a directory", dir)
+	}
+
 	compiler, err := yara.NewCompiler()
 	if err != nil {
 		return err
@@ -252,14 +321,18 @@ func (y *YARA) loadRules() error {
 	// after GetRules() — the compiled *yara.Rules owns its own independent C memory.
 	defer compiler.Destroy()
 
-	var count int
-	err = filepath.WalkDir(y.rulesDir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".yar") {
+	var count, failed int
+	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".yar") {
 			return nil
 		}
 		f, err := os.Open(path) // #nosec G304 G122 -- path is a .yar file under the operator-configured rulesDir, not attacker-controlled
 		if err != nil {
 			y.log.Warn("yara: cannot open rule file", "path", path, "err", err)
+			failed++
 			return nil
 		}
 		defer f.Close()
@@ -267,6 +340,7 @@ func (y *YARA) loadRules() error {
 		namespace := strings.TrimSuffix(filepath.Base(path), ".yar")
 		if err := compiler.AddFile(f, namespace); err != nil {
 			y.log.Warn("yara: rule compile error", "path", path, "err", err)
+			failed++
 			return nil
 		}
 		count++
@@ -277,6 +351,10 @@ func (y *YARA) loadRules() error {
 	}
 
 	if count == 0 {
+		if failed > 0 {
+			return fmt.Errorf("yara: all %d rule file(s) failed to load or compile", failed)
+		}
+		// No .yar files at all: an intentionally unconfigured rules dir.
 		y.mu.Lock()
 		y.rules = nil
 		y.ruleCount = 0
@@ -294,21 +372,15 @@ func (y *YARA) loadRules() error {
 	compiled := rules.GetRules()
 
 	y.mu.Lock()
-	old := y.rules
 	y.rules = rules
 	y.ruleCount = len(compiled)
 	y.lastLoaded = time.Now()
 	y.mu.Unlock()
 
-	// Destroy the previous compiled ruleset after a delay that exceeds the maximum
-	// YARA scan timeout (8s). Any goroutine that captured old under the read lock
-	// will have finished scanning before the delay expires.
-	if old != nil {
-		go func() {
-			time.Sleep(10 * time.Second)
-			old.Destroy()
-		}()
-	}
+	// The previous ruleset is simply dropped here. go-yara installs a finalizer
+	// that calls Destroy once the object is unreachable; in-flight scans keep it
+	// alive through ScanMem's runtime.KeepAlive. Calling Destroy manually while
+	// scans may still hold the pointer would free C memory in use.
 
 	y.log.Info("yara rules loaded", "file_count", count, "rule_count", len(compiled))
 	return nil

@@ -194,6 +194,28 @@ func TestHTMLSmuggling_HTMLAttachmentByExtension_Suspicious(t *testing.T) {
 	}
 }
 
+func TestHTMLSmuggling_HTMLAttachmentBySniffedType_Suspicious(t *testing.T) {
+	// The claimed type and extension lie; only the sniffed type says HTML.
+	s := newHTMLSmugglingScanner(t, true, 10)
+	b64 := largeB64(11)
+	attContent := []byte(`<html><script>var d="` + b64 + `"; new Blob([d]);</script></html>`)
+	email := &pipeline.Email{
+		Attachments: []pipeline.Attachment{
+			{
+				Filename:     "invoice.txt",
+				ContentType:  "text/plain",
+				Extension:    ".txt",
+				DetectedType: "text/html",
+				Raw:          attContent,
+			},
+		},
+	}
+	res := s.Scan(context.Background(), email)
+	if res.Verdict != "suspicious" {
+		t.Fatalf("expected suspicious for sniffed text/html attachment, got %s", res.Verdict)
+	}
+}
+
 func TestHTMLSmuggling_BelowThreshold_Clean(t *testing.T) {
 	// Default threshold is 10KB; test with 5KB payload → clean
 	s := newHTMLSmugglingScanner(t, true, 10)
@@ -234,6 +256,29 @@ func TestHTMLSmuggling_MultipleAPIsDetected(t *testing.T) {
 	}
 	if len(hits[0].BlobAPIs) < 2 {
 		t.Errorf("expected multiple APIs detected, got %v", hits[0].BlobAPIs)
+	}
+}
+
+func TestHTMLSmuggling_LineWrappedBase64URL(t *testing.T) {
+	// Base64 payloads are commonly wrapped every 76 chars and may use the
+	// URL-safe alphabet; both must still be recognised as one large blob.
+	s := newHTMLSmugglingScanner(t, true, 10)
+	b64 := strings.Repeat("Ab-_", 4000) // URL-safe alphabet, ~16KB
+
+	var wrapped strings.Builder
+	for i := 0; i < len(b64); i += 76 {
+		end := i + 76
+		if end > len(b64) {
+			end = len(b64)
+		}
+		wrapped.WriteString(b64[i:end])
+		wrapped.WriteString("\r\n")
+	}
+
+	html := `<script>var d="` + wrapped.String() + `"; new Blob([d]);</script>`
+	res := s.Scan(context.Background(), &pipeline.Email{HTMLBody: html})
+	if res.Verdict != "suspicious" {
+		t.Fatalf("expected suspicious for line-wrapped base64url blob, got %s", res.Verdict)
 	}
 }
 

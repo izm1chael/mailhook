@@ -1,0 +1,18 @@
+# Keep the MailHook pod available during voluntary disruptions (node drains,
+# cluster upgrades). One replica means maxUnavailable: 1 still allows an
+# operator to evict it deliberately; minAvailable: 1 would block drains.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: mailhook
+  namespace: mailhook
+  labels:
+    app.kubernetes.io/name: mailhook
+    app.kubernetes.io/instance: mailhook
+    app.kubernetes.io/component: gateway
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mailhook
+      app.kubernetes.io/instance: mailhook

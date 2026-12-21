@@ -1,0 +1,277 @@
+{{define "dmarc.html"}}<!DOCTYPE html>
+<html lang="{{.Lang}}" dir="{{.Dir}}">
+<head>{{template "head" .}}</head>
+<body class="bg-gray-100 text-gray-900 min-h-screen dark:bg-gray-900 dark:text-gray-100" x-data="dmarcPage">
+{{template "nav" .}}
+<main class="max-w-7xl mx-auto px-4 py-6">
+
+  <div class="flex items-center justify-between mb-5">
+    <h1 class="text-xl font-semibold text-gray-900 dark:text-gray-100">{{t "dmarc.title"}} <span class="text-gray-400 font-normal text-base">{{t "dmarc.subtitle"}}</span></h1>
+    <span class="text-xs text-gray-400 font-mono">{{index .Filters "from"}} → {{index .Filters "to"}}</span>
+  </div>
+
+  <!-- RUA ingestion note -->
+  <div class="mb-4 p-3 rounded-lg bg-blue-50 border border-blue-200 text-blue-800 text-sm">
+    <strong>{{t "dmarc.howTitle"}}</strong> {{t "dmarc.howBody1"}} <code class="font-mono">_dmarc</code> {{t "dmarc.howBody2"}} <code class="font-mono">rua=mailto:…</code>). {{t "dmarc.howBody3"}}
+  </div>
+
+  {{if .FilterError}}
+  <div class="mb-4 p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm">{{t "dmarc.invalidFilter" .FilterError}}
+  </div>
+  {{end}}
+
+  <!-- Filter bar -->
+  <form method="GET" class="flex flex-wrap gap-2 mb-4 items-end">
+    <input type="text" name="domain" value="{{index .Filters "domain"}}" placeholder="{{t "dmarc.domainPlaceholder"}}"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 w-64">
+    <input type="date" name="from" value="{{index .Filters "from"}}"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500">
+    <input type="date" name="to" value="{{index .Filters "to"}}"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500">
+    <button type="submit" class="text-sm bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg transition-colors">{{t "common.filter"}}</button>
+    <a href="/dmarc" class="text-sm text-gray-500 hover:text-gray-700 px-3 py-2">{{t "common.clear"}}</a>
+    <a href="/api/dmarc/summary?domain={{index .Filters "domain"}}&from={{index .Filters "from"}}&to={{index .Filters "to"}}"
+       class="text-sm bg-gray-100 hover:bg-gray-200 text-gray-700 px-3 py-2 rounded-lg transition-colors ml-auto">{{t "cases.jsonAPI"}}</a>
+  </form>
+
+  <!-- Summary cards -->
+  <div class="grid grid-cols-2 gap-4 mb-6">
+    <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-4">
+      <p class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">{{t "dmarc.totalMessages"}}</p>
+      <p class="text-2xl font-bold text-gray-900 dark:text-gray-100 mt-1">{{.Totals.Messages}}</p>
+    </div>
+    <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-4">
+      <p class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">{{t "dmarc.pass"}}</p>
+      <p class="text-2xl font-bold text-green-600 mt-1">{{.Totals.DMARCPass}}</p>
+    </div>
+    <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-4">
+      <p class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">{{t "dmarc.fail"}}</p>
+      <p class="text-2xl font-bold text-red-600 mt-1">{{.Totals.DMARCFail}}</p>
+    </div>
+    <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-4">
+      <p class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">{{t "dmarc.passRate"}}</p>
+      <p class="text-2xl font-bold text-blue-600 mt-1">{{printf "%.1f%%" .PassRate}}</p>
+    </div>
+    <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-4">
+      <p class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">{{t "dmarc.quarantined"}}</p>
+      <p class="text-2xl font-bold text-orange-800 mt-1">{{.Totals.Quarantined}}</p>
+    </div>
+    <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-4">
+      <p class="text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">{{t "dmarc.rejected"}}</p>
+      <p class="text-2xl font-bold text-red-600 mt-1">{{.Totals.Rejected}}</p>
+    </div>
+  </div>
+
+  {{if not .HasData}}
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-6 text-center mb-6">
+    <p class="text-gray-500 dark:text-gray-400">{{t "dmarc.noReports"}}</p>
+    <p class="text-gray-400 text-sm mt-1">{{t "dmarc.noReportsHelp"}}</p>
+  </div>
+  {{else}}
+
+  <!-- Daily trend -->
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm overflow-hidden mb-6">
+    <div class="px-5 py-4 border-b border-gray-100 dark:border-gray-700 flex items-center justify-between">
+      <h2 class="font-semibold text-gray-900 dark:text-gray-100">{{t "dmarc.dailyTrend"}}</h2>
+      <span class="text-xs text-gray-400">{{t "dmarc.trendHelp"}}</span>
+    </div>
+    <div class="overflow-x-auto">
+      <table class="min-w-full text-sm">
+        <thead class="bg-gray-50 dark:bg-gray-700 text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">
+          <tr>
+            <th class="px-4 py-3 text-left">{{t "common.date"}}</th>
+            <th class="px-4 py-3 text-right">{{t "common.messages"}}</th>
+            <th class="px-4 py-3 text-right">{{t "dmarc.pass"}}</th>
+            <th class="px-4 py-3 text-right">{{t "dmarc.fail"}}</th>
+            <th class="px-4 py-3 text-right">{{t "dmarc.quarantined"}}</th>
+            <th class="px-4 py-3 text-right">{{t "dmarc.rejected"}}</th>
+            <th class="px-4 py-3 text-left w-64">{{t "dmarc.volume"}}</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-gray-50 dark:divide-gray-700">
+          {{range $i, $point := .Trend}}
+          <tr class="hover:bg-gray-50 dark:hover:bg-gray-700">
+            <td class="px-4 py-3 font-mono text-xs text-gray-500 dark:text-gray-400 whitespace-nowrap">{{$point.Date}}</td>
+            <td class="px-4 py-3 text-right">{{$point.Messages}}</td>
+            <td class="px-4 py-3 text-right text-green-600">{{$point.DMARCPass}}</td>
+            <td class="px-4 py-3 text-right text-red-600">{{$point.DMARCFail}}</td>
+            <td class="px-4 py-3 text-right">{{$point.Quarantined}}</td>
+            <td class="px-4 py-3 text-right">{{$point.Rejected}}</td>
+            <td class="px-4 py-3">
+              <div class="flex h-2 rounded overflow-hidden bg-gray-100 dark:bg-gray-700">
+                <div class="bg-green-500 h-2 dmarc-pass-{{$i}}"></div>
+                <div class="bg-red-500 h-2 dmarc-fail-{{$i}}"></div>
+              </div>
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+  <style nonce="{{.Nonce}}">
+    {{range $i, $point := .Trend}}.dmarc-pass-{{$i}}{width:{{$point.PassPct}}%}.dmarc-fail-{{$i}}{width:{{$point.FailPct}}%}{{end}}
+  </style>
+
+  <!-- Per-domain totals -->
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm overflow-hidden mb-6">
+    <div class="px-5 py-4 border-b border-gray-100 dark:border-gray-700">
+      <h2 class="font-semibold text-gray-900 dark:text-gray-100">{{t "dmarc.domains"}}</h2>
+    </div>
+    <div class="overflow-x-auto">
+      <table class="min-w-full text-sm">
+        <thead class="bg-gray-50 dark:bg-gray-700 text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">
+          <tr>
+            <th class="px-4 py-3 text-left">{{t "common.domain"}}</th>
+            <th class="px-4 py-3 text-right">{{t "common.messages"}}</th>
+            <th class="px-4 py-3 text-right">{{t "dmarc.pass"}}</th>
+            <th class="px-4 py-3 text-right">{{t "dmarc.fail"}}</th>
+            <th class="px-4 py-3 text-right">{{t "dmarc.passRate"}}</th>
+            <th class="px-4 py-3 text-right">{{t "dmarc.quarantined"}}</th>
+            <th class="px-4 py-3 text-right">{{t "dmarc.rejected"}}</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-gray-50 dark:divide-gray-700">
+          {{range .Domains}}
+          <tr class="hover:bg-gray-50 dark:hover:bg-gray-700">
+            <td class="px-4 py-3 font-mono text-xs text-gray-700 dark:text-gray-300">{{.Domain}}</td>
+            <td class="px-4 py-3 text-right">{{.Messages}}</td>
+            <td class="px-4 py-3 text-right text-green-600">{{.DMARCPass}}</td>
+            <td class="px-4 py-3 text-right text-red-600">{{.DMARCFail}}</td>
+            <td class="px-4 py-3 text-right">{{printf "%.1f%%" .PassRate}}</td>
+            <td class="px-4 py-3 text-right">{{.Quarantined}}</td>
+            <td class="px-4 py-3 text-right">{{.Rejected}}</td>
+          </tr>
+          {{else}}
+          <tr><td colspan="7" class="px-4 py-10 text-center text-gray-400 text-sm">{{t "dmarc.noDomainRecords"}}</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- Top failing source IPs -->
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm overflow-hidden mb-6">
+    <div class="px-5 py-4 border-b border-gray-100 dark:border-gray-700 flex items-center justify-between">
+      <h2 class="font-semibold text-gray-900 dark:text-gray-100">{{t "dmarc.topFailingIPs"}}</h2>
+      <span class="text-xs text-gray-400">{{t "dmarc.topIPsHelp"}}</span>
+    </div>
+    <div class="overflow-x-auto">
+      <table class="min-w-full text-sm">
+        <thead class="bg-gray-50 dark:bg-gray-700 text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">
+          <tr>
+            <th class="px-4 py-3 text-left">{{t "users.sourceIP"}}</th>
+            <th class="px-4 py-3 text-right">{{t "common.messages"}}</th>
+            <th class="px-4 py-3 text-right">{{t "dmarc.failures"}}</th>
+            <th class="px-4 py-3 text-right">{{t "dmarc.dkimPass"}}</th>
+            <th class="px-4 py-3 text-right">{{t "dmarc.spfPass"}}</th>
+            <th class="px-4 py-3 text-left">{{t "dmarc.dispositions"}}</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-gray-50 dark:divide-gray-700">
+          {{range .TopIPs}}
+          <tr class="hover:bg-gray-50 dark:hover:bg-gray-700">
+            <td class="px-4 py-3 font-mono text-xs text-gray-700 dark:text-gray-300">{{.SourceIP}}</td>
+            <td class="px-4 py-3 text-right">{{.Messages}}</td>
+            <td class="px-4 py-3 text-right text-red-600 font-medium">{{.Failures}}</td>
+            <td class="px-4 py-3 text-right">{{.DKIMPass}}</td>
+            <td class="px-4 py-3 text-right">{{.SPFPass}}</td>
+            <td class="px-4 py-3">
+              <div class="flex gap-1 flex-wrap">
+                {{if .Dispositions.None}}<span class="px-2 py-0.5 rounded text-xs bg-gray-100 text-gray-700">{{t "common.none"}} {{.Dispositions.None}}</span>{{end}}
+                {{if .Dispositions.Quarantine}}<span class="px-2 py-0.5 rounded text-xs bg-orange-100 text-orange-800">{{t "dmarc.dispQuarantine" .Dispositions.Quarantine}}</span>{{end}}
+                {{if .Dispositions.Reject}}<span class="px-2 py-0.5 rounded text-xs bg-red-100 text-red-800">{{t "dmarc.dispReject" .Dispositions.Reject}}</span>{{end}}
+                {{if .Dispositions.Other}}<span class="px-2 py-0.5 rounded text-xs bg-gray-100 text-gray-700">{{t "dmarc.dispOther" .Dispositions.Other}}</span>{{end}}
+              </div>
+            </td>
+          </tr>
+          {{else}}
+          <tr><td colspan="6" class="px-4 py-10 text-center text-gray-400 text-sm">{{t "dmarc.noFailingIPs"}}</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+  {{end}}
+
+  <!-- Recent aggregate reports with an expandable detail row -->
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm overflow-hidden">
+    <div class="px-5 py-4 border-b border-gray-100 dark:border-gray-700 flex items-center justify-between">
+      <h2 class="font-semibold text-gray-900 dark:text-gray-100">{{t "dmarc.recent"}}</h2>
+      <span class="text-xs text-gray-400">{{t "dmarc.recentHelp" .ReportLimit}}</span>
+    </div>
+    <div class="overflow-x-auto">
+      <table class="min-w-full text-sm">
+        <thead class="bg-gray-50 dark:bg-gray-700 text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">
+          <tr>
+            <th class="px-4 py-3 text-left">{{t "common.domain"}}</th>
+            <th class="px-4 py-3 text-left">{{t "reports.thReporter"}}</th>
+            <th class="px-4 py-3 text-left">{{t "dmarc.dateRange"}}</th>
+            <th class="px-4 py-3 text-left">{{t "dmarc.records"}}</th>
+            <th class="px-4 py-3 text-left">{{t "common.source"}}</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-gray-50 dark:divide-gray-700">
+          {{range .Reports}}
+          <tr class="hover:bg-gray-50 dark:hover:bg-gray-700 cursor-pointer" @click="toggleReport({{.Report.ID}})">
+            <td class="px-4 py-3 font-mono text-xs text-gray-700 dark:text-gray-300">{{.Report.Domain}}</td>
+            <td class="px-4 py-3 text-gray-700 dark:text-gray-300">{{.Report.OrgName}}</td>
+            <td class="px-4 py-3 text-xs text-gray-500 dark:text-gray-400 whitespace-nowrap">{{.Report.DateBegin.Format "2006-01-02"}} → {{.Report.DateEnd.Format "2006-01-02"}}</td>
+            <td class="px-4 py-3 text-xs text-gray-500 dark:text-gray-400">{{tn "dmarc.rows" (len .Report.Records)}} · {{tn "dmarc.msgs" .Messages}}</td>
+            <td class="px-4 py-3 text-xs text-gray-500 dark:text-gray-400 truncate max-w-xs">{{.Report.Source}}</td>
+          </tr>
+          <tr x-show="isOpen({{.Report.ID}})" x-cloak class="bg-gray-50 dark:bg-gray-700">
+            <td colspan="5" class="px-4 py-4">
+              <div class="flex flex-wrap gap-4 mb-3 text-xs text-gray-500 dark:text-gray-400">
+                <span>{{t "dmarc.reportID"}}: <span class="font-mono text-gray-700 dark:text-gray-300">{{.Report.ReportID}}</span></span>
+                <span>{{t "dmarc.policy"}}: <span class="font-mono text-gray-700 dark:text-gray-300">{{if .Report.Policy}}{{.Report.Policy}}{{else}}{{t "common.none"}}{{end}}</span></span>
+                <span>{{t "reports.thReporter"}}: <span class="font-mono text-gray-700 dark:text-gray-300">{{.Report.ReporterEmail}}</span></span>
+                <span>{{t "dmarc.detailCounts" .Pass .Fail .Quarantined .Rejected}}</span>
+              </div>
+              <table class="min-w-full text-xs">
+                <thead class="text-gray-400 uppercase tracking-wide">
+                  <tr>
+                    <th class="px-2 py-2 text-left">Source IP</th>
+                    <th class="px-2 py-2 text-right">{{t "dmarc.count"}}</th>
+                    <th class="px-2 py-2 text-left">{{t "dmarc.dkim"}}</th>
+                    <th class="px-2 py-2 text-left">{{t "dmarc.spf"}}</th>
+                    <th class="px-2 py-2 text-left">{{t "dmarc.disposition"}}</th>
+                    <th class="px-2 py-2 text-left">{{t "dmarc.headerFrom"}}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {{range .Report.Records}}
+                  <tr class="border-t border-gray-100 dark:border-gray-600">
+                    <td class="px-2 py-2 font-mono">{{.SourceIP}}</td>
+                    <td class="px-2 py-2 text-right">{{.Count}}</td>
+                    <td class="px-2 py-2"><span class="px-1 rounded {{if eq .DKIMResult "pass"}}bg-green-100 text-green-700{{else}}bg-red-100 text-red-700{{end}}">{{.DKIMResult}}</span></td>
+                    <td class="px-2 py-2"><span class="px-1 rounded {{if eq .SPFResult "pass"}}bg-green-100 text-green-700{{else}}bg-red-100 text-red-700{{end}}">{{.SPFResult}}</span></td>
+                    <td class="px-2 py-2">{{if .Disposition}}{{.Disposition}}{{else}}{{t "common.none"}}{{end}}</td>
+                    <td class="px-2 py-2 font-mono">{{.HeaderFrom}}</td>
+                  </tr>
+                  {{end}}
+                </tbody>
+              </table>
+            </td>
+          </tr>
+          {{else}}
+          <tr><td colspan="5" class="px-4 py-10 text-center text-gray-400 text-sm">{{t "dmarc.noAggregates"}}</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+</main>
+{{template "scripts" .}}
+<script nonce="{{.Nonce}}">
+document.addEventListener('alpine:init', () => {
+  Alpine.data('dmarcPage', () => ({
+    openReport: 0,
+    toggleReport(id) { this.openReport = this.openReport === id ? 0 : id },
+    isOpen(id) { return this.openReport === id },
+  }))
+})
+</script>
+</body>
+</html>{{end}}

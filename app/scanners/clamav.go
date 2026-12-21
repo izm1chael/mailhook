@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"strings"
@@ -13,6 +14,10 @@ import (
 
 	"github.com/izm1chael/mailhook/pipeline"
 )
+
+// clamdMaxResponse bounds the NUL-terminated response line read from clamd so a
+// misbehaving daemon cannot make us allocate without limit.
+const clamdMaxResponse = 64 * 1024
 
 // ClamAV scans email content via the clamd TCP INSTREAM protocol.
 // No shell exec, no clamdscan binary required in the MailHook container.
@@ -67,10 +72,16 @@ func (c *ClamAV) Scan(ctx context.Context, email *pipeline.Email) pipeline.ScanR
 		if len(att.Raw) == 0 {
 			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return pipeline.ScanResult{Scanner: c.Name(), Verdict: "error", Detail: "clamd scan cancelled: " + err.Error()}
+		}
 		hit, err := c.scanBytes(ctx, att.Raw)
 		if err != nil {
+			// The raw EML was already scanned; an attachment we could not
+			// scan must not be silently treated as clean.
 			c.log.Warn("clamd attachment scan failed", "filename", att.Filename, "err", err)
-			continue
+			return pipeline.ScanResult{Scanner: c.Name(), Verdict: "error",
+				Detail: fmt.Sprintf("clamd attachment scan failed for %s: %v", att.Filename, err)}
 		}
 		if hit != "" {
 			return pipeline.ScanResult{Scanner: c.Name(), Verdict: "malicious",
@@ -92,7 +103,7 @@ func (c *ClamAV) Ping(ctx context.Context) error {
 	if _, err := fmt.Fprint(conn, "zPING\x00"); err != nil {
 		return fmt.Errorf("write PING: %w", err)
 	}
-	resp, err := bufio.NewReader(conn).ReadString('\x00')
+	resp, err := bufio.NewReader(io.LimitReader(conn, clamdMaxResponse)).ReadString('\x00')
 	if err != nil {
 		return fmt.Errorf("read PONG: %w", err)
 	}
@@ -138,7 +149,7 @@ func (c *ClamAV) scanBytes(ctx context.Context, data []byte) (string, error) {
 	}
 
 	// Read response: "stream: OK\x00" or "stream: VirusName FOUND\x00" (z-protocol = NUL-terminated)
-	resp, err := bufio.NewReader(conn).ReadString('\x00')
+	resp, err := bufio.NewReader(io.LimitReader(conn, clamdMaxResponse)).ReadString('\x00')
 	if err != nil {
 		return "", fmt.Errorf("read response: %w", err)
 	}
@@ -161,12 +172,22 @@ func (c *ClamAV) scanBytes(ctx context.Context, data []byte) (string, error) {
 }
 
 func (c *ClamAV) dial(ctx context.Context) (net.Conn, error) {
+	c.mu.RLock()
+	addr := c.addr
+	timeout := c.timeout
+	c.mu.RUnlock()
+
 	dialer := &net.Dialer{}
-	conn, err := dialer.DialContext(ctx, "tcp", c.addr)
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return nil, fmt.Errorf("connect clamd %s: %w", c.addr, err)
+		return nil, fmt.Errorf("connect clamd %s: %w", addr, err)
 	}
-	conn.SetDeadline(time.Now().Add(c.timeout)) //nolint:errcheck
+	// Respect the caller's deadline: a fresh per-connection timeout would let
+	// each attachment scan start a new full budget and outlive the pipeline stage.
+	deadline := time.Now().Add(timeout)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	conn.SetDeadline(deadline) //nolint:errcheck
 	return conn, nil
 }
-

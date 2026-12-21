@@ -141,6 +141,10 @@ func (r *IPReputation) lookup(ctx context.Context, ip string, apiKey string) (db
 	}
 
 	if err := r.gdb.Write(func(tx *gorm.DB) error {
+		// Prune expired entries so the cache table stays bounded.
+		if err := tx.Where("expires_at < ?", time.Now()).Delete(&db.IPReputationCache{}).Error; err != nil {
+			return err
+		}
 		return tx.Save(&db.IPReputationCache{
 			IP:           ip,
 			AbuseScore:   apiResp.Data.AbuseConfidenceScore,

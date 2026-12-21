@@ -9,7 +9,7 @@ Authentication-Results: mx.mailhook.test;
   spf=pass smtp.mailfrom=alice@example.com;
   dkim=pass header.d=example.com;
   dmarc=pass header.from=example.com
-Received: from mail.example.com ([203.0.113.1])
+Received: from mail.example.com ([8.8.8.8])
   by mx.mailhook.test with ESMTP; Mon, 01 Jan 2024 12:00:00 +0000
 
 Hello, Bob! This is a plain text email.

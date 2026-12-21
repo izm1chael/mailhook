@@ -9,16 +9,32 @@ import (
 	"strings"
 )
 
-const threatfoxURL = "https://threatfox.abuse.ch/export/csv/recent/"
+// threatfoxURL is the ThreatFox CSV export. abuse.ch requires an Auth-Key
+// header since 21 Oct 2026. It is a variable so tests can point it at an
+// httptest server.
+var threatfoxURL = "https://threatfox.abuse.ch/export/csv/recent/"
 
-type threatfoxFeed struct{}
+type threatfoxFeed struct {
+	keyFn func() string // returns the current abuse.ch Auth-Key; may be nil
+}
 
 func (threatfoxFeed) Name() string { return "threatfox" }
 
-func (threatfoxFeed) Fetch(ctx context.Context, cacheDir string) ([]string, error) {
+func (f threatfoxFeed) authKey() string {
+	if f.keyFn == nil {
+		return ""
+	}
+	return f.keyFn()
+}
+
+func (f threatfoxFeed) Fetch(ctx context.Context, cacheDir string) ([]string, error) {
+	key := f.authKey()
+	if key == "" {
+		return nil, errAbuseCHAuthKeyMissing
+	}
 	cachePath := filepath.Join(cacheDir, "threatfox.csv")
 
-	raw, err := httpGet(ctx, threatfoxURL, "MailHook/1.0")
+	raw, err := httpGetWithAuthKey(ctx, threatfoxURL, "MailHook/1.0", key)
 	if err != nil {
 		// Fall back to local cache — do not use loadCacheFile (its .csv branch calls parseURLhaus)
 		cached, readErr := os.ReadFile(cachePath) // #nosec G304 -- cachePath is an app-controlled feed cache path, not request input

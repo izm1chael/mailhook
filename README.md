@@ -9,10 +9,17 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](app/go.mod)
 
-A self-hosted email security gateway. MailHook monitors IMAP mailboxes over IDLE, runs
-every incoming message through a multi-engine scanning pipeline, and automatically
-quarantines or deletes threats. It provides a web dashboard for review, release, audit,
-and allow/block-list management.
+A self-hosted email security gateway for isolated customer deployments. MailHook monitors
+IMAP mailboxes and connects to explicitly authorised Microsoft 365 and Google Workspace
+mailboxes through their provider APIs. Every incoming message runs through a multi-engine
+scanning and versioned policy pipeline before MailHook applies the selected provider action.
+The web dashboard supports review, release, named operators, MFA/RBAC, audit, connector
+health, policy simulation, dead-letter replay, notifications, and allow/block-list management.
+
+> **MailHook is a mailbox client, not an SMTP MTA.** It does not listen for, accept or relay
+> inbound SMTP mail. It reads mail from mailboxes it is configured to monitor (IMAP IDLE or
+> provider APIs) and acts on it through the same provider. If you need an SMTP front door,
+> put your existing mail server or relay in front of the mailboxes MailHook watches.
 
 MailHook ships as a single Go binary (CGO is used for YARA) and runs alongside Rspamd and
 ClamAV. This README is the full documentation: it covers features, architecture, every
@@ -45,20 +52,36 @@ supported installation and deployment method, configuration, operations, and dev
 
 ## Overview
 
-MailHook connects to one or more IMAP accounts, watches the inbox using IMAP IDLE, and
-processes new mail as it arrives. Each message is scanned concurrently by a set of
-engines, a verdict engine combines the results, and MailHook takes an IMAP action:
-leave the message in place, flag it, move it to a quarantine folder, or delete it.
-Operators review and manage quarantined mail through the built-in web dashboard.
+MailHook connects to one or more mailbox providers. IMAP accounts use IDLE plus a
+recovery sweep. Microsoft 365 mailboxes use Microsoft Graph delta reconciliation and
+Google Workspace mailboxes use Gmail history reconciliation; optional provider notifications
+reduce latency. Each message is normalized
+behind a provider-neutral identity, scanned concurrently, and then left, flagged, moved to
+quarantine, released, or deleted through the originating provider adapter.
 
-Everything is stored locally in SQLite. There is no external database and no cloud
-dependency, although optional reputation services (VirusTotal, AbuseIPDB) can be enabled
-with API keys.
+Everything is stored locally in SQLite. The supported enterprise-pilot topology is one
+isolated MailHook deployment per customer organisation. Reputation services such as
+VirusTotal and AbuseIPDB remain optional.
 
 ## Features
 
+- Provider-neutral mailbox ingestion and action contracts, preserving opaque provider
+  message IDs without forcing them into IMAP UID semantics.
 - IMAP IDLE ingestion for one or more mailboxes, with a periodic recovery sweep that
   catches anything missed during reconnects.
+- Microsoft 365 Graph ingestion for explicitly authorised mailboxes: Entra application
+  OAuth, durable message delta cursors, optional webhooks and lifecycle notifications,
+  raw MIME retrieval, quarantine-folder actions, throttling state, and connector health.
+- Google Workspace ingestion using service-account domain-wide delegation: durable Gmail
+  history cursors, optional Pub/Sub push acceleration, raw MIME retrieval, label-based
+  quarantine/release, watch renewal, throttling state, and connector health.
+- Named users with admin, analyst, auditor, and viewer roles; TOTP MFA; active-session
+  visibility and revocation; and a fail-safe that preserves at least one active administrator.
+- Immutable versioned policy documents with monitor/enforce modes, connector/mailbox
+  assignment, policy simulation, recorded matches, analyst feedback, and explainable risk.
+- Enterprise detections for protected-domain lookalikes, VIP display-name impersonation,
+  Reply-To mismatch, explicit SPF/DKIM/DMARC failures, QR-linked threats, dangerous or
+  encrypted ZIP members, malformed archives, and archive expansion bombs.
 - A concurrent, multi-engine scanning pipeline run per message:
   - Rspamd for spam scoring, ClamAV for malware, YARA for custom rules.
   - URL threat feeds: URLhaus, OpenPhish, PhishTank, ThreatFox (kept in an in-memory index).
@@ -83,29 +106,41 @@ with API keys.
 ## Architecture
 
 ```
-         IMAP (IDLE)                          +-------------+
-   mailbox ------------------>  MailHook  --->|   Rspamd    |
-                                 |    |        +-------------+
-   quarantine / delete <---------+    +------->|   ClamAV    |
-        (IMAP actions)            scanners      +-------------+
-                                 |
-                                 +-- SQLite (scans, audit, allow/block lists)
-                                 +-- Web dashboard (HTTP, CSP, SSE)
+ IMAP IDLE / recovery -----------+
+                                  |
+ Microsoft Graph delta/webhook ---+--> provider-neutral message --> scanners + policy
+                                  |                                  |
+ Gmail history / Pub/Sub ---------+                                  v
+                                                            provider action
+                                                                  |
+                                +-------------------------+---------+----------+
+                                |                         |                    |
+                              SQLite                 Web dashboard      Rspamd/ClamAV/YARA
 ```
 
-MailHook talks to Rspamd over HTTP and to ClamAV over the clamd TCP protocol. In the
-recommended Docker deployment these run as separate containers on a private network. In
-the all-in-one image they run as supervised processes inside a single container. On a
-bare host they run as their own services.
+Provider notifications are acceleration signals rather than the source of truth. Each API
+connector keeps a durable recovery cursor and idempotent message receipts. MailHook talks
+to Rspamd over HTTP and to ClamAV over the clamd TCP protocol. The recommended enterprise
+pilot uses one isolated deployment, database, data directory, and encryption key per
+customer organisation.
 
 ## Requirements
 
 - A host that can run either Docker (recommended) or a Linux service.
 - Rspamd and ClamAV reachable from MailHook.
 - For source builds: Go 1.26 or newer, a C toolchain, and libyara 4.3 or newer.
-- A mailbox that supports IMAP with IDLE.
+- At least one of:
+  - a mailbox that supports IMAP with IDLE; or
+  - a Microsoft 365 tenant with an Entra application, administrator consent for the
+    required Graph permission, explicit mailbox scope, and optional public HTTPS webhook
+    ingress; or
+  - a Google Workspace tenant with a service account, administrator-approved domain-wide
+    delegation for Gmail modify access, explicit mailbox scope, and optional Pub/Sub push.
 
 Default ports: web dashboard `8080`, Rspamd `11333`, ClamAV `3310`.
+
+Third-party threat feeds, reputation APIs, bundled components and AI model/data licences are
+documented in [`docs/LICENSING.md`](docs/LICENSING.md) - review it before a commercial deployment.
 
 ## Generating the required secrets
 
@@ -125,7 +160,9 @@ htpasswd -nbBC 12 admin 'your-strong-password' | cut -d: -f2
 
 These map to `MAILHOOK_CSRF_SECRET`, `MAILHOOK_DB_ENCRYPTION_KEY`, and
 `MAILHOOK_ADMIN_PASSWORD_BCRYPT`. The Makefile target `make setup-password` can generate
-the bcrypt hash for you.
+the bcrypt hash for you. New installations may also assign a stable
+`MAILHOOK_DB_ENCRYPTION_KEY_ID`; otherwise MailHook derives a non-secret identifier from
+the key fingerprint.
 
 ## Installation and deployment
 
@@ -257,16 +294,21 @@ runtime libyara dependency is required.
 
 ## Configuration reference
 
-Global settings come from environment variables. Per-account IMAP settings come from a
-YAML file (`config.yaml`). See `.env.example` and `config.example.yaml` for the complete,
-commented set. The most important variables:
+Global settings and Microsoft 365/Google Workspace bootstrap values come from environment
+variables or the protected Enterprise operations page. Per-account IMAP settings come from
+`config.yaml`. IMAP is optional for an API-only deployment. See `.env.example`,
+`config.example.yaml`, [`docs/MICROSOFT365-SETUP.md`](docs/MICROSOFT365-SETUP.md), and
+[`docs/GOOGLE-WORKSPACE-SETUP.md`](docs/GOOGLE-WORKSPACE-SETUP.md).
+The most important variables:
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `MAILHOOK_ADMIN_USER` | `admin` | Dashboard username |
 | `MAILHOOK_ADMIN_PASSWORD_BCRYPT` | (required) | Bcrypt hash of the admin password |
 | `MAILHOOK_CSRF_SECRET` | (required) | HMAC key for CSRF tokens, 32+ chars |
-| `MAILHOOK_DB_ENCRYPTION_KEY` | (required) | 64-hex-char AES-256 key for secrets at rest |
+| `MAILHOOK_DB_ENCRYPTION_KEY` | (required) | 64-hex-char active AES-256 key for secrets at rest |
+| `MAILHOOK_DB_ENCRYPTION_KEY_ID` | derived | Stable identifier for the active encryption key |
+| `MAILHOOK_DB_ENCRYPTION_PREVIOUS_KEYS` | empty | Comma-separated `id:64hex` keys accepted during rotation |
 | `MAILHOOK_LISTEN` | `0.0.0.0:8080` | Web listen address |
 | `MAILHOOK_RSPAMD_URL` | `http://rspamd:11333` | Rspamd endpoint |
 | `MAILHOOK_CLAMAV_ADDR` | `clamav:3310` | ClamAV (clamd) address |
@@ -282,9 +324,24 @@ commented set. The most important variables:
 | `MAILHOOK_TRUSTED_PROXIES` | empty | CIDRs whose `X-Forwarded-For` is trusted |
 | `MAILHOOK_METRICS_ALLOWED_CIDRS` | `127.0.0.1/32,::1/128` | CIDRs allowed to reach `/metrics` and `/api/scan` |
 | `MAILHOOK_TRUSTED_AUTHSERV_ID` | empty | authserv-id whose `Authentication-Results` are trusted |
-| `MAILHOOK_REDACT_WEBHOOK_PII` | `false` | Mask From and Subject in ntfy/webhook payloads |
+| `MAILHOOK_REDACT_WEBHOOK_PII` | `true` | Mask From and Subject in ntfy/webhook payloads |
 | `MAILHOOK_INSECURE_COOKIES` | `false` | Disable the Secure cookie flag (local HTTP dev only) |
 | `MAILHOOK_LOG_LEVEL` / `MAILHOOK_LOG_FORMAT` | `info` / `json` | Logging |
+| `MAILHOOK_M365_ENABLED` | `false` | Reconcile Microsoft 365 bootstrap settings into encrypted database records |
+| `MAILHOOK_M365_TENANT_ID` | empty | Entra directory/tenant ID |
+| `MAILHOOK_M365_CLIENT_ID` | empty | Entra application/client ID |
+| `MAILHOOK_M365_CLIENT_SECRET` | empty | Bootstrap client secret; remove after successful encrypted provisioning |
+| `MAILHOOK_M365_MAILBOXES` | empty | Explicit comma-separated mailbox allowlist |
+| `MAILHOOK_M365_INITIAL_LOOKBACK` | `15m` | First delta reconciliation window, maximum 30 days |
+| `MAILHOOK_ENTERPRISE_SYNC_INTERVAL` | `1m` | Durable API connector reconciliation interval |
+| `MAILHOOK_PUBLIC_BASE_URL` | empty | Public HTTPS origin for Graph notification subscriptions; blank uses polling only |
+| `MAILHOOK_GOOGLE_ENABLED` | `false` | Reconcile Google Workspace bootstrap settings into encrypted database records |
+| `MAILHOOK_GOOGLE_SERVICE_ACCOUNT_FILE` | empty | Mounted service-account JSON used for bootstrap provisioning |
+| `MAILHOOK_GOOGLE_MAILBOXES` | empty | Explicit comma-separated Gmail mailbox allowlist |
+| `MAILHOOK_GOOGLE_PUBSUB_TOPIC` | empty | Full Pub/Sub topic name; blank uses history polling only |
+| `MAILHOOK_GOOGLE_PUBSUB_VERIFICATION_TOKEN` | empty | 32+ character secret bound to the push endpoint |
+| `MAILHOOK_PROTECTED_DOMAINS` | empty | Domains included in lookalike detection |
+| `MAILHOOK_VIP_IDENTITIES` | empty | Semicolon-separated VIP display-name/address authorisations |
 
 Per-account IMAP configuration (`config.yaml`):
 
@@ -303,6 +360,29 @@ accounts:
 Account passwords in `config.yaml` are migrated into the database on startup and encrypted
 at rest with `MAILHOOK_DB_ENCRYPTION_KEY`. Accounts can also be managed at runtime from
 the Settings page in the dashboard.
+
+### Rotating the database encryption key
+
+Encrypted values use a versioned AES-GCM envelope containing a key identifier. To rotate
+the key without losing stored credentials:
+
+1. Back up the data directory.
+2. Move the current key into `MAILHOOK_DB_ENCRYPTION_PREVIOUS_KEYS` as `old-id:old-key`.
+3. Set a new `MAILHOOK_DB_ENCRYPTION_KEY` and `MAILHOOK_DB_ENCRYPTION_KEY_ID`.
+4. Start MailHook once. It decrypts supported sensitive rows with the previous key and
+   writes them back with the active key.
+5. Verify accounts and integrations, take another backup, then remove the previous key.
+
+Example:
+
+```env
+MAILHOOK_DB_ENCRYPTION_KEY_ID=primary-2026-08
+MAILHOOK_DB_ENCRYPTION_KEY=<new 64-hex key>
+MAILHOOK_DB_ENCRYPTION_PREVIOUS_KEYS=primary-2026-05:<old 64-hex key>
+```
+
+The session migration intentionally invalidates existing browser sessions once because
+older releases stored bearer tokens rather than token digests. Users simply sign in again.
 
 ## The AI scanner tier (optional)
 
@@ -369,8 +449,8 @@ feeds refresh on the interval set by `MAILHOOK_FEED_REFRESH_INTERVAL` (default 6
 can be refreshed on demand from the Settings page.
 
 Backups: the SQLite database and the `emls` directory under the data dir hold all state.
-Back up `MAILHOOK_DATA_DIR` (and keep `MAILHOOK_DB_ENCRYPTION_KEY` safe, since stored
-credentials cannot be decrypted without it).
+Back up `MAILHOOK_DATA_DIR` and retain every encryption key that is still referenced by a
+backup. Stored credentials cannot be decrypted without the corresponding key.
 
 Updating a Docker deployment:
 
@@ -378,6 +458,40 @@ Updating a Docker deployment:
 git pull
 docker compose up -d --build
 ```
+
+## Repository protection
+
+The ZIP includes a recommended GitHub ruleset in `.github/rulesets/main.json`. Repository
+settings cannot be enforced by source files alone. After pushing the replacement tree, an
+owner with the GitHub CLI authenticated can apply or update it with:
+
+```bash
+./scripts/apply-github-ruleset.sh OWNER/REPOSITORY
+```
+
+The ruleset requires a pull request, one approval, resolved conversations, linear history,
+and the named CI and CodeQL checks. Automatic merging on review submission has been
+removed.
+
+## Corporate mailbox connectors
+
+This release combines the enterprise pilot-readiness, Google Workspace, and detection/policy
+stages. It supports IMAP, Microsoft 365, and Google Workspace inside one isolated customer
+deployment, plus named users, TOTP MFA, four RBAC roles, attributable audit records,
+connector setup, dead-letter replay, encrypted notification channels, immutable policy
+versions, monitor/enforce rollout, simulation, and analyst feedback.
+
+It is intentionally **not** a shared multi-tenant SaaS control plane. Deploy one isolated
+instance per customer organisation. This is the supported product boundary and avoids
+cross-customer data, keys, queues, and failure domains.
+
+Setup and operations:
+
+- [`docs/ENTERPRISE-SUITE.md`](docs/ENTERPRISE-SUITE.md)
+- [`docs/MICROSOFT365-SETUP.md`](docs/MICROSOFT365-SETUP.md)
+- [`docs/GOOGLE-WORKSPACE-SETUP.md`](docs/GOOGLE-WORKSPACE-SETUP.md)
+- [`docs/POLICY-AND-DETECTIONS.md`](docs/POLICY-AND-DETECTIONS.md)
+- [`docs/PILOT-RUNBOOK.md`](docs/PILOT-RUNBOOK.md)
 
 ## Using the dashboard
 
@@ -387,8 +501,12 @@ docker compose up -d --build
 - Lists: manage allow and block lists by address or domain, including bulk import.
 - Stats: per-verdict and per-sender breakdowns over time.
 - Audit: a record of every automated and manual action.
-- Settings: thresholds, API keys, notifications, scanner toggles, endpoints, accounts,
-  and password change.
+- Settings: connector health, thresholds, API keys, scanner toggles, endpoints, IMAP
+  accounts, and password change.
+- Enterprise operations: Microsoft 365 and Google Workspace setup, encrypted notification
+  channels, connector health, pending/failed ingestion, dead-letter replay, and audit.
+- Users & MFA: named operators, RBAC, TOTP setup, active sessions, and revocation.
+- Policies: immutable versions, monitor/enforce mode, assignments, and policy simulation.
 
 ## Development
 
@@ -414,7 +532,10 @@ Docker image builds: `make docker-build`, `make docker-build-ai`,
 app/                       Go source
   pipeline/                message parsing, scanner fan-out, verdict engine
   scanners/                rspamd, clamav, yara, urlcheck, urlunshorten, nrd, vt, ...
-  imap/                    IMAP listener, actions, recovery, manager
+  connectors/              provider-neutral contracts, Microsoft 365 and Google clients
+  enterprise/              provisioning, durable event/cursor runtime, provider webhooks
+  policy/                  versioned policy validation, risk signals, simulation, enforcement
+  imap/                    IMAP listener, provider adapter, recovery, manager
   web/                     HTTP server, handlers, templates, embedded static assets
   db/                      models, migrations, SQLite access, at-rest encryption
   config/                  configuration loading and validation
@@ -433,7 +554,8 @@ docker-compose.bench.yml   benchmarking stack
 
 ## Security model
 
-- Admin authentication uses bcrypt with per-IP login rate-limiting and lockout.
+- Named operator authentication uses bcrypt with per-IP login rate-limiting and lockout;
+  TOTP MFA and role-based authorization are available for enterprise administration.
 - Sessions are HttpOnly, SameSite=Strict cookies; CSRF uses a signed double-submit token.
 - The dashboard sets a nonce-based CSP with no `unsafe-inline` and no `unsafe-eval`,
   plus `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, and HSTS.

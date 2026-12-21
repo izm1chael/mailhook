@@ -1,0 +1,194 @@
+{{define "ato.html"}}<!DOCTYPE html>
+<html lang="{{.Lang}}" dir="{{.Dir}}">
+<head>{{template "head" .}}</head>
+<body class="bg-gray-100 text-gray-900 min-h-screen dark:bg-gray-900 dark:text-gray-100">
+{{template "nav" .}}
+<main class="max-w-7xl mx-auto px-4 py-6">
+
+  <div class="flex items-center justify-between mb-5">
+    <h1 class="text-xl font-semibold text-gray-900 dark:text-gray-100">
+      {{t "ato.title"}}
+      <span class="text-gray-400 font-normal text-base">({{tn "ato.events" .Total}})</span>
+    </h1>
+    <a href="/api/ato" class="text-sm bg-gray-100 hover:bg-gray-200 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-700 dark:text-gray-300 px-3 py-2 rounded-lg transition-colors">{{t "cases.jsonAPI"}}</a>
+  </div>
+
+  <p class="text-sm text-gray-500 dark:text-gray-400 mb-5">
+    {{t "ato.subtitle"}}
+  </p>
+
+  <!-- Per-mailbox cards -->
+  <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 mb-5">
+    {{range .Summaries}}
+    <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-4">
+      <div class="flex items-start justify-between gap-2">
+        <span class="font-mono text-xs text-gray-700 dark:text-gray-300 break-all">{{.MailboxAddress}}</span>
+        <a href="/ato?mailbox={{.MailboxAddress}}" class="text-xs text-blue-600 dark:text-blue-400 hover:underline shrink-0">{{t "ato.view"}}</a>
+      </div>
+      <div class="mt-3 flex flex-wrap gap-1.5 text-xs">
+        <span class="px-2 py-0.5 rounded bg-red-100 text-red-800">{{t "ato.critical" .Critical}}</span>
+        <span class="px-2 py-0.5 rounded bg-orange-100 text-orange-800">{{t "ato.high" .High}}</span>
+        <span class="px-2 py-0.5 rounded bg-blue-100 text-blue-800">{{t "ato.open" .Open}}</span>
+        <span class="px-2 py-0.5 rounded bg-amber-100 text-amber-800">{{t "ato.ackCount" .Acknowledged}}</span>
+        <span class="px-2 py-0.5 rounded bg-green-100 text-green-800">{{t "ato.resolved" .Resolved}}</span>
+      </div>
+      <div class="mt-2 text-xs text-gray-400">{{t "ato.lastSeen" (.LastSeen.Format "Jan 02 15:04")}}</div>
+    </div>
+    {{else}}
+    <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-4 text-sm text-gray-400">
+      {{t "ato.none"}}
+    </div>
+    {{end}}
+  </div>
+
+  <!-- Poll health -->
+  {{if .States}}
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-4 mb-5">
+    <h2 class="text-sm font-semibold text-gray-700 dark:text-gray-300 mb-2">{{t "ato.pollingHealth"}}</h2>
+    <ul class="space-y-1 text-xs">
+      {{range .States}}
+      <li class="flex flex-wrap items-center gap-2">
+        <span class="px-2 py-0.5 rounded font-medium
+          {{if eq .Status "healthy"}}bg-green-100 text-green-800
+          {{else if eq .Status "forbidden"}}bg-red-100 text-red-800
+          {{else}}bg-amber-100 text-amber-800{{end}}">{{.Status}}</span>
+        <span class="font-mono text-gray-600 dark:text-gray-300">{{.MailboxAddress}}</span>
+        {{if .LastSuccessAt}}<span class="text-gray-400">{{t "ato.lastSuccess" (.LastSuccessAt.Format "Jan 02 15:04")}}</span>{{end}}
+        {{if .LastError}}<span class="text-red-600 dark:text-red-400 break-all">{{.LastError}}</span>{{end}}
+      </li>
+      {{end}}
+    </ul>
+  </div>
+  {{end}}
+
+  <!-- Filter bar -->
+  <form method="GET" class="flex flex-wrap gap-2 mb-4 items-end">
+    <select name="status" class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600">
+      <option value="" {{if eq (index .Filters "status") ""}}selected{{end}}>{{t "cases.allStatuses"}}</option>
+      {{range .StatusOptions}}<option value="{{.}}" {{if eq (index $.Filters "status") .}}selected{{end}}>{{.}}</option>{{end}}
+    </select>
+    <select name="severity" class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600">
+      <option value="" {{if eq (index .Filters "severity") ""}}selected{{end}}>{{t "cases.allSeverities"}}</option>
+      {{range .SeverityOptions}}<option value="{{.}}" {{if eq (index $.Filters "severity") .}}selected{{end}}>{{.}}</option>{{end}}
+    </select>
+    <select name="kind" class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600">
+      <option value="" {{if eq (index .Filters "kind") ""}}selected{{end}}>{{t "ato.allKinds"}}</option>
+      {{range .KindOptions}}<option value="{{.}}" {{if eq (index $.Filters "kind") .}}selected{{end}}>{{.}}</option>{{end}}
+    </select>
+    <input type="text" name="mailbox" value="{{index .Filters "mailbox"}}" placeholder="{{t "ato.mailboxPlaceholder"}}"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 w-56">
+    <input type="date" name="from_date" value="{{index .Filters "from_date"}}"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600">
+    <input type="date" name="to_date" value="{{index .Filters "to_date"}}"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600">
+    <button type="submit" class="text-sm bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg transition-colors">{{t "common.filter"}}</button>
+    <a href="/ato" class="text-sm text-gray-500 hover:text-gray-700 dark:hover:text-gray-300 px-3 py-2">{{t "common.clear"}}</a>
+  </form>
+
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm overflow-hidden">
+    <div class="overflow-x-auto">
+      <table class="min-w-full text-sm">
+        <thead class="bg-gray-50 dark:bg-gray-700 text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">
+          <tr>
+            <th class="px-4 py-3 text-left">{{t "cases.severity"}}</th>
+            <th class="px-4 py-3 text-left">{{t "ato.thMailboxKind"}}</th>
+            <th class="px-4 py-3 text-left">{{t "ato.thWhy"}}</th>
+            <th class="px-4 py-3 text-right">{{t "ato.thRisk"}}</th>
+            <th class="px-4 py-3 text-left">{{t "ato.thSeen"}}</th>
+            <th class="px-4 py-3 text-left">{{t "common.status"}}</th>
+            <th class="px-4 py-3 text-right">{{t "common.actions"}}</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-gray-50 dark:divide-gray-700">
+          {{range .Events}}
+          <tr class="hover:bg-gray-50 dark:hover:bg-gray-700 align-top">
+            <td class="px-4 py-3">
+              <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium
+                {{if eq .Severity "critical"}}bg-red-100 text-red-800
+                {{else if eq .Severity "high"}}bg-orange-100 text-orange-800
+                {{else if eq .Severity "medium"}}bg-amber-100 text-amber-800
+                {{else}}bg-gray-100 text-gray-600{{end}}">{{.Severity}}</span>
+              {{if .CorrelatedScanID}}
+              <a href="/?scan={{.CorrelatedScanID}}" class="block mt-1 text-xs text-red-600 dark:text-red-400 hover:underline">{{t "ato.correlatedScan" .CorrelatedScanID}}</a>
+              {{end}}
+              {{if .CaseID}}
+              <a href="/cases/{{.CaseID}}" class="block mt-1 text-xs text-blue-600 dark:text-blue-400 hover:underline">{{t "ato.case" .CaseID}}</a>
+              {{end}}
+            </td>
+            <td class="px-4 py-3">
+              <div class="font-mono text-xs text-gray-700 dark:text-gray-300 break-all">{{.MailboxAddress}}</div>
+              <div class="text-xs text-gray-500 dark:text-gray-400 mt-0.5">{{.Kind}} · {{.Provider}}</div>
+            </td>
+            <td class="px-4 py-3 max-w-md">
+              <ul class="text-xs text-gray-600 dark:text-gray-300 space-y-0.5">
+                {{range .Reasons}}<li>{{.}}</li>{{end}}
+              </ul>
+              {{if .Targets}}
+              <div class="mt-1 text-xs text-gray-400 font-mono break-all">{{t "ato.targets"}} {{range $i, $t := .Targets}}{{if $i}}, {{end}}{{$t}}{{end}}</div>
+              {{end}}
+              {{if .Correlation}}
+              <div class="mt-1 text-xs text-red-600 dark:text-red-400">{{.Correlation.Verdict}} {{t "common.scan"}} #{{.Correlation.ScanID}}: {{.Correlation.Reason}}</div>
+              {{end}}
+            </td>
+            <td class="px-4 py-3 text-right font-mono text-xs text-gray-500 dark:text-gray-400">{{printf "%.1f" .RiskScore}}</td>
+            <td class="px-4 py-3 text-xs text-gray-500 dark:text-gray-400 whitespace-nowrap">
+              {{.FirstSeen.Format "Jan 02 15:04"}}<br>{{.LastSeen.Format "Jan 02 15:04"}}
+            </td>
+            <td class="px-4 py-3">
+              <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium
+                {{if eq .Status "open"}}bg-blue-100 text-blue-800
+                {{else if eq .Status "acknowledged"}}bg-amber-100 text-amber-800
+                {{else}}bg-green-100 text-green-800{{end}}">{{.Status}}</span>
+            </td>
+            <td class="px-4 py-3 text-right" x-data="atoAction({{.ID}})">
+              <div class="flex justify-end gap-1">
+                {{if eq .Status "open"}}
+                <button type="button" @click="act('acknowledge')" :disabled="busy"
+                  class="text-xs bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-white px-2 py-1 rounded transition-colors">{{t "ato.ack"}}</button>
+                {{end}}
+                {{if ne .Status "resolved"}}
+                <button type="button" @click="act('resolve')" :disabled="busy"
+                  class="text-xs bg-green-600 hover:bg-green-700 disabled:opacity-50 text-white px-2 py-1 rounded transition-colors">{{t "ato.resolve"}}</button>
+                {{end}}
+              </div>
+            </td>
+          </tr>
+          {{else}}
+          <tr><td colspan="7" class="px-4 py-8 text-center text-gray-400">{{t "ato.noneEvents"}}</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{if gt .Pages 1}}
+    <div class="flex items-center justify-between px-4 py-3 border-t border-gray-100 dark:border-gray-700 text-sm">
+      <span class="text-gray-500 dark:text-gray-400">{{t "common.page" .Page .Pages}}</span>
+      <div class="flex gap-2">
+        {{if .PrevURL}}<a href="{{.PrevURL}}" class="px-3 py-1 rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-700">{{t "common.prev"}}</a>{{end}}
+        {{if .NextURL}}<a href="{{.NextURL}}" class="px-3 py-1 rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-700">{{t "common.next"}}</a>{{end}}
+      </div>
+    </div>
+    {{end}}
+  </div>
+</main>
+{{template "scripts" .}}
+<script nonce="{{.Nonce}}">
+document.addEventListener('alpine:init', () => {
+  Alpine.data('atoAction', (eventID) => ({
+    eventID,
+    busy: false,
+    async act(action) {
+      if (this.busy) return;
+      this.busy = true;
+      try {
+        await apiPost('/api/ato/' + this.eventID + '/' + action);
+        location.reload();
+      } catch (e) {
+        alert(t('js.atoActionFailed') + ' ' + e.message);
+        this.busy = false;
+      }
+    },
+  }))
+})
+</script>
+</body>
+</html>{{end}}

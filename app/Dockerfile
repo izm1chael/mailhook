@@ -3,6 +3,7 @@
 FROM golang:1.26.3-bookworm@sha256:386d475a660466863d9f8c766fec64d7fdad3edac2c6a05020c09534d71edb4b AS builder
 
 ARG YARA_VERSION=4.5.2
+ARG YARA_COMMIT=688268d83983a0d61bb68ef3d8dfd28102b7d1b4
 
 RUN apt-get update -qq && \
     apt-get install -y --no-install-recommends \
@@ -16,16 +17,17 @@ RUN apt-get update -qq && \
         libjansson-dev \
         pkg-config \
         ca-certificates \
-        wget \
+        git \
     && rm -rf /var/lib/apt/lists/*
 
 # Compile YARA from source (Debian 12 repo only has 4.2.3).
 RUN set -eux; \
-    cd /tmp; \
-    wget -qO yara.tar.gz \
-      "https://github.com/VirusTotal/yara/archive/refs/tags/v${YARA_VERSION}.tar.gz"; \
-    tar -xzf yara.tar.gz; \
-    cd "yara-${YARA_VERSION}"; \
+    git init /tmp/yara; \
+    cd /tmp/yara; \
+    git remote add origin https://github.com/VirusTotal/yara.git; \
+    git fetch --depth 1 origin "refs/tags/v${YARA_VERSION}:refs/tags/v${YARA_VERSION}"; \
+    test "$(git rev-list -n 1 "v${YARA_VERSION}")" = "${YARA_COMMIT}"; \
+    git checkout --detach "${YARA_COMMIT}"; \
     autoreconf -fiv; \
     ./configure \
         --enable-magic \
@@ -35,7 +37,7 @@ RUN set -eux; \
         --prefix=/usr/local; \
     make -j"$(nproc)"; \
     make install; \
-    rm -rf /tmp/yara*
+    rm -rf /tmp/yara
 
 WORKDIR /src
 COPY go.mod go.sum ./
@@ -46,7 +48,7 @@ ARG VERSION=dev
 # yara_static links libyara.a; runtime needs libmagic + libssl (shared).
 RUN PKG_CONFIG_PATH=/usr/local/lib/pkgconfig \
     CGO_ENABLED=1 GOOS=linux go build \
-    -tags yara_static \
+    -tags "yara_static sqlite_fts5" \
     -trimpath \
     "-ldflags=-s -w -X main.version=${VERSION}" \
     -o /out/mailhook \

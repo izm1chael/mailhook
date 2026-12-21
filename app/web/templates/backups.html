@@ -1,0 +1,248 @@
+{{define "backups.html"}}<!DOCTYPE html>
+<html lang="{{.Lang}}" dir="{{.Dir}}">
+<head>{{template "head" .}}</head>
+<body class="bg-gray-100 text-gray-900 min-h-screen dark:bg-gray-900 dark:text-gray-100">
+{{template "nav" .}}
+<main class="max-w-5xl mx-auto px-4 py-6 space-y-5">
+
+  <h1 class="text-xl font-semibold text-gray-900 dark:text-gray-100">{{t "backup.title"}}</h1>
+
+  {{if .Pending}}
+  <div class="rounded-xl border border-amber-300 bg-amber-50 p-4 text-amber-900 dark:bg-amber-900/20 dark:text-amber-200 dark:border-amber-700">
+    <p class="font-medium">{{t "backup.pending"}}</p>
+    <p class="text-xs mt-1 break-all">{{.Pending.Staged}} · sha256 {{.Pending.SHA256}} · {{t "backup.schemaVersion" .Pending.SchemaVersion}}</p>
+    <button id="cancel-restore" type="button"
+      class="mt-3 px-3 py-1.5 rounded-lg border border-amber-400 text-sm hover:bg-amber-100 dark:hover:bg-amber-900/40">
+      {{t "backup.cancelRestore"}}
+    </button>
+  </div>
+  {{end}}
+
+  {{if .AnchorStale}}
+  <div class="rounded-xl border border-amber-300 bg-amber-50 p-4 text-amber-900 dark:bg-amber-900/20 dark:text-amber-200 dark:border-amber-700">
+    <p class="text-sm">{{t "backup.anchorStale"}}</p>
+    <p class="text-xs mt-1">{{.AnchorStale.Actor}} · {{date .AnchorStale.Since}} · {{t "backup.schemaVersion" .AnchorStale.SchemaVersion}}</p>
+    <button id="ack-anchor" type="button"
+      class="mt-3 px-3 py-1.5 rounded-lg border border-amber-400 text-sm hover:bg-amber-100 dark:hover:bg-amber-900/40">
+      {{t "backup.acknowledge"}}
+    </button>
+  </div>
+  {{end}}
+
+  <p id="backup-flash" class="text-sm" aria-live="polite"></p>
+
+  {{if .Supported}}
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-5">
+    <div class="flex items-center justify-between gap-3 mb-4">
+      <div>
+        <h2 class="font-semibold text-gray-800 dark:text-gray-200">{{t "backup.title"}}</h2>
+        <p class="text-sm text-gray-500 dark:text-gray-400">{{t "backup.help"}}</p>
+      </div>
+      <button id="create-backup" type="button"
+        class="px-4 py-2 bg-gray-900 text-white text-sm rounded-lg hover:bg-gray-700">{{t "backup.create"}}</button>
+    </div>
+    {{if .BackupsError}}<p class="text-sm text-red-600">{{.BackupsError}}</p>{{end}}
+    {{if .Backups}}
+    <div class="overflow-x-auto">
+      <table class="w-full text-sm">
+        <thead>
+          <tr class="text-left text-xs uppercase text-gray-500 dark:text-gray-400 border-b border-gray-200 dark:border-gray-700">
+            <th class="py-2 pr-3">{{t "backup.file"}}</th>
+            <th class="py-2 pr-3">{{t "backup.size"}}</th>
+            <th class="py-2 pr-3">{{t "backup.createdAt"}}</th>
+            <th class="py-2 pr-3">{{t "backup.status"}}</th>
+            <th class="py-2"></th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .Backups}}
+          <tr class="border-b border-gray-100 dark:border-gray-700 last:border-0">
+            <td class="py-2 pr-3 font-mono text-xs break-all">{{.Name}}</td>
+            <td class="py-2 pr-3 whitespace-nowrap">{{.SizeLabel}}</td>
+            <td class="py-2 pr-3 whitespace-nowrap">{{date .ModTime}}</td>
+            <td class="py-2 pr-3 whitespace-nowrap">
+              {{if .Verified}}
+              <span class="text-green-700 dark:text-green-400">{{t "backup.verified"}}</span>
+              {{else}}
+              <span class="text-red-600 dark:text-red-400" title="{{.Error}}">{{t "backup.unverified"}}</span>
+              {{end}}
+              · {{t "backup.schemaVersion" .SchemaVersion}}
+            </td>
+            <td class="py-2 text-right whitespace-nowrap space-x-3">
+              <a class="text-blue-600 hover:underline" href="/api/backups/{{.Name}}">{{t "backup.download"}}</a>
+              <button type="button" data-restore="{{.Name}}" class="text-amber-600 hover:underline">{{t "backup.restore"}}</button>
+              <button type="button" data-delete="{{.Name}}" class="text-red-500 hover:underline">{{t "backup.delete"}}</button>
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{else}}
+    <p class="text-sm text-gray-400">{{t "backup.empty"}}</p>
+    {{end}}
+  </div>
+
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-5">
+    <h2 class="font-semibold text-gray-800 dark:text-gray-200">{{t "backup.upload"}}</h2>
+    <p class="text-sm text-gray-500 dark:text-gray-400 mt-1">{{t "backup.uploadHelp"}}</p>
+    <div class="mt-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-900/20 dark:text-amber-200 dark:border-amber-700">
+      {{t "backup.warning"}}
+    </div>
+    <div id="restore-dropzone"
+      class="mt-4 rounded-xl border-2 border-dashed border-gray-300 dark:border-gray-600 p-6 text-center">
+      <input id="restore-file" type="file" accept=".db,application/vnd.sqlite3,application/octet-stream" class="hidden">
+      <p class="text-sm text-gray-500 dark:text-gray-400">{{t "backup.dropHint"}}</p>
+      <p id="restore-picked" class="text-xs text-gray-400 mt-1"></p>
+      <div class="mt-3 flex items-center justify-center gap-2">
+        <button type="button" id="restore-pick"
+          class="px-3 py-1.5 border border-gray-300 dark:border-gray-600 text-sm rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700">
+          {{t "backup.chooseFile"}}
+        </button>
+        <button type="button" id="restore-open-empty"
+          class="px-3 py-1.5 bg-amber-600 text-white text-sm rounded-lg hover:bg-amber-700">
+          {{t "backup.restore"}}
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Restore confirmation modal: typed RESTORE + password + explicit force. -->
+  <div id="restore-modal" class="hidden fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+    <div class="w-full max-w-lg rounded-xl bg-white dark:bg-gray-800 p-5 shadow-xl">
+      <h2 class="font-semibold text-gray-800 dark:text-gray-200">{{t "backup.restore"}}</h2>
+      <p class="mt-2 text-sm text-amber-800 dark:text-amber-200">{{t "backup.warning"}}</p>
+      <form id="restore-form" class="mt-4 space-y-3">
+        <input id="restore-name" type="text" readonly placeholder="{{t "backup.noSelection"}}"
+          class="w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-transparent px-3 py-2 text-sm">
+        <div class="grid sm:grid-cols-2 gap-3">
+          <label class="text-sm">{{t "backup.confirmLabel"}}
+            <input id="restore-confirm" type="text" autocomplete="off" spellcheck="false"
+              class="mt-1 w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-transparent px-3 py-2 text-sm">
+          </label>
+          <label class="text-sm">{{t "backup.password"}}
+            <input id="restore-password" type="password" autocomplete="current-password"
+              class="mt-1 w-full rounded-lg border border-gray-300 dark:border-gray-600 bg-transparent px-3 py-2 text-sm">
+          </label>
+        </div>
+        <label class="flex items-start gap-2 text-sm text-gray-600 dark:text-gray-300">
+          <input id="restore-force" type="checkbox" class="mt-1">
+          <span>{{t "backup.force"}}</span>
+        </label>
+        <div class="flex justify-end gap-2">
+          <button type="button" id="restore-cancel"
+            class="px-3 py-1.5 text-sm text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg">{{t "common.cancel"}}</button>
+          <button type="submit"
+            class="px-4 py-2 bg-amber-600 text-white text-sm rounded-lg hover:bg-amber-700">{{t "backup.restore"}}</button>
+        </div>
+      </form>
+    </div>
+  </div>
+  {{else}}
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-5">
+    <h2 class="font-semibold text-gray-800 dark:text-gray-200">{{t "backup.postgresTitle"}}</h2>
+    <p class="text-sm text-gray-500 dark:text-gray-400 mt-1">{{t "backup.postgresHelp"}}</p>
+    <pre class="mt-3 overflow-x-auto rounded-lg bg-gray-900 text-gray-100 p-4 text-xs leading-relaxed"># logical backup
+pg_dump -Fc -f mailhook.dump "$DATABASE_URL"
+# restore
+pg_restore --clean --if-exists -d "$DATABASE_URL" mailhook.dump
+# physical backup / PITR
+pg_basebackup -D /backup/base -Ft -z -X stream -c fast</pre>
+    <p class="text-xs text-gray-400 mt-2">Create, download and restore are disabled: MailHook never keeps a fake local copy of a shared Postgres database.</p>
+  </div>
+  {{end}}
+</main>
+{{template "scripts" .}}
+<script nonce="{{.Nonce}}">
+const BACKUP_MSG = {{toJSON .Messages}};
+let restoreTarget = '';
+
+function backupMsg(key) { return BACKUP_MSG[key] || key; }
+function backupFlash(text, isError) {
+  const el = document.getElementById('backup-flash');
+  if (!el) return;
+  el.textContent = text;
+  el.className = isError ? 'text-sm text-red-600' : 'text-sm text-green-600';
+}
+async function backupAPI(url, opts) {
+  const init = Object.assign({headers: {'X-CSRF-Token': csrf()}}, opts || {});
+  const r = await fetch(url, init);
+  if (!r.ok) {
+    let detail = {};
+    try { detail = await r.json(); } catch (_) {}
+    throw new Error(detail.error || ('HTTP ' + r.status));
+  }
+  return r;
+}
+document.getElementById('create-backup')?.addEventListener('click', async () => {
+  try { await backupAPI('/api/backups', {method: 'POST'}); location.reload(); }
+  catch (e) { backupFlash(backupMsg('createFailed') + ': ' + e.message, true); }
+});
+document.querySelectorAll('[data-delete]').forEach(btn => btn.addEventListener('click', async () => {
+  if (!confirm(backupMsg('deleteConfirm'))) return;
+  try { await backupAPI('/api/backups/' + encodeURIComponent(btn.dataset.delete), {method: 'DELETE'}); location.reload(); }
+  catch (e) { backupFlash(backupMsg('deleteFailed') + ': ' + e.message, true); }
+}));
+let restoreFile = null;
+function openRestore(name) {
+  restoreTarget = name || '';
+  document.getElementById('restore-name').value = restoreTarget || (restoreFile ? restoreFile.name : '');
+  document.getElementById('restore-modal').classList.remove('hidden');
+}
+function closeRestore() {
+  document.getElementById('restore-modal').classList.add('hidden');
+}
+document.querySelectorAll('[data-restore]').forEach(btn => btn.addEventListener('click', () => {
+  restoreFile = null;
+  document.getElementById('restore-file').value = '';
+  document.getElementById('restore-picked').textContent = '';
+  openRestore(btn.dataset.restore);
+}));
+document.getElementById('restore-pick')?.addEventListener('click', () => document.getElementById('restore-file').click());
+document.getElementById('restore-file')?.addEventListener('change', e => {
+  restoreFile = e.target.files[0] || null;
+  restoreTarget = '';
+  document.getElementById('restore-picked').textContent = restoreFile ? restoreFile.name : '';
+});
+document.getElementById('restore-open-empty')?.addEventListener('click', () => openRestore(''));
+document.getElementById('restore-cancel')?.addEventListener('click', closeRestore);
+const dropzone = document.getElementById('restore-dropzone');
+dropzone?.addEventListener('dragover', e => { e.preventDefault(); dropzone.classList.add('border-blue-400'); });
+dropzone?.addEventListener('dragleave', () => dropzone.classList.remove('border-blue-400'));
+dropzone?.addEventListener('drop', e => {
+  e.preventDefault();
+  dropzone.classList.remove('border-blue-400');
+  if (!e.dataTransfer.files.length) return;
+  const input = document.getElementById('restore-file');
+  input.files = e.dataTransfer.files;
+  input.dispatchEvent(new Event('change'));
+});
+document.getElementById('restore-form')?.addEventListener('submit', async e => {
+  e.preventDefault();
+  const body = new FormData();
+  if (restoreFile) body.append('backup', restoreFile);
+  else if (restoreTarget) body.append('name', restoreTarget);
+  else { backupFlash(backupMsg('restoreFailed') + ': ' + backupMsg('noSelection'), true); return; }
+  body.append('confirm', document.getElementById('restore-confirm').value);
+  body.append('password', document.getElementById('restore-password').value);
+  if (document.getElementById('restore-force').checked) body.append('force', '1');
+  try {
+    await backupAPI('/api/backups/restore', {method: 'POST', body});
+    closeRestore();
+    backupFlash(backupMsg('restartRequired'), false);
+    setTimeout(() => location.reload(), 1500);
+  } catch (err) {
+    backupFlash(err.message || backupMsg('restoreFailed'), true);
+  }
+});
+document.getElementById('cancel-restore')?.addEventListener('click', async () => {
+  try { await backupAPI('/api/backups/restore', {method: 'DELETE'}); location.reload(); }
+  catch (e) { alert(backupMsg('cancelFailed') + ': ' + e.message); }
+});
+document.getElementById('ack-anchor')?.addEventListener('click', async () => {
+  try { await backupAPI('/api/audit/anchor-stale/ack', {method: 'POST'}); location.reload(); }
+  catch (e) { alert(e.message); }
+});
+</script>
+</body>
+</html>{{end}}

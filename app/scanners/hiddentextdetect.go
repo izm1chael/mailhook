@@ -9,9 +9,11 @@ import (
 	"sync"
 
 	"github.com/PuerkitoBio/goquery"
+
 	"github.com/izm1chael/mailhook/config"
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/pipeline"
+	"github.com/izm1chael/mailhook/util"
 )
 
 // CSS hiding technique patterns applied to inline style attribute values.
@@ -79,13 +81,27 @@ func (h *HiddenTextDetect) Scan(ctx context.Context, email *pipeline.Email) pipe
 	}
 	counts := make(map[string]*techniqueInfo)
 
+	// extractText converts an element's inner HTML to normalized text. The
+	// number of conversions is bounded because html2text parses the fragment:
+	// a body with thousands of hidden elements must not multiply that cost.
+	extractions := 0
+	extractText := func(s *goquery.Selection) string {
+		if extractions >= htMaxTextExtractions {
+			return ""
+		}
+		extractions++
+		inner, err := s.Html()
+		if err != nil {
+			return ""
+		}
+		return htExtractText(inner)
+	}
+
 	record := func(technique, text string) {
 		info, ok := counts[technique]
 		if !ok {
 			sample := strings.TrimSpace(text)
-			if len(sample) > 80 {
-				sample = sample[:80]
-			}
+			sample, _ = cutGraphemes(sample, 80)
 			counts[technique] = &techniqueInfo{count: 1, sample: sample}
 		} else {
 			info.count++
@@ -94,43 +110,60 @@ func (h *HiddenTextDetect) Scan(ctx context.Context, email *pipeline.Email) pipe
 
 	// Walk all elements with a style attribute.
 	doc.Find("[style]").Each(func(_ int, s *goquery.Selection) {
+		if ctx.Err() != nil {
+			return
+		}
 		style, _ := s.Attr("style")
 		if style == "" {
 			return
 		}
-		text := strings.TrimSpace(s.Text())
+
+		var techniques []string
+		if htZeroFontRe.MatchString(style) {
+			techniques = append(techniques, "zero_font")
+		}
+		if htDisplayNoneRe.MatchString(style) {
+			techniques = append(techniques, "display_none")
+		}
+		if htVisibilityHiddenRe.MatchString(style) {
+			techniques = append(techniques, "visibility_hidden")
+		}
+		if htOpacityZeroRe.MatchString(style) {
+			techniques = append(techniques, "opacity_zero")
+		}
+		if isColorMatch(style) {
+			techniques = append(techniques, "color_match")
+		}
+		if len(techniques) == 0 {
+			return
+		}
+
+		// The element's HTML is converted to text only once a hiding
+		// technique has actually matched.
+		text := extractText(s)
 		if text == "" {
 			return // no text to hide — not an evasion attempt
 		}
-
-		if htZeroFontRe.MatchString(style) {
-			record("zero_font", text)
-		}
-		if htDisplayNoneRe.MatchString(style) {
-			record("display_none", text)
-		}
-		if htVisibilityHiddenRe.MatchString(style) {
-			record("visibility_hidden", text)
-		}
-		if htOpacityZeroRe.MatchString(style) {
-			record("opacity_zero", text)
-		}
-		if isColorMatch(style) {
-			record("color_match", text)
+		for _, technique := range techniques {
+			record(technique, text)
 		}
 	})
 
 	// Also check <font size="0"> and <font color=...> elements.
 	doc.Find("font[size]").Each(func(_ int, s *goquery.Selection) {
+		if ctx.Err() != nil {
+			return
+		}
 		size, _ := s.Attr("size")
-		text := strings.TrimSpace(s.Text())
+		size = strings.TrimSpace(size)
+		if size != "0" && size != "1" {
+			return
+		}
+		text := extractText(s)
 		if text == "" {
 			return
 		}
-		size = strings.TrimSpace(size)
-		if size == "0" || size == "1" {
-			record("zero_font", text)
-		}
+		record("zero_font", text)
 	})
 
 	if len(counts) == 0 {
@@ -160,11 +193,24 @@ func (h *HiddenTextDetect) Scan(ctx context.Context, email *pipeline.Email) pipe
 	}
 }
 
+// htMaxTextExtractions bounds how many elements are converted per HTML body:
+// a body with thousands of hidden elements must not multiply the parser cost.
+const htMaxTextExtractions = 512
+
+// htExtractText returns the readable text of an HTML fragment on one line via
+// the shared util converter. html2text (inside util.HTMLFragmentText) is used
+// instead of goquery's Text() because it inserts whitespace at block
+// boundaries, so hidden words separated by tags cannot be glued into a
+// different token, and its output is deterministic.
+func htExtractText(fragment string) string {
+	return util.HTMLFragmentText(fragment)
+}
+
 var (
-	htColorNamedRe  = regexp.MustCompile(`(?i)(?:^|[;\s])color\s*:\s*([a-zA-Z]+)`)
+	htColorNamedRe   = regexp.MustCompile(`(?i)(?:^|[;\s])color\s*:\s*([a-zA-Z]+)`)
 	htBgColorNamedRe = regexp.MustCompile(`(?i)background(?:-color)?\s*:\s*([a-zA-Z]+)`)
-	htColorRGBRe    = regexp.MustCompile(`(?i)(?:^|[;\s])color\s*:\s*(rgba?\([^)]+\))`)
-	htBgColorRGBRe  = regexp.MustCompile(`(?i)background(?:-color)?\s*:\s*(rgba?\([^)]+\))`)
+	htColorRGBRe     = regexp.MustCompile(`(?i)(?:^|[;\s])color\s*:\s*(rgba?\([^)]+\))`)
+	htBgColorRGBRe   = regexp.MustCompile(`(?i)background(?:-color)?\s*:\s*(rgba?\([^)]+\))`)
 )
 
 // namedColorHex maps common named colors to their hex equivalent for comparison.
@@ -220,4 +266,3 @@ func normalizeHex(hex string) string {
 	}
 	return hex
 }
-

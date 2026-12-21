@@ -10,16 +10,16 @@ ONNX_INCLUDE ?= /usr/local/include/onnxruntime
 ONNX_LIB     ?= /usr/local/lib
 
 .PHONY: build build-ai test test-ai test-race vet lint docker-build docker-build-ai \
-        docker-build-standard up down logs tidy clean \
+        docker-build-standard up down logs tidy clean i18n-check \
         package-deb package-rpm package-deb-ai package-rpm-ai \
         models-dl models-bert models-dga bench bench-ai \
         simulate simulate-assert simulate-json setup-password \
-        bench-live bench-live-up bench-live-down
+        bench-live bench-live-up bench-live-down ha-chaos
 
 build:
 	@mkdir -p bin
 	cd $(APP_DIR) && CGO_ENABLED=1 go build \
-	  -tags yara_static \
+	  -tags "yara_static sqlite_fts5" \
 	  -trimpath \
 	  -ldflags="-s -w -X main.version=$(VERSION)" \
 	  -o ../$(BINARY) \
@@ -31,31 +31,31 @@ build-ai:
 	  CGO_CFLAGS="-I$(ONNX_INCLUDE)" \
 	  CGO_LDFLAGS="-L$(ONNX_LIB) -lonnxruntime" \
 	  go build \
-	  -tags "yara_static ai" \
+	  -tags "yara_static ai sqlite_fts5" \
 	  -trimpath \
 	  -ldflags="-s -w -X main.version=$(VERSION)" \
 	  -o ../$(BINARY_AI) \
 	  .
 
 test:
-	cd $(APP_DIR) && CGO_ENABLED=1 go test ./... -timeout 60s
+	cd $(APP_DIR) && CGO_ENABLED=1 go test -tags sqlite_fts5 ./... -timeout 60s
 
 test-ai:
 	cd $(APP_DIR) && CGO_ENABLED=1 \
 	  CGO_CFLAGS="-I$(ONNX_INCLUDE)" \
 	  CGO_LDFLAGS="-L$(ONNX_LIB) -lonnxruntime" \
-	  go test -tags "yara_static ai" ./... -timeout 120s
+	  go test -tags "yara_static ai sqlite_fts5" ./... -timeout 120s
 
 test-race:
-	cd $(APP_DIR) && CGO_ENABLED=1 go test -race ./... -timeout 120s
+	cd $(APP_DIR) && CGO_ENABLED=1 go test -tags sqlite_fts5 -race ./... -timeout 120s
 
 test-cover:
-	cd $(APP_DIR) && CGO_ENABLED=1 go test ./... -coverprofile=../coverage.out
+	cd $(APP_DIR) && CGO_ENABLED=1 go test -tags sqlite_fts5 ./... -coverprofile=../coverage.out
 	go tool cover -html=coverage.out -o coverage.html
 
 bench:
 	cd $(APP_DIR) && CGO_ENABLED=1 go test \
-	  -tags yara_static \
+	  -tags "yara_static sqlite_fts5" \
 	  -bench=. -benchmem -run='^$$' \
 	  ./... -timeout 120s
 
@@ -63,12 +63,15 @@ bench-ai:
 	cd $(APP_DIR) && CGO_ENABLED=1 \
 	  CGO_CFLAGS="-I$(ONNX_INCLUDE)" \
 	  CGO_LDFLAGS="-L$(ONNX_LIB) -lonnxruntime" \
-	  go test -tags "yara_static ai" \
+	  go test -tags "yara_static ai sqlite_fts5" \
 	  -bench=. -benchmem -run='^$$' \
 	  ./... -timeout 300s
 
 vet:
 	cd $(APP_DIR) && go vet ./...
+
+i18n-check:
+	cd $(APP_DIR) && go run ./cmd/i18ncheck
 
 lint:
 	cd $(APP_DIR) && golangci-lint run ./...
@@ -86,6 +89,11 @@ docker-build-ai:
 	docker compose -f docker-compose.yml -f docker-compose.ai.yml build --build-arg VERSION=$(VERSION)
 
 up:
+	@test -f config.yaml || { \
+	  echo "config.yaml not found - creating an empty one (no IMAP accounts);"; \
+	  echo "use 'cp config.example.yaml config.yaml' to start from the example."; \
+	  printf 'accounts: []\n' > config.yaml; \
+	}
 	docker compose up -d
 
 down:
@@ -124,15 +132,16 @@ models-bert:
 	  print('inputs: ', [i.name for i in m.graph.input]); \
 	  print('outputs:', [o.name for o in m.graph.output])"
 
-# Run the verdict comparison simulation (no model files required).
+# Generate a reproducible batch of simulated mail (dry run, nothing sent).
 simulate:
-	cd $(APP_DIR) && CGO_ENABLED=1 go run ./cmd/simulate/
+	cd $(APP_DIR) && go run ./cmd/mailsim/ -dry-run -n 20
 
+# Validate the generator with its tests.
 simulate-assert:
-	cd $(APP_DIR) && CGO_ENABLED=1 go run ./cmd/simulate/ -assert
+	cd $(APP_DIR) && go test ./cmd/mailsim/ -count=1
 
 simulate-json:
-	cd $(APP_DIR) && CGO_ENABLED=1 go run ./cmd/simulate/ -format json
+	cd $(APP_DIR) && go run ./cmd/mailsim/ -dry-run -json -n 20
 
 clean:
 	rm -rf bin/ dist/ coverage.out coverage.html
@@ -181,8 +190,48 @@ bench-live-up:
 bench-live-down:
 	docker compose -f docker-compose.bench.yml down
 
+# Two-replica HA chaos test: shared PostgreSQL + one IMAP account, SIGKILL of
+# the lease owner, takeover, exactly-once scans and graceful lease release.
+# Requires Docker, PostgreSQL and GreenMail; see docs/HA.md.
+ha-chaos:
+	bash scripts/ha-chaos.sh
+
+# Generate a bcrypt hash for MAILHOOK_ADMIN_PASSWORD_BCRYPT.
+# Portable /bin/sh: the password is read without echo where the terminal
+# supports it, and is piped via stdin (never exposed in argv or the process list).
 setup-password:
-	@read -s -p "Enter UI password: " pw; echo; \
-	python3 -c "import crypt; print(crypt.crypt('$$pw', crypt.mksalt(crypt.METHOD_BLOWFISH)))" 2>/dev/null || \
-	docker run --rm golang:1.23-alpine sh -c \
-	  "apk add -q apache2-utils && htpasswd -nbB -C 12 user '$$pw' | cut -d: -f2"
+	@printf 'Enter UI password: ' >&2; \
+	if stty -echo 2>/dev/null; then trap 'stty echo 2>/dev/null || true' EXIT INT TERM; fi; \
+	if ! read -r pw; then \
+	  echo >&2; echo "error: could not read password" >&2; exit 1; \
+	fi; \
+	stty echo 2>/dev/null || true; \
+	echo >&2; \
+	if [ -z "$$pw" ]; then echo "error: password must not be empty" >&2; exit 1; fi; \
+	if command -v htpasswd >/dev/null 2>&1; then \
+	  printf '%s\n' "$$pw" | htpasswd -niBC 12 user | cut -d: -f2 | head -n1; \
+	elif python3 -c 'import bcrypt' 2>/dev/null; then \
+	  printf '%s' "$$pw" | python3 -c 'import bcrypt, sys; print(bcrypt.hashpw(sys.stdin.buffer.read(), bcrypt.gensalt(rounds=12)).decode())'; \
+	elif command -v docker >/dev/null 2>&1; then \
+	  printf '%s\n' "$$pw" | docker run --rm -i httpd:2.4.62-alpine htpasswd -niBC 12 user | cut -d: -f2 | head -n1; \
+	else \
+	  echo "error: need htpasswd (apache2-utils), python3-bcrypt, or docker" >&2; exit 1; \
+	fi
+
+# ─── AI model lock ──────────────────────────────────────────────────────────
+# Pin the model files, upstream revisions, runtime contract and evaluation
+# digests. Regenerate after changing models or preprocessing; CI runs
+# models-verify. See docs/AI-TIER.md.
+.PHONY: models-lock models-verify
+
+models-lock:
+	cd $(APP_DIR) && go run ./cmd/modelock -gen \
+	  -models-dir scanners/models \
+	  -corpus scanners/testdata/ai_eval_samples.csv \
+	  -lock models.lock.json
+
+models-verify:
+	cd $(APP_DIR) && go run ./cmd/modelock -verify \
+	  -models-dir scanners/models \
+	  -corpus scanners/testdata/ai_eval_samples.csv \
+	  -lock models.lock.json

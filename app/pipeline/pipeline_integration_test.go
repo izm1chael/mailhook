@@ -22,22 +22,24 @@ import (
 	"log/slog"
 	"mime/multipart"
 	"net"
-	"os"
 	"net/http"
 	"net/http/httptest"
 	"net/textproto"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/izm1chael/mailhook/config"
+	"github.com/izm1chael/mailhook/connectors"
 	"github.com/izm1chael/mailhook/db"
 	"github.com/izm1chael/mailhook/feeds"
 	"github.com/izm1chael/mailhook/notify"
 	"github.com/izm1chael/mailhook/pipeline"
 	"github.com/izm1chael/mailhook/scanners"
 	"github.com/izm1chael/mailhook/storage"
+	"github.com/izm1chael/mailhook/testdb"
 	"github.com/izm1chael/mailhook/web"
 )
 
@@ -45,12 +47,22 @@ import (
 
 type stubActions struct{}
 
-func (s *stubActions) MoveToQuarantine(_ context.Context, _ string, _ uint32) (uint32, string, error) {
-	return 0, "", nil
+func (s *stubActions) MoveToQuarantine(_ context.Context, ref connectors.MessageRef) (connectors.MessageRef, error) {
+	ref.FolderID = "Quarantine"
+	return ref, nil
 }
-func (s *stubActions) ReleaseToInbox(_ context.Context, _ uint32) error             { return nil }
-func (s *stubActions) DeleteMessage(_ context.Context, _ string, _ uint32) error    { return nil }
-func (s *stubActions) FlagMessage(_ context.Context, _ string, _ uint32) error      { return nil }
+func (s *stubActions) ReleaseToInbox(_ context.Context, ref connectors.MessageRef) (connectors.MessageRef, error) {
+	ref.FolderID = "INBOX"
+	return ref, nil
+}
+func (s *stubActions) DeleteMessage(_ context.Context, _ connectors.MessageRef) error { return nil }
+func (s *stubActions) FlagMessage(_ context.Context, _ connectors.MessageRef) error   { return nil }
+func (s *stubActions) BulkReleaseToInbox(_ context.Context, _ []connectors.MessageRef) error {
+	return nil
+}
+func (s *stubActions) BulkDeleteMessages(_ context.Context, _ []connectors.MessageRef) error {
+	return nil
+}
 
 type stubSSE struct{}
 
@@ -200,7 +212,7 @@ func buildEmail(maliciousDomain string) []byte {
 		"Message-ID: <eicar-url-test@example.com>\r\n" +
 		"MIME-Version: 1.0\r\n" +
 		"Content-Type: text/plain; charset=utf-8\r\n" +
-		"Received: from mail.phish.example (198.51.100.42) by mx.corp.example\r\n" +
+		"Received: from mail.phish.example (8.8.4.4) by mx.corp.example\r\n" +
 		"\r\n" +
 		body
 	return []byte(raw)
@@ -211,7 +223,7 @@ func buildEmail(maliciousDomain string) []byte {
 func TestPipelineFullScanEICAR(t *testing.T) {
 	dir := t.TempDir()
 
-	gdb, err := db.Open(filepath.Join(dir, "test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
@@ -235,8 +247,8 @@ func TestPipelineFullScanEICAR(t *testing.T) {
 	clamdAddr := startMockClamd(t)
 	clamav := scanners.NewClamAV(clamdAddr, log)
 
-	// YARA: disabled — no rules dir available in CI.
-	yaraScanner, err := scanners.NewYARA("", log)
+	// YARA: disabled — empty rules dir (no .yar files) yields a skip verdict.
+	yaraScanner, err := scanners.NewYARA(t.TempDir(), log)
 	if err != nil {
 		t.Fatalf("NewYARA: %v", err)
 	}
@@ -250,11 +262,7 @@ func TestPipelineFullScanEICAR(t *testing.T) {
 	ipRep := scanners.NewIPReputation("", gdb, log)
 	vt := scanners.NewVirusTotal("", gdb, log, 24*time.Hour, 4*time.Hour)
 
-	cfg := &config.Config{
-		SpamScore:   5.0,
-		RejectScore: 15.0,
-		DataDir:     dir,
-	}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0}, func(c *config.Config) { c.DataDir = dir })
 
 	hub := web.NewSSEHub()
 	notifier := notify.New(cfg, log)
@@ -313,7 +321,7 @@ func TestPipelineFullScanEICAR(t *testing.T) {
 func TestPipelineCleanEmail(t *testing.T) {
 	dir := t.TempDir()
 
-	gdb, err := db.Open(filepath.Join(dir, "test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
@@ -333,7 +341,7 @@ func TestPipelineCleanEmail(t *testing.T) {
 
 	clamdAddr := startMockClamd(t)
 
-	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, DataDir: dir}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0}, func(c *config.Config) { c.DataDir = dir; c.TrustedAuthservID = "mx.example.com" })
 	hub := web.NewSSEHub()
 	notifier := notify.New(cfg, log)
 	if err := web.InitTemplates(); err != nil {
@@ -361,7 +369,7 @@ func TestPipelineCleanEmail(t *testing.T) {
 		"  spf=pass smtp.mailfrom=alice@example.com;\r\n" +
 		"  dkim=pass header.d=example.com;\r\n" +
 		"  dmarc=pass header.from=example.com\r\n" +
-		"Received: from mail.example.com ([203.0.113.1]) by mx.example.com\r\n" +
+		"Received: from mail.example.com ([8.8.8.8]) by mx.example.com\r\n" +
 		"\r\n" +
 		"Hi Bob!\r\n")
 
@@ -389,7 +397,7 @@ func TestPipelineCleanEmail(t *testing.T) {
 func TestPipelineRescanUpsert(t *testing.T) {
 	dir := t.TempDir()
 
-	gdb, err := db.Open(filepath.Join(dir, "test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
@@ -407,7 +415,7 @@ func TestPipelineRescanUpsert(t *testing.T) {
 	t.Cleanup(rspamdSrv.Close)
 	clamdAddr := startMockClamd(t)
 
-	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, DataDir: dir}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0}, func(c *config.Config) { c.DataDir = dir; c.TrustedAuthservID = "mx.example.com" })
 	hub := web.NewSSEHub()
 	notifier := notify.New(cfg, log)
 	if err := web.InitTemplates(); err != nil {
@@ -430,6 +438,9 @@ func TestPipelineRescanUpsert(t *testing.T) {
 		"Subject: Dup test\r\n" +
 		"Date: Mon, 01 Jan 2024 00:00:00 +0000\r\n" +
 		"Message-ID: <dup-test@example.com>\r\n" +
+		// Explicit auth failures keep this message on the flag path so the
+		// rescan assertion below exercises a real IMAP action.
+		"Authentication-Results: mx.example.com; spf=fail; dkim=fail; dmarc=fail\r\n" +
 		"\r\n" +
 		"Duplicate test.\r\n")
 
@@ -449,9 +460,27 @@ func TestPipelineRescanUpsert(t *testing.T) {
 	}
 	firstActionCount := actionsCalled.count
 
-	// Second call with the same account+UID simulates a rescan — upsert must update
-	// the existing record (not create a duplicate) and the IMAP action should run again.
-	p.Process(ctx, "test-account", raw, 99, "INBOX")
+	// Second call with the same account+UID but different content simulates a
+	// rescan: the upsert must refresh every scanner-derived column instead of
+	// keeping the first run's data.
+	rescanRaw := []byte("From: alice@example.com\r\n" +
+		"To: bob@example.com\r\n" +
+		"Subject: Dup test v2\r\n" +
+		"Date: Mon, 01 Jan 2024 00:00:00 +0000\r\n" +
+		"Message-ID: <dup-test@example.com>\r\n" +
+		"Received: from mail.example.com ([9.9.9.9]) by mx.example.com\r\n" +
+		"Authentication-Results: mx.example.com; spf=fail; dkim=fail; dmarc=fail\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n" +
+		"--b\r\nContent-Type: text/plain\r\n\r\n" +
+		"Fresh URL: http://fresh.example/new\r\n" +
+		"--b\r\n" +
+		"Content-Type: application/octet-stream\r\n" +
+		"Content-Disposition: attachment; filename=\"fresh.bin\"\r\n" +
+		"Content-Transfer-Encoding: 8bit\r\n\r\n" +
+		"fresh-attachment-payload\r\n" +
+		"--b--\r\n")
+	p.Process(ctx, "test-account", rescanRaw, 99, "INBOX")
 	time.Sleep(50 * time.Millisecond)
 
 	// Still exactly one scan record (upsert, not insert).
@@ -460,32 +489,69 @@ func TestPipelineRescanUpsert(t *testing.T) {
 		t.Fatalf("query scans after rescan: %v", err)
 	}
 	if len(scans2) != 1 {
-		t.Errorf("expected 1 scan record after rescan (upsert), got %d", len(scans2))
+		t.Fatalf("expected 1 scan record after rescan (upsert), got %d", len(scans2))
 	}
 
 	// IMAP action ran for both passes (rescan re-applies the pipeline action).
 	if actionsCalled.count != firstActionCount+1 {
 		t.Errorf("IMAP action count = %d after rescan, want %d", actionsCalled.count, firstActionCount+1)
 	}
+
+	// Scanner-derived columns must reflect the second message.
+	s2 := scans2[0]
+	if !strings.Contains(string(s2.ScannedURLs), "http://fresh.example/new") {
+		t.Errorf("ScannedURLs not refreshed on rescan: %s", s2.ScannedURLs)
+	}
+	if s2.AttachmentCount != 1 {
+		t.Errorf("AttachmentCount = %d after rescan, want 1", s2.AttachmentCount)
+	}
+	if len(s2.Attachments) == 0 || string(s2.Attachments) == "null" {
+		t.Errorf("Attachments not refreshed on rescan: %s", s2.Attachments)
+	}
+	if s2.SendingIP != "9.9.9.9" {
+		t.Errorf("SendingIP = %q after rescan, want 9.9.9.9", s2.SendingIP)
+	}
+
+	// A backfill pass over the original message must clear the attachment data
+	// and record the new source.
+	p.ProcessBackfill(ctx, "test-account", raw, 99, "INBOX")
+	time.Sleep(50 * time.Millisecond)
+	var s3 db.Scan
+	if err := gdb.First(&s3).Error; err != nil {
+		t.Fatalf("reload scan: %v", err)
+	}
+	if s3.AttachmentCount != 0 || len(s3.Attachments) != 0 {
+		t.Errorf("attachment columns not cleared on rescan: count=%d attachments=%s", s3.AttachmentCount, s3.Attachments)
+	}
+	if s3.Source != db.SourceBackfill {
+		t.Errorf("Source = %q after backfill rescan, want %q", s3.Source, db.SourceBackfill)
+	}
 }
 
 // countingActions counts IMAP action calls.
 type countingActions struct{ count int }
 
-func (c *countingActions) MoveToQuarantine(_ context.Context, _ string, _ uint32) (uint32, string, error) {
+func (c *countingActions) MoveToQuarantine(_ context.Context, ref connectors.MessageRef) (connectors.MessageRef, error) {
 	c.count++
-	return 0, "", nil
+	ref.FolderID = "Quarantine"
+	return ref, nil
 }
-func (c *countingActions) ReleaseToInbox(_ context.Context, _ uint32) error {
+func (c *countingActions) ReleaseToInbox(_ context.Context, ref connectors.MessageRef) (connectors.MessageRef, error) {
+	c.count++
+	return ref, nil
+}
+func (c *countingActions) DeleteMessage(_ context.Context, _ connectors.MessageRef) error {
 	c.count++
 	return nil
 }
-func (c *countingActions) DeleteMessage(_ context.Context, _ string, _ uint32) error {
+func (c *countingActions) FlagMessage(_ context.Context, _ connectors.MessageRef) error {
 	c.count++
 	return nil
 }
-func (c *countingActions) FlagMessage(_ context.Context, _ string, _ uint32) error {
-	c.count++
+func (c *countingActions) BulkReleaseToInbox(_ context.Context, _ []connectors.MessageRef) error {
+	return nil
+}
+func (c *countingActions) BulkDeleteMessages(_ context.Context, _ []connectors.MessageRef) error {
 	return nil
 }
 
@@ -494,7 +560,7 @@ func (c *countingActions) FlagMessage(_ context.Context, _ string, _ uint32) err
 func TestPipelineScannerResultsPersisted(t *testing.T) {
 	dir := t.TempDir()
 
-	gdb, err := db.Open(filepath.Join(dir, "test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
@@ -516,7 +582,7 @@ func TestPipelineScannerResultsPersisted(t *testing.T) {
 	maliciousDomain := "urlhit.example"
 	feed := &seedFeed{domains: []string{maliciousDomain}}
 
-	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, DataDir: dir}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0}, func(c *config.Config) { c.DataDir = dir })
 	hub := web.NewSSEHub()
 	notifier := notify.New(cfg, log)
 	if err := web.InitTemplates(); err != nil {
@@ -575,7 +641,7 @@ func TestPipelineScannerResultsPersisted(t *testing.T) {
 func TestPipelineThreatFoxURLHit(t *testing.T) {
 	dir := t.TempDir()
 
-	gdb, err := db.Open(filepath.Join(dir, "test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
@@ -598,7 +664,7 @@ func TestPipelineThreatFoxURLHit(t *testing.T) {
 	feed := &seedFeed{domains: []string{tfDomain}, feedName: "threatfox"}
 	urlCheck := scanners.NewURLCheck(feed, log)
 
-	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, DataDir: dir}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0}, func(c *config.Config) { c.DataDir = dir })
 	hub := web.NewSSEHub()
 	notifier := notify.New(cfg, log)
 	if err := web.InitTemplates(); err != nil {
@@ -664,7 +730,7 @@ func TestPipelineThreatFoxURLHit(t *testing.T) {
 func TestPipelineMalwareBazaarHashHit(t *testing.T) {
 	dir := t.TempDir()
 
-	gdb, err := db.Open(filepath.Join(dir, "test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
@@ -698,7 +764,7 @@ func TestPipelineMalwareBazaarHashHit(t *testing.T) {
 	t.Cleanup(rspamdSrv.Close)
 	clamdAddr := startMockClamd(t)
 
-	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, DataDir: dir}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0}, func(c *config.Config) { c.DataDir = dir })
 	hub := web.NewSSEHub()
 	notifier := notify.New(cfg, log)
 	if err := web.InitTemplates(); err != nil {
@@ -829,7 +895,7 @@ func newFixturePipeline(t *testing.T) (p *pipeline.Pipeline, gdb *db.DB) {
 	dir := t.TempDir()
 
 	var err error
-	gdb, err = db.Open(filepath.Join(dir, "test.db"))
+	gdb, err = testdb.OpenPath(t, filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
@@ -847,15 +913,16 @@ func newFixturePipeline(t *testing.T) (p *pipeline.Pipeline, gdb *db.DB) {
 	t.Cleanup(rspamdSrv.Close)
 	clamdAddr := startMockClamd(t)
 
-	cfg := &config.Config{
-		SpamScore:            5.0,
-		RejectScore:          15.0,
-		DataDir:              dir,
-		HTMLSmugglingEnabled: true,
-		HiddenTextEnabled:    true,
-	}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0}, func(c *config.Config) {
+		c.DataDir = dir
+		c.HTMLSmugglingEnabled = true
+		c.HiddenTextEnabled = true
+		// The fixtures carry Authentication-Results from mx.mailhook.test;
+		// without this the headers are (correctly) untrusted.
+		c.TrustedAuthservID = "mx.mailhook.test"
+	})
 
-	yaraScanner, err := scanners.NewYARA("", log)
+	yaraScanner, err := scanners.NewYARA(t.TempDir(), log)
 	if err != nil {
 		t.Fatalf("NewYARA: %v", err)
 	}
@@ -950,9 +1017,9 @@ func TestPipelineEMLFixtures(t *testing.T) {
 		},
 		{
 			eml: "hidden_text.eml",
-			// No auth headers (empty = !pass → allAuthFail=true) + hidden text detected.
-			// Two suspicious signals → quarantine.
-			wantVerdict: "SUSPICIOUS", wantStatus: db.StatusQuarantined,
+			// No auth headers (absent is not a failure) + hidden text detected.
+			// One suspicious signal → flag → INBOX.
+			wantVerdict: "SUSPICIOUS", wantStatus: db.StatusInbox,
 		},
 	}
 
@@ -1009,7 +1076,7 @@ func (panicScanner) Scan(_ context.Context, _ *pipeline.Email) pipeline.ScanResu
 // does not crash the caller goroutine and that a DB record is still written.
 func TestPipelineProcessPanicRecovery(t *testing.T) {
 	dir := t.TempDir()
-	gdb, err := db.Open(filepath.Join(dir, "test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
@@ -1021,7 +1088,7 @@ func TestPipelineProcessPanicRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("storage.New: %v", err)
 	}
-	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, DataDir: dir}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0}, func(c *config.Config) { c.DataDir = dir })
 
 	// Include the panicScanner; all other scanners are absent.
 	allScanners := []pipeline.Scanner{panicScanner{}}
@@ -1046,11 +1113,29 @@ func TestPipelineProcessPanicRecovery(t *testing.T) {
 	t.Logf("scan recovered: verdict=%s reason=%q", scans[0].Verdict, scans[0].VerdictReason)
 }
 
+// TestRunScanScannerPanicRecovered verifies the side-effect-free bench path
+// recovers a scanner panic like Process does, instead of crashing the caller.
+func TestRunScanScannerPanicRecovered(t *testing.T) {
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0}, func(c *config.Config) { c.ScanTimeout = time.Second })
+	raw := []byte("From: a@example.com\r\nTo: b@example.com\r\nSubject: panic\r\n\r\nhello\r\n")
+
+	_, results, _, err := pipeline.RunScan(context.Background(), []pipeline.Scanner{panicScanner{}}, cfg, raw)
+	if err != nil {
+		t.Fatalf("RunScan returned error: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("results = %d, want 1 recovered result", len(results))
+	}
+	if results[0].Verdict != "error" {
+		t.Errorf("recovered verdict = %q, want error", results[0].Verdict)
+	}
+}
+
 // panicParseScanner demonstrates that even if we feed a zero-length raw body,
 // Process returns without crashing (error path, not panic path).
 func TestPipelineProcessEmptyBody(t *testing.T) {
 	dir := t.TempDir()
-	gdb, err := db.Open(filepath.Join(dir, "test.db"))
+	gdb, err := testdb.OpenPath(t, filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
@@ -1062,7 +1147,7 @@ func TestPipelineProcessEmptyBody(t *testing.T) {
 	if err != nil {
 		t.Fatalf("storage.New: %v", err)
 	}
-	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, DataDir: dir}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0}, func(c *config.Config) { c.DataDir = dir })
 	p := pipeline.New(nil, store, gdb, &stubActions{}, web.NewSSEHub(), notify.New(cfg, log), cfg, log, nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1090,4 +1175,22 @@ func startMockRspamdWithSymbols(t *testing.T) *httptest.Server {
 		}
 		http.NotFound(w, r)
 	}))
+}
+
+// hotConfig returns a Config carrying the given hot snapshot. Restart-only
+// fields can be adjusted through mutate.
+func hotConfig(h config.Hot, mutate ...func(*config.Config)) *config.Config {
+	cfg := &config.Config{}
+	cfg.Publish(&h)
+	for _, m := range mutate {
+		m(cfg)
+	}
+	return cfg
+}
+
+// setHot replaces the snapshot with a mutated clone.
+func setHot(cfg *config.Config, mutate func(*config.Hot)) {
+	h := cfg.Hot().Clone()
+	mutate(h)
+	cfg.Publish(h)
 }

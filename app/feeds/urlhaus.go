@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,16 +17,37 @@ import (
 	"time"
 )
 
-const urlhausURL = "https://urlhaus.abuse.ch/downloads/csv_online/"
+// urlhausURL is the URLhaus CSV export. abuse.ch has required an Auth-Key
+// header for downloads since 21 Oct 2026; the API portal also documents
+// per-account URLs under https://urlhaus-api.abuse.ch/v2/files/exports/<key>/.
+// It is a variable so tests can point it at an httptest server.
+var urlhausURL = "https://urlhaus.abuse.ch/downloads/csv_online/"
 
-type urlhausFeed struct{}
+// errAbuseCHAuthKeyMissing is returned by abuse.ch feeds when no Auth-Key is
+// configured. Since 21 Oct 2026 abuse.ch requires one for all exports.
+var errAbuseCHAuthKeyMissing = errors.New("abuse.ch Auth-Key not configured (set MAILHOOK_ABUSECH_AUTH_KEY)")
+
+type urlhausFeed struct {
+	keyFn func() string // returns the current abuse.ch Auth-Key; may be nil
+}
 
 func (urlhausFeed) Name() string { return "urlhaus" }
 
-func (urlhausFeed) Fetch(ctx context.Context, cacheDir string) ([]string, error) {
+func (f urlhausFeed) authKey() string {
+	if f.keyFn == nil {
+		return ""
+	}
+	return f.keyFn()
+}
+
+func (f urlhausFeed) Fetch(ctx context.Context, cacheDir string) ([]string, error) {
+	key := f.authKey()
+	if key == "" {
+		return nil, errAbuseCHAuthKeyMissing
+	}
 	cachePath := filepath.Join(cacheDir, "urlhaus.csv")
 
-	raw, err := httpGet(ctx, urlhausURL, "MailHook/1.0")
+	raw, err := httpGetWithAuthKey(ctx, urlhausURL, "MailHook/1.0", key)
 	if err != nil {
 		// Fall back to cache
 		return loadCacheFile(cachePath)
@@ -209,6 +231,12 @@ func parsePhishTankJSONStream(r io.Reader) ([]string, error) {
 
 // httpGet performs a GET request with the given user-agent and a 30s timeout.
 func httpGet(ctx context.Context, rawURL, userAgent string) ([]byte, error) {
+	return httpGetWithAuthKey(ctx, rawURL, userAgent, "")
+}
+
+// httpGetWithAuthKey is httpGet plus an abuse.ch Auth-Key header. The key is
+// only sent when non-empty.
+func httpGetWithAuthKey(ctx context.Context, rawURL, userAgent, authKey string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
@@ -217,6 +245,9 @@ func httpGet(ctx context.Context, rawURL, userAgent string) ([]byte, error) {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", userAgent)
+	if authKey != "" {
+		req.Header.Set("Auth-Key", authKey)
+	}
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -225,6 +256,9 @@ func httpGet(ctx context.Context, rawURL, userAgent string) ([]byte, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return nil, fmt.Errorf("HTTP %d from %s (abuse.ch exports require a valid Auth-Key)", resp.StatusCode, rawURL)
+		}
 		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, rawURL)
 	}
 
@@ -248,12 +282,32 @@ func loadCacheFile(path string) ([]string, error) {
 	return parseLineFile(raw), nil
 }
 
-// normalizeURL returns a lookup key for a URL: lowercase scheme+host+path, no www. prefix.
+// normalizeURL returns an exact-match lookup key for a URL: lowercase host
+// (without a www. prefix), path, and query string. The query is preserved
+// because it often selects a different resource on the same path.
 func normalizeURL(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return strings.ToLower(rawURL)
 	}
+	key := normalizeHostPathURL(u)
+	if u.RawQuery != "" {
+		key += "?" + u.RawQuery
+	}
+	return key
+}
+
+// normalizeHostPath returns the query-insensitive host+path key used for
+// prefix matching (e.g. by LookupURL and ContainsURL).
+func normalizeHostPath(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return strings.ToLower(rawURL)
+	}
+	return normalizeHostPathURL(u)
+}
+
+func normalizeHostPathURL(u *url.URL) string {
 	host := strings.ToLower(u.Hostname())
 	host = strings.TrimPrefix(host, "www.")
 	return host + u.Path

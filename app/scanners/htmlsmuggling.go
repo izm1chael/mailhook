@@ -1,6 +1,7 @@
 package scanners
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"log/slog"
@@ -14,9 +15,11 @@ import (
 )
 
 // b64ChunkRe matches runs of base64 characters long enough to encode meaningful data.
-// 200 characters ≈ 150 bytes of binary — used only to locate candidate blobs;
-// the minimum-size check is applied separately using cfg.HTMLSmugglingMinB64KB.
-var b64ChunkRe = regexp.MustCompile(`[A-Za-z0-9+/]{200,}={0,2}`)
+// It accepts the standard and URL-safe alphabets ('-'/'_'); line wrapping is
+// removed before matching. 200 characters ≈ 150 bytes of binary — used only to
+// locate candidate blobs; the minimum-size check is applied separately using
+// cfg.HTMLSmugglingMinB64KB.
+var b64ChunkRe = regexp.MustCompile(`[A-Za-z0-9+/_-]{200,}={0,2}`)
 
 // blobAPIs lists JavaScript Blob-related API patterns and their display names.
 // Detection requires at least one match from this list in the same source as the
@@ -34,10 +37,10 @@ var blobAPIs = []struct {
 // HTMLSmuggling detects HTML smuggling payloads — large Base64 blobs combined with
 // Blob-reconstruction JavaScript — inside HTML attachments and the HTML email body.
 type HTMLSmuggling struct {
-	mu        sync.RWMutex
-	enabled   bool
-	minB64KB  int
-	log       *slog.Logger
+	mu       sync.RWMutex
+	enabled  bool
+	minB64KB int
+	log      *slog.Logger
 }
 
 // NewHTMLSmuggling creates an HTMLSmuggling scanner.
@@ -153,7 +156,12 @@ func (h *HTMLSmuggling) Scan(ctx context.Context, email *pipeline.Email) pipelin
 // largest base64 blob found in content that meets the minimum character threshold.
 // Returns 0, 0 if no blob exceeds the threshold.
 func largestBase64Chunk(content []byte, minChars int) (maxChars int, sizeKB int) {
-	matches := b64ChunkRe.FindAll(content, -1)
+	// Base64 payloads are commonly wrapped every 76 characters; join the lines
+	// so a wrapped blob is measured as one chunk instead of many short ones.
+	joined := bytes.ReplaceAll(content, []byte("\r\n"), nil)
+	joined = bytes.ReplaceAll(joined, []byte("\n"), nil)
+
+	matches := b64ChunkRe.FindAll(joined, -1)
 	for _, m := range matches {
 		if len(m) > maxChars {
 			maxChars = len(m)
@@ -173,6 +181,9 @@ func largestBase64Chunk(content []byte, minChars int) (maxChars int, sizeKB int)
 // isHTMLAttachment reports whether an attachment is HTML content.
 func isHTMLAttachment(att pipeline.Attachment) bool {
 	if strings.HasPrefix(att.ContentType, "text/html") {
+		return true
+	}
+	if att.DetectedType == "text/html" {
 		return true
 	}
 	ext := strings.ToLower(att.Extension)

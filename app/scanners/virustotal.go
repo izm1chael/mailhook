@@ -103,15 +103,18 @@ func (v *VirusTotal) Scan(ctx context.Context, email *pipeline.Email) pipeline.S
 
 	var totalPositives int
 	var vtResults []db.VTResult
+	rateLimited := false
 	for _, att := range email.Attachments {
 		if !att.IsDangerous {
 			continue
 		}
 
-		// Non-blocking rate limit check — never stall the pipeline
+		// Non-blocking rate limit check — never stall the pipeline. Stop
+		// looking up further hashes but keep what earlier lookups found.
 		if !v.limiter.Allow() {
 			v.log.Debug("virustotal rate limit queue full, skipping", "sha256", att.SHA256)
-			return pipeline.ScanResult{Scanner: v.Name(), Verdict: "skip", Detail: "VT rate limit queue full"}
+			rateLimited = true
+			break
 		}
 
 		positives, total, source, err := v.lookupHash(ctx, att.SHA256, apiKey)
@@ -133,6 +136,9 @@ func (v *VirusTotal) Scan(ctx context.Context, email *pipeline.Email) pipeline.S
 	matchData, _ := json.Marshal(vtResults)
 
 	if totalPositives == 0 {
+		if rateLimited {
+			return pipeline.ScanResult{Scanner: v.Name(), Verdict: "skip", Detail: "VT rate limit queue full"}
+		}
 		return pipeline.ScanResult{Scanner: v.Name(), Verdict: "clean", Score: 0, Matches: matchData}
 	}
 

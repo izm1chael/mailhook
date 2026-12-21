@@ -1,0 +1,419 @@
+{{- /*
+Refuse to render an unsupported driver or an unsupported multi-replica setup.
+More than one replica needs every piece of shared state outside the pod:
+  - PostgreSQL: web sessions, leader election, work leases, SSE delivery and
+    login rate limits live in the database;
+  - a shared /data volume (ReadWriteMany) or S3 for the EML archive, so every
+    replica can read what another one wrote.
+SQLite is single-writer and can never run more than one replica.
+*/}}
+{{- if not (has .Values.database.driver (list "sqlite" "postgres")) }}
+{{- fail "database.driver must be \"sqlite\" or \"postgres\"." }}
+{{- end }}
+{{- if gt (int .Values.replicaCount) 1 }}
+{{- if not .Values.multiReplica.enabled }}
+{{- fail "replicaCount > 1 requires multiReplica.enabled=true. Read docs/HA.md first: the first release that enables shared sessions and leases must roll out with a single replica (Recreate), then you can scale out." }}
+{{- end }}
+{{- if ne .Values.database.driver "postgres" }}
+{{- fail "multiReplica requires database.driver=postgres: SQLite is single-writer, and sessions, leases and SSE delivery must be shared through the database." }}
+{{- end }}
+{{- if and (ne .Values.persistence.accessMode "ReadWriteMany") (not .Values.storage.s3.enabled) }}
+{{- fail "multiReplica requires persistence.accessMode=ReadWriteMany or storage.s3.enabled=true: every replica must read the EML archive and /data content written by the others." }}
+{{- end }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "mailhook.fullname" . }}
+  labels:
+    {{- include "mailhook.labels" . | nindent 4 }}
+spec:
+  {{- if .Values.multiReplica.enabled }}
+  # Multi-replica mode: guarded above (PostgreSQL + shared storage). See
+  # docs/HA.md, including the one-release Recreate transition rule.
+  replicas: {{ .Values.replicaCount }}
+  # RollingUpdate keeps at least one ready replica serving while the new pod
+  # starts and acquires its leases. maxUnavailable 0 / maxSurge 1 means the old
+  # pod is only terminated after its replacement is Ready.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  {{- else }}
+  # Never scale this: see the single-writer warning in values.yaml.
+  replicas: {{ .Values.replicaCount }}
+  # Recreate (not RollingUpdate) terminates the old pod before the new one
+  # starts, so two MailHook processes never write the SQLite WAL at once and
+  # the ReadWriteOnce volume is released before the replacement is scheduled.
+  strategy:
+    type: Recreate
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "mailhook.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        # Roll the pod when chart-managed configuration changes.
+        checksum/config: {{ .Values.config | toYaml | sha256sum }}
+        checksum/database: {{ .Values.database | toYaml | sha256sum }}
+        {{- if .Values.rules.files }}
+        checksum/rules: {{ .Values.rules.files | toYaml | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      labels:
+        {{- include "mailhook.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "mailhook.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        # ─── MailHook ──────────────────────────────────────────────────────
+        - name: mailhook
+          image: {{ include "mailhook.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            # sqlite (default) or postgres. In Postgres mode MAILHOOK_DB_PATH is
+            # omitted from the ConfigMap; /data is still mounted for EMLs,
+            # sandbox artifacts, report EMLs and audit anchors.
+            - name: MAILHOOK_DB_DRIVER
+              value: {{ .Values.database.driver | quote }}
+            {{- if eq .Values.database.driver "postgres" }}
+            # Credentials come from a Secret, never from values.yaml. Both keys
+            # are optional: the DSN wins inside MailHook, otherwise the
+            # password is combined with the parts below.
+            - name: MAILHOOK_POSTGRES_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mailhook.postgresSecretName" . }}
+                  key: {{ .Values.database.postgres.dsnKey }}
+                  optional: true
+            - name: MAILHOOK_POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mailhook.postgresSecretName" . }}
+                  key: {{ .Values.database.postgres.passwordKey }}
+                  optional: true
+            - name: MAILHOOK_POSTGRES_HOST
+              value: {{ .Values.database.postgres.host | quote }}
+            - name: MAILHOOK_POSTGRES_PORT
+              value: {{ .Values.database.postgres.port | quote }}
+            - name: MAILHOOK_POSTGRES_DATABASE
+              value: {{ .Values.database.postgres.name | quote }}
+            - name: MAILHOOK_POSTGRES_USER
+              value: {{ .Values.database.postgres.user | quote }}
+            - name: MAILHOOK_POSTGRES_SSLMODE
+              value: {{ .Values.database.postgres.sslmode | quote }}
+            - name: MAILHOOK_DB_MAX_OPEN_CONNS
+              value: {{ .Values.database.pool.maxOpenConns | quote }}
+            - name: MAILHOOK_DB_MAX_IDLE_CONNS
+              value: {{ .Values.database.pool.maxIdleConns | quote }}
+            - name: MAILHOOK_DB_CONN_MAX_LIFETIME
+              value: {{ .Values.database.pool.connMaxLifetime | quote }}
+            - name: MAILHOOK_DB_CONN_MAX_IDLE_TIME
+              value: {{ .Values.database.pool.connMaxIdleTime | quote }}
+            - name: MAILHOOK_DB_STATEMENT_TIMEOUT
+              value: {{ .Values.database.pool.statementTimeout | quote }}
+            {{- end }}
+            {{- if .Values.storage.s3.enabled }}
+            # EML archive in S3 (or an S3-compatible endpoint) instead of
+            # /data/emls, so every replica reads every message. /data still
+            # holds sandbox artifacts, report EMLs, the upload spool and audit
+            # anchors: see docs/HA.md for what still needs shared storage.
+            - name: MAILHOOK_EML_STORE
+              value: "s3"
+            - name: MAILHOOK_S3_BUCKET
+              value: {{ required "storage.s3.bucket is required when storage.s3.enabled=true" .Values.storage.s3.bucket | quote }}
+            {{- with .Values.storage.s3.region }}
+            - name: MAILHOOK_S3_REGION
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.storage.s3.endpoint }}
+            - name: MAILHOOK_S3_ENDPOINT
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.storage.s3.prefix }}
+            - name: MAILHOOK_S3_PREFIX
+              value: {{ . | quote }}
+            {{- end }}
+            - name: MAILHOOK_S3_FORCE_PATH_STYLE
+              value: {{ .Values.storage.s3.forcePathStyle | quote }}
+            {{- with .Values.storage.s3.sse }}
+            - name: MAILHOOK_S3_SSE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.storage.s3.kmsKeyID }}
+            - name: MAILHOOK_S3_KMS_KEY_ID
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .Values.storage.s3.insecure }}
+            - name: MAILHOOK_S3_INSECURE
+              value: "true"
+            {{- end }}
+            {{- if .Values.storage.s3.presignDownloads }}
+            - name: MAILHOOK_S3_PRESIGN_DOWNLOADS
+              value: "true"
+            {{- end }}
+            # Optional: leave both keys absent to use instance/workload
+            # identity (IRSA, instance profile) instead of static keys.
+            - name: MAILHOOK_S3_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mailhook.s3SecretName" . }}
+                  key: {{ .Values.storage.s3.accessKeyIDKey }}
+                  optional: true
+            - name: MAILHOOK_S3_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "mailhook.s3SecretName" . }}
+                  key: {{ .Values.storage.s3.secretAccessKeyKey }}
+                  optional: true
+            {{- end }}
+            {{- if .Values.mailhookConfig.existingSecret }}
+            - name: MAILHOOK_CONFIG
+              value: /etc/mailhook/config.yaml
+            {{- end }}
+            {{- if .Values.rspamd.enabled }}
+            # Sidecar enabled: override the ConfigMap's rspamd Service URL.
+            - name: MAILHOOK_RSPAMD_URL
+              value: "http://127.0.0.1:11333"
+            {{- end }}
+            {{- if .Values.clamav.enabled }}
+            # Sidecar enabled: override the ConfigMap's clamav Service address.
+            - name: MAILHOOK_CLAMAV_ADDR
+              value: "127.0.0.1:3310"
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          envFrom:
+            - configMapRef:
+                name: {{ include "mailhook.fullname" . }}-config
+            # Credentials: MAILHOOK_ADMIN_PASSWORD_BCRYPT, MAILHOOK_CSRF_SECRET,
+            # MAILHOOK_DB_ENCRYPTION_KEY and optional API/OAuth keys.
+            - secretRef:
+                name: {{ required "existingSecret must name a Secret containing the MailHook credentials" .Values.existingSecret }}
+            {{- with .Values.extraEnvFrom }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: feeds-cache
+              mountPath: /feeds-cache
+            # /tmp must be writable even though the root filesystem is not.
+            - name: tmp
+              mountPath: /tmp
+            {{- if or .Values.rules.existingConfigMap .Values.rules.existingClaim .Values.rules.files }}
+            - name: rules
+              mountPath: /rules
+              readOnly: true
+            {{- end }}
+            {{- if .Values.mailhookConfig.existingSecret }}
+            - name: mailhook-config
+              mountPath: /etc/mailhook
+              readOnly: true
+            {{- end }}
+          livenessProbe:
+            {{- toYaml .Values.livenessProbe | nindent 12 }}
+          readinessProbe:
+            {{- toYaml .Values.readinessProbe | nindent 12 }}
+          startupProbe:
+            {{- toYaml .Values.startupProbe | nindent 12 }}
+          lifecycle:
+            preStop:
+              exec:
+                # Let endpoint removal propagate before SIGTERM starts shutdown.
+                command: ["/bin/sh", "-c", "sleep {{ .Values.preStop.sleepSeconds }}"]
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+        {{- if .Values.rspamd.enabled }}
+        # ─── Rspamd sidecar (optional) ──────────────────────────────────────
+        - name: rspamd
+          image: "{{ .Values.rspamd.image.repository }}:{{ .Values.rspamd.image.tag }}"
+          imagePullPolicy: {{ .Values.rspamd.image.pullPolicy }}
+          ports:
+            - name: rspamd
+              containerPort: 11333
+              protocol: TCP
+          volumeMounts:
+            - name: rspamd-data
+              mountPath: /var/lib/rspamd
+            - name: rspamd-tmp
+              mountPath: /tmp
+            - name: rspamd-run
+              mountPath: /run
+            - name: rspamd-log
+              mountPath: /var/log/rspamd
+            {{- if .Values.rspamd.existingConfigMap }}
+            - name: rspamd-config
+              mountPath: /etc/rspamd/local.d
+              readOnly: true
+            {{- end }}
+          readinessProbe:
+            exec:
+              command: ["rspamadm", "control", "stat"]
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 5
+          {{- with .Values.rspamd.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.rspamd.securityContext | nindent 12 }}
+        {{- end }}
+        {{- if .Values.clamav.enabled }}
+        # ─── ClamAV sidecar (optional) ──────────────────────────────────────
+        - name: clamav
+          image: "{{ .Values.clamav.image.repository }}:{{ .Values.clamav.image.tag }}"
+          imagePullPolicy: {{ .Values.clamav.image.pullPolicy }}
+          ports:
+            - name: clamav
+              containerPort: 3310
+              protocol: TCP
+          volumeMounts:
+            - name: clamav-db
+              mountPath: /var/lib/clamav
+          startupProbe:
+            exec:
+              command: ["/bin/sh", "-c", "echo PING | nc -w 3 127.0.0.1 3310 | grep -q PONG"]
+            failureThreshold: {{ .Values.clamav.startupProbe.failureThreshold }}
+            periodSeconds: {{ .Values.clamav.startupProbe.periodSeconds }}
+          readinessProbe:
+            exec:
+              command: ["/bin/sh", "-c", "clamdcheck.sh || (echo PING | nc -w 3 127.0.0.1 3310 | grep -q PONG)"]
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 5
+          {{- with .Values.clamav.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.clamav.securityContext | nindent 12 }}
+        {{- end }}
+      volumes:
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "mailhook.dataClaimName" . }}
+          {{- else }}
+          # Ephemeral: EMLs (and, with SQLite, the database) are lost when the
+          # pod is replaced.
+          emptyDir: {}
+          {{- end }}
+        - name: feeds-cache
+          {{- if .Values.feedsCache.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "mailhook.feedsClaimName" . }}
+          {{- else }}
+          emptyDir:
+            sizeLimit: {{ .Values.feedsCache.emptyDir.sizeLimit }}
+          {{- end }}
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ .Values.tmpDir.sizeLimit }}
+        {{- if or .Values.rules.existingConfigMap .Values.rules.existingClaim .Values.rules.files }}
+        - name: rules
+          {{- if .Values.rules.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.rules.existingClaim }}
+          {{- else if .Values.rules.existingConfigMap }}
+          configMap:
+            name: {{ .Values.rules.existingConfigMap }}
+          {{- else }}
+          configMap:
+            name: {{ include "mailhook.fullname" . }}-rules
+          {{- end }}
+        {{- end }}
+        {{- if .Values.mailhookConfig.existingSecret }}
+        - name: mailhook-config
+          secret:
+            secretName: {{ .Values.mailhookConfig.existingSecret }}
+            items:
+              - key: {{ .Values.mailhookConfig.key }}
+                path: config.yaml
+        {{- end }}
+        {{- if .Values.rspamd.enabled }}
+        - name: rspamd-data
+          emptyDir:
+            sizeLimit: {{ .Values.rspamd.emptyDir.sizeLimit }}
+        - name: rspamd-tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+        - name: rspamd-run
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        - name: rspamd-log
+          emptyDir:
+            medium: Memory
+            sizeLimit: 32Mi
+        {{- if .Values.rspamd.existingConfigMap }}
+        - name: rspamd-config
+          configMap:
+            name: {{ .Values.rspamd.existingConfigMap }}
+        {{- end }}
+        {{- end }}
+        {{- if .Values.clamav.enabled }}
+        - name: clamav-db
+          {{- if and .Values.clamav.persistence.enabled .Values.clamav.persistence.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.clamav.persistence.existingClaim }}
+          {{- else if .Values.clamav.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ printf "%s-clamav-db" (include "mailhook.fullname" .) }}
+          {{- else }}
+          # Signatures are re-downloaded after every restart.
+          emptyDir:
+            sizeLimit: 2Gi
+          {{- end }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.affinity }}
+      affinity:
+        {{- toYaml .Values.affinity | nindent 8 }}
+      {{- else if .Values.podAntiAffinity.enabled }}
+      # Spread replicas across nodes when the single-replica guard is relaxed.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: {{ .Values.podAntiAffinity.topologyKey }}
+                labelSelector:
+                  matchLabels:
+                    {{- include "mailhook.selectorLabels" . | nindent 20 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

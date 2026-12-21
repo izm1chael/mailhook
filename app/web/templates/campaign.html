@@ -1,0 +1,260 @@
+{{define "campaign.html"}}<!DOCTYPE html>
+<html lang="{{.Lang}}" dir="{{.Dir}}">
+<head>{{template "head" .}}</head>
+<body class="bg-gray-100 text-gray-900 min-h-screen dark:bg-gray-900 dark:text-gray-100">
+{{template "nav" .}}
+<main class="max-w-7xl mx-auto px-4 py-6">
+
+  <div class="flex items-center justify-between mb-5">
+    <h1 class="text-xl font-semibold text-gray-900 dark:text-gray-100">
+      {{t "campaigns.title"}}
+      <span class="text-gray-400 font-normal text-base">({{tn "campaigns.incidents" .Total}})</span>
+    </h1>
+    <a href="/api/campaigns" class="text-sm bg-gray-100 hover:bg-gray-200 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-700 dark:text-gray-300 px-3 py-2 rounded-lg transition-colors">{{t "cases.jsonAPI"}}</a>
+  </div>
+
+  <p class="text-sm text-gray-500 dark:text-gray-400 mb-5">
+    {{t "campaigns.subtitle"}}
+  </p>
+
+  <!-- Filter bar -->
+  <form method="GET" class="flex flex-wrap gap-2 mb-4 items-end">
+    <select name="status" class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500">
+      <option value="" {{if eq (index .Filters "status") ""}}selected{{end}}>{{t "cases.allStatuses"}}</option>
+      {{range .StatusOptions}}
+      <option value="{{.}}" {{if eq (index $.Filters "status") .}}selected{{end}}>{{.}}</option>
+      {{end}}
+    </select>
+    <select name="verdict" class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500">
+      <option value="" {{if eq (index .Filters "verdict") ""}}selected{{end}}>{{t "mail.allVerdicts"}}</option>
+      {{range .VerdictOptions}}
+      <option value="{{.}}" {{if eq (index $.Filters "verdict") .}}selected{{end}}>{{.}}</option>
+      {{end}}
+    </select>
+    <select name="kind" class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500">
+      <option value="" {{if eq (index .Filters "kind") ""}}selected{{end}}>{{t "ato.allKinds"}}</option>
+      {{range .KindOptions}}
+      <option value="{{.}}" {{if eq (index $.Filters "kind") .}}selected{{end}}>{{.}}</option>
+      {{end}}
+    </select>
+    <input type="text" name="q" value="{{index .Filters "q"}}" placeholder="{{t "campaigns.searchPlaceholder"}}"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500 w-64">
+    <input type="date" name="from_date" value="{{index .Filters "from_date"}}"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500">
+    <input type="date" name="to_date" value="{{index .Filters "to_date"}}"
+      class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500">
+    <button type="submit" class="text-sm bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg transition-colors">{{t "common.filter"}}</button>
+    <a href="/campaigns" class="text-sm text-gray-500 hover:text-gray-700 dark:hover:text-gray-300 px-3 py-2">{{t "common.clear"}}</a>
+  </form>
+
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm overflow-hidden">
+    <div class="overflow-x-auto">
+      <table class="min-w-full text-sm">
+        <thead class="bg-gray-50 dark:bg-gray-700 text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">
+          <tr>
+            <th class="px-4 py-3 text-left">{{t "campaigns.key"}}</th>
+            <th class="px-4 py-3 text-left">{{t "common.kind"}}</th>
+            <th class="px-4 py-3 text-right">{{t "common.messages"}}</th>
+            <th class="px-4 py-3 text-left">{{t "common.firstSeen"}}</th>
+            <th class="px-4 py-3 text-left">{{t "common.lastSeen"}}</th>
+            <th class="px-4 py-3 text-left">{{t "common.verdict"}}</th>
+            <th class="px-4 py-3 text-left">{{t "common.status"}}</th>
+            <th class="px-4 py-3 text-right">{{t "common.risk"}}</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-gray-50 dark:divide-gray-700">
+          {{range .Campaigns}}
+          <tr class="hover:bg-gray-50 dark:hover:bg-gray-700">
+            <td class="px-4 py-3">
+              <a href="/campaigns/{{.ID}}" class="font-mono text-xs text-blue-600 dark:text-blue-400 hover:underline break-all">{{.Key}}</a>
+            </td>
+            <td class="px-4 py-3 text-xs text-gray-600 dark:text-gray-300">{{.Kind}}</td>
+            <td class="px-4 py-3 text-right font-mono text-xs text-gray-700 dark:text-gray-300">{{.MessageCount}}</td>
+            <td class="px-4 py-3 text-xs text-gray-500 dark:text-gray-400 whitespace-nowrap">{{.FirstSeen.Format "Jan 02 15:04"}}</td>
+            <td class="px-4 py-3 text-xs text-gray-500 dark:text-gray-400 whitespace-nowrap">{{.LastSeen.Format "Jan 02 15:04"}}</td>
+            <td class="px-4 py-3">
+              <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium
+                {{if eq .Verdict "MALWARE"}}bg-red-100 text-red-800
+                {{else if eq .Verdict "PHISH"}}bg-orange-100 text-orange-800
+                {{else if eq .Verdict "SPAM"}}bg-yellow-100 text-yellow-800
+                {{else if eq .Verdict "SUSPICIOUS"}}bg-amber-100 text-amber-800
+                {{else}}bg-green-100 text-green-800{{end}}">
+                {{.Verdict}}
+              </span>
+            </td>
+            <td class="px-4 py-3">
+              <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium
+                {{if eq .Status "purged"}}bg-gray-200 text-gray-700{{else}}bg-blue-100 text-blue-800{{end}}">
+                {{.Status}}
+              </span>
+            </td>
+            <td class="px-4 py-3 text-right font-mono text-xs text-gray-500 dark:text-gray-400">{{printf "%.0f" .Risk}}</td>
+          </tr>
+          {{else}}
+          <tr><td colspan="8" class="px-4 py-8 text-center text-gray-400">{{t "campaigns.none"}}</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{if gt .Pages 1}}
+    <div class="flex items-center justify-between px-4 py-3 border-t border-gray-100 dark:border-gray-700 text-sm">
+      <span class="text-gray-500 dark:text-gray-400">{{t "common.page" .Page .Pages}}</span>
+      <div class="flex gap-2">
+        {{if .PrevURL}}<a href="{{.PrevURL}}" class="px-3 py-1 rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-700">{{t "common.prev"}}</a>{{end}}
+        {{if .NextURL}}<a href="{{.NextURL}}" class="px-3 py-1 rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-700">{{t "common.next"}}</a>{{end}}
+      </div>
+    </div>
+    {{end}}
+  </div>
+</main>
+{{template "scripts" .}}
+</body>
+</html>{{end}}
+
+{{define "campaign_detail.html"}}<!DOCTYPE html>
+<html lang="{{.Lang}}" dir="{{.Dir}}">
+<head>{{template "head" .}}</head>
+<body class="bg-gray-100 text-gray-900 min-h-screen dark:bg-gray-900 dark:text-gray-100">
+{{template "nav" .}}
+<main class="max-w-7xl mx-auto px-4 py-6">
+
+  <div class="mb-4">
+    <a href="/campaigns" class="text-sm text-blue-600 dark:text-blue-400 hover:underline"><span class="rtl-flip">←</span> {{t "campaignDetail.back"}}</a>
+  </div>
+
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm p-5 mb-5">
+    <div class="flex flex-wrap items-start justify-between gap-3">
+      <div class="min-w-0">
+        <h1 class="text-lg font-semibold break-all font-mono">{{.Campaign.Key}}</h1>
+        <p class="text-sm text-gray-500 dark:text-gray-400 mt-1">
+          {{t "campaignDetail.heading" .Campaign.ID}} · {{t "common.kind"}} <span class="font-medium">{{.Campaign.Kind}}</span>
+          · {{tn "common.nMessages" .Campaign.MessageCount}}
+          · {{tn "campaignDetail.stillInbox" .InboxMembers}}
+          {{if .CaseID}}· <a href="/cases/{{.CaseID}}" class="text-blue-600 dark:text-blue-400 hover:underline">{{t "ato.case" .CaseID}}</a>{{end}}
+        </p>
+        <p class="text-xs text-gray-400 mt-1">
+          {{t "campaignDetail.seen" (.Campaign.FirstSeen.Format "2006-01-02 15:04") (.Campaign.LastSeen.Format "2006-01-02 15:04")}}
+        </p>
+      </div>
+      <div class="flex items-center gap-2">
+        <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium
+          {{if eq .Campaign.Verdict "MALWARE"}}bg-red-100 text-red-800
+          {{else if eq .Campaign.Verdict "PHISH"}}bg-orange-100 text-orange-800
+          {{else if eq .Campaign.Verdict "SPAM"}}bg-yellow-100 text-yellow-800
+          {{else if eq .Campaign.Verdict "SUSPICIOUS"}}bg-amber-100 text-amber-800
+          {{else}}bg-green-100 text-green-800{{end}}">{{.Campaign.Verdict}}</span>
+        <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium
+          {{if eq .Campaign.Status "purged"}}bg-gray-200 text-gray-700{{else}}bg-blue-100 text-blue-800{{end}}">{{.Campaign.Status}}</span>
+        <span class="text-xs text-gray-400 font-mono">{{t "campaignDetail.risk" (printf "%.0f" .Campaign.Risk)}}</span>
+      </div>
+    </div>
+
+    {{if .CanAction}}
+    <div x-data="campaignPurge({{.Campaign.ID}})" class="mt-5 pt-4 border-t border-gray-100 dark:border-gray-700">
+      <div class="flex flex-wrap items-center gap-3">
+        <span class="text-sm font-medium text-gray-700 dark:text-gray-300">{{t "campaignDetail.action"}}</span>
+        <select x-model="action" class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600 focus:outline-none focus:ring-2 focus:ring-blue-500">
+          <option value="quarantine">{{t "campaignDetail.quarantineMembers"}}</option>
+          <option value="delete">{{t "campaignDetail.deleteMembers"}}</option>
+        </select>
+        <button type="button" @click="purge" :disabled="busy"
+          class="text-sm bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white px-4 py-2 rounded-lg transition-colors">
+          <span x-show="!busy">{{t "campaignDetail.purge"}}</span>
+          <span x-show="busy" x-cloak>{{t "campaignDetail.purging"}}</span>
+        </button>
+        <span class="text-xs text-gray-400">{{t "campaignDetail.purgeHint"}}</span>
+      </div>
+      <div x-show="error" x-text="error" x-cloak class="mt-3 p-3 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm"></div>
+      <div x-show="message" x-text="message" x-cloak class="mt-3 p-3 rounded-lg bg-green-50 border border-green-200 text-green-700 text-sm"></div>
+      <ul x-show="results.length" x-cloak class="mt-2 text-xs text-gray-600 dark:text-gray-400 font-mono space-y-0.5">
+        <template x-for="row in results" :key="row.scan_id + '-' + row.status">
+          <li x-text="t('js.scan') + ' ' + row.scan_id + ': ' + row.status + (row.error ? ' — ' + row.error : '')"></li>
+        </template>
+      </ul>
+    </div>
+    {{end}}
+  </div>
+
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm overflow-hidden">
+    <div class="px-4 py-3 border-b border-gray-100 dark:border-gray-700 flex items-center justify-between">
+      <h2 class="text-sm font-semibold text-gray-700 dark:text-gray-300">{{t "campaignDetail.members" (len .Members)}}</h2>
+      <div class="flex flex-wrap gap-2 text-xs text-gray-500 dark:text-gray-400">
+        {{range $status, $count := .StatusCounts}}
+        <span class="px-2 py-0.5 rounded bg-gray-100 dark:bg-gray-700">{{$status}} {{$count}}</span>
+        {{end}}
+      </div>
+    </div>
+    <div class="overflow-x-auto">
+      <table class="min-w-full text-sm">
+        <thead class="bg-gray-50 dark:bg-gray-700 text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">
+          <tr>
+            <th class="px-4 py-3 text-left">{{t "common.subject"}}</th>
+            <th class="px-4 py-3 text-left">{{t "common.from"}}</th>
+            <th class="px-4 py-3 text-left">{{t "common.status"}}</th>
+            <th class="px-4 py-3 text-left">{{t "common.verdict"}}</th>
+            <th class="px-4 py-3 text-left">{{t "campaignDetail.matchedIndicator"}}</th>
+            <th class="px-4 py-3 text-left">{{t "campaignDetail.received"}}</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-gray-50 dark:divide-gray-700">
+          {{range .Members}}
+          <tr class="hover:bg-gray-50 dark:hover:bg-gray-700">
+            <td class="px-4 py-3 max-w-sm truncate">
+              <a href="/?scan={{.ScanID}}" class="text-blue-600 dark:text-blue-400 hover:underline">{{if .Subject}}{{.Subject}}{{else}}{{t "mail.noSubject"}}{{end}}</a>
+            </td>
+            <td class="px-4 py-3 font-mono text-xs text-gray-700 dark:text-gray-300 truncate max-w-xs">{{.From}}</td>
+            <td class="px-4 py-3">
+              <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium
+                {{if eq .ScanStatus "INBOX"}}bg-green-100 text-green-700
+                {{else if eq .ScanStatus "QUARANTINED"}}bg-red-100 text-red-700
+                {{else if eq .ScanStatus "RELEASED"}}bg-blue-100 text-blue-700
+                {{else}}bg-gray-100 text-gray-600{{end}}">{{.ScanStatus}}</span>
+            </td>
+            <td class="px-4 py-3 text-xs text-gray-600 dark:text-gray-300">{{.ScanVerdict}}</td>
+            <td class="px-4 py-3 font-mono text-xs text-gray-400 truncate max-w-xs">{{.Indicator}}</td>
+            <td class="px-4 py-3 text-xs text-gray-400 whitespace-nowrap">{{.ScanCreated.Format "Jan 02 15:04"}}</td>
+          </tr>
+          {{else}}
+          <tr><td colspan="6" class="px-4 py-8 text-center text-gray-400">{{t "campaignDetail.noMembers"}}</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</main>
+{{template "scripts" .}}
+<script nonce="{{.Nonce}}">
+document.addEventListener('alpine:init', () => {
+Alpine.data('campaignPurge', (campaignID) => ({
+  campaignID,
+  action: 'quarantine',
+  busy: false,
+  error: '',
+  message: '',
+  results: [],
+  async purge() {
+    if (!confirm(t('js.confirmPurge'))) return;
+    this.busy = true; this.error = ''; this.message = ''; this.results = [];
+    try {
+      const r = await fetch('/api/campaigns/' + this.campaignID + '/purge', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json', 'X-CSRF-Token': csrf()},
+        body: JSON.stringify({action: this.action}),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+      this.results = data.results || [];
+      this.message = t('js.purgeSummary', data.attempted || 0, data.quarantined || 0, data.deleted || 0, data.skipped || 0, data.failed || 0)
+        + (data.remaining ? ' · ' + t('js.remaining', data.remaining) : '') + '. ' + t('js.reloading');
+      setTimeout(() => location.reload(), 1800);
+    } catch (e) {
+      this.error = t('js.purgeFailed') + ' ' + e.message;
+    } finally {
+      this.busy = false;
+    }
+  },
+}))
+})
+</script>
+</body>
+</html>{{end}}

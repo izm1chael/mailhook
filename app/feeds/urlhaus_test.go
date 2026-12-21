@@ -1,6 +1,11 @@
 package feeds
 
 import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 )
 
@@ -82,5 +87,49 @@ func TestParsePhishTankJSON_SkipsUnverified(t *testing.T) {
 	}
 	if len(urls) != 0 {
 		t.Errorf("expected 0 urls (all unverified), got %d", len(urls))
+	}
+}
+
+func TestURLHausFetch_SendsAuthKey(t *testing.T) {
+	var gotKey string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotKey = r.Header.Get("Auth-Key")
+		io.WriteString(w, "# comment\n1,2024-01-01 00:00:00,http://evil.example/x,online,malware_download\n")
+	}))
+	defer srv.Close()
+
+	old := urlhausURL
+	urlhausURL = srv.URL
+	t.Cleanup(func() { urlhausURL = old })
+
+	urls, err := urlhausFeed{keyFn: func() string { return "secret-key" }}.Fetch(context.Background(), t.TempDir())
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if gotKey != "secret-key" {
+		t.Errorf("Auth-Key header = %q, want secret-key", gotKey)
+	}
+	if len(urls) != 1 || urls[0] != "http://evil.example/x" {
+		t.Errorf("urls = %v, want [http://evil.example/x]", urls)
+	}
+}
+
+func TestURLHausFetch_SkipsWithoutAuthKey(t *testing.T) {
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+	}))
+	defer srv.Close()
+
+	old := urlhausURL
+	urlhausURL = srv.URL
+	t.Cleanup(func() { urlhausURL = old })
+
+	_, err := urlhausFeed{}.Fetch(context.Background(), t.TempDir())
+	if !errors.Is(err, errAbuseCHAuthKeyMissing) {
+		t.Fatalf("err = %v, want errAbuseCHAuthKeyMissing", err)
+	}
+	if hits != 0 {
+		t.Errorf("made %d HTTP requests without an Auth-Key, want 0", hits)
 	}
 }

@@ -28,7 +28,6 @@ func isValidDomain(d string) bool {
 	return len(d) > 0 && len(d) <= 253 && ldhDomain.MatchString(d)
 }
 
-
 // rdapResponse is the subset of the RDAP domain object we need.
 // RDAP is defined in RFC 7483; the events array always uses this structure.
 type rdapResponse struct {
@@ -89,7 +88,7 @@ func newSSRFSafeClient() *http.Client {
 				if err != nil {
 					return nil, fmt.Errorf("ssrf: invalid addr %q: %w", addr, err)
 				}
-				ips, err := net.LookupHost(host)
+				ips, err := net.LookupHost(host) // #nosec G704 -- host is resolved once here and the connection is pinned to the validated public IP
 				if err != nil || len(ips) == 0 {
 					return nil, fmt.Errorf("ssrf: cannot resolve %q: %w", host, err)
 				}
@@ -104,7 +103,6 @@ func newSSRFSafeClient() *http.Client {
 		},
 	}
 }
-
 
 func (n *NRDCheck) Name() string { return "nrdcheck" }
 
@@ -265,15 +263,13 @@ func (n *NRDCheck) rdapLookup(ctx context.Context, domain string) (regDate time.
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound {
-		// Domain not found in RDAP registry — treat as unknown, not an error.
+		// Only a real 404 is a stable "domain unknown" answer worth caching.
 		return time.Time{}, false, nil
-	}
-	if resp.StatusCode >= 500 {
-		return time.Time{}, false, fmt.Errorf("RDAP server error: HTTP %d for %s", resp.StatusCode, domain)
 	}
 	if resp.StatusCode != http.StatusOK {
-		// Other unexpected status — not an error we can act on.
-		return time.Time{}, false, nil
+		// 429, 403, 5xx etc. are transient or policy failures: surface them as
+		// errors so the caller skips the domain and nothing is cached.
+		return time.Time{}, false, fmt.Errorf("RDAP returned HTTP %d for %s", resp.StatusCode, domain)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
@@ -284,7 +280,7 @@ func (n *NRDCheck) rdapLookup(ctx context.Context, domain string) (regDate time.
 	var rdap rdapResponse
 	if err := json.Unmarshal(body, &rdap); err != nil {
 		n.log.Warn("nrdcheck: malformed RDAP JSON", "domain", domain, "err", err)
-		return time.Time{}, false, nil
+		return time.Time{}, false, fmt.Errorf("malformed RDAP JSON for %s: %w", domain, err)
 	}
 
 	for _, event := range rdap.Events {
