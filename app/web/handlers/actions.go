@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -117,29 +118,54 @@ func NewActionsHandler(
 // POST /api/release/{id}
 func (h *ActionsHandler) Release(w http.ResponseWriter, r *http.Request) {
 	h.withScan(w, r, func(scan *db.Scan) {
-		ref, err := h.refForScan(scan)
-		if err != nil {
-			respondJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
-		act, ok := h.registry.GetActions(ref.RegistryKey())
-		if !ok {
-			respondJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown connector"})
-			return
-		}
-		updatedRef, err := act.ReleaseToInbox(r.Context(), ref)
-		if err != nil {
+		if err := h.releaseScan(r.Context(), scan, actorFromRequest(r)); err != nil {
 			h.log.Error("release failed", "scan_id", scan.ID, "err", err)
-			respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "release failed"})
-			return
-		}
-		if err := h.updateStatusWithRef(scan, db.StatusReleased, actorFromRequest(r), &updatedRef); err != nil {
-			h.log.Error("updateStatus failed after release", "scan_id", scan.ID, "err", err)
-			respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "status update failed"})
+			status := http.StatusInternalServerError
+			message := "release failed"
+			if errors.Is(err, errReleaseUnavailable) {
+				status, message = http.StatusBadRequest, "unknown connector"
+			}
+			respondJSON(w, status, map[string]string{"error": message})
 			return
 		}
 		respondJSON(w, http.StatusOK, map[string]string{"status": "released"})
 	})
+}
+
+// Errors classifying a shared release failure so callers can choose a status
+// code and decide whether a release request may be retried.
+var (
+	// errReleaseUnavailable means the provider ref or action handler could not
+	// be resolved: nothing was attempted.
+	errReleaseUnavailable = errors.New("release is unavailable for this message")
+	// errReleaseProvider means the provider action failed: nothing was persisted.
+	errReleaseProvider = errors.New("release provider action failed")
+	// errReleasePersist means the provider moved the message but the resulting
+	// identity/status could not be stored. Retrying is not safe.
+	errReleasePersist = errors.New("release status persist failed")
+)
+
+// releaseScan performs one provider release and persists the resulting
+// identity and status. It is shared by the analyst action endpoint, the
+// release-request approval, and auto-approval so all three follow exactly the
+// same rules. The caller owns auditing and the HTTP response.
+func (h *ActionsHandler) releaseScan(ctx context.Context, scan *db.Scan, actor string) error {
+	ref, err := h.refForScan(scan)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errReleaseUnavailable, err)
+	}
+	act, ok := h.registry.GetActions(ref.RegistryKey())
+	if !ok {
+		return fmt.Errorf("%w: no action handler for %q", errReleaseUnavailable, ref.RegistryKey())
+	}
+	updatedRef, err := act.ReleaseToInbox(ctx, ref)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errReleaseProvider, err)
+	}
+	if err := h.updateStatusWithRef(scan, db.StatusReleased, actor, &updatedRef); err != nil {
+		return fmt.Errorf("%w: %v", errReleasePersist, err)
+	}
+	return nil
 }
 
 // ReleaseAndLearn releases to inbox and teaches Rspamd this is ham.

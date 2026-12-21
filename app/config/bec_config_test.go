@@ -23,11 +23,11 @@ func TestLoad_BECDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if !cfg.BECEnabled || !cfg.BECThreadLookup {
-		t.Errorf("BEC defaults = enabled:%v thread:%v, want true/true", cfg.BECEnabled, cfg.BECThreadLookup)
+	if !cfg.Hot().BECEnabled || !cfg.Hot().BECThreadLookup {
+		t.Errorf("BEC defaults = enabled:%v thread:%v, want true/true", cfg.Hot().BECEnabled, cfg.Hot().BECThreadLookup)
 	}
-	if cfg.BECScoreThreshold != 20 {
-		t.Errorf("BECScoreThreshold = %v, want 20", cfg.BECScoreThreshold)
+	if cfg.Hot().BECScoreThreshold != 20 {
+		t.Errorf("BECScoreThreshold = %v, want 20", cfg.Hot().BECScoreThreshold)
 	}
 }
 
@@ -44,11 +44,11 @@ func TestLoad_BECOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.BECEnabled || cfg.BECThreadLookup {
-		t.Errorf("BEC overrides = enabled:%v thread:%v, want false/false", cfg.BECEnabled, cfg.BECThreadLookup)
+	if cfg.Hot().BECEnabled || cfg.Hot().BECThreadLookup {
+		t.Errorf("BEC overrides = enabled:%v thread:%v, want false/false", cfg.Hot().BECEnabled, cfg.Hot().BECThreadLookup)
 	}
-	if cfg.BECScoreThreshold != 42.5 {
-		t.Errorf("BECScoreThreshold = %v, want 42.5", cfg.BECScoreThreshold)
+	if cfg.Hot().BECScoreThreshold != 42.5 {
+		t.Errorf("BECScoreThreshold = %v, want 42.5", cfg.Hot().BECScoreThreshold)
 	}
 }
 

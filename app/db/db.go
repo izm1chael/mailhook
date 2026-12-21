@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sync"
 
+	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -63,6 +64,42 @@ func OpenConfig(cfg DBConfig) (*DB, error) {
 
 // Dialect returns the database-specific seam backing this handle.
 func (d *DB) Dialect() Dialect { return d.dialect }
+
+// SchemaVersion returns the highest applied migration version. It is 0 for a
+// database that has never been migrated.
+func (d *DB) SchemaVersion() (int, error) { return currentSchemaVersion(d.DB) }
+
+// OpenReadOnly opens an existing SQLite database file without write access. It
+// is used to inspect backups (schema version, table inventory, audit chains)
+// before a restore is allowed to touch the live database. Callers close it with
+// Close.
+func OpenReadOnly(path string) (*DB, error) {
+	gormCfg := &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)}
+	gdb, err := gorm.Open(sqlite.Open("file:"+path+"?mode=ro&_busy_timeout=5000"), gormCfg)
+	if err != nil {
+		return nil, fmt.Errorf("open %s read-only: %w", path, err)
+	}
+	sqlDB, err := gdb.DB()
+	if err != nil {
+		return nil, fmt.Errorf("get sql.DB for %s: %w", path, err)
+	}
+	if err := sqlDB.Ping(); err != nil {
+		return nil, fmt.Errorf("ping %s: %w", path, err)
+	}
+	return &DB{DB: gdb, dialect: sqliteDialect{}}, nil
+}
+
+// Close releases the underlying connection pool.
+func (d *DB) Close() error {
+	if d == nil || d.DB == nil {
+		return nil
+	}
+	sqlDB, err := d.DB.DB()
+	if err != nil {
+		return err
+	}
+	return sqlDB.Close()
+}
 
 // Write executes fn inside a database transaction. On SQLite the write mutex
 // serializes concurrent callers so only one write transaction is in-flight at a

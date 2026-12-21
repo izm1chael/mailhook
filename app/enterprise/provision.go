@@ -33,7 +33,7 @@ func ProvisionFromConfig(gdb *db.DB, cfg *config.Config, log *slog.Logger) error
 	if err != nil {
 		return fmt.Errorf("ensure organization: %w", err)
 	}
-	if err := reconcileIMAPAccounts(gdb, org, cfg.Accounts); err != nil {
+	if err := reconcileIMAPAccounts(gdb, org, cfg.Hot().Accounts); err != nil {
 		return err
 	}
 	if cfg.M365Enabled {

@@ -333,7 +333,7 @@ func (w *Worker) announce(escalation *Escalation) {
 	}
 	// Detached context: a notification must not be dropped because the job
 	// context expired at the same moment the verdict arrived.
-	w.notifier.Send(context.Background(), email, pipeline.VerdictDecision{
+	w.notifier.Send(context.Background(), scan, email, pipeline.VerdictDecision{
 		Verdict:    scan.Verdict,
 		Decision:   decision,
 		Reason:     scan.VerdictReason,

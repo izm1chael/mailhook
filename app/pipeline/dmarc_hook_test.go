@@ -90,11 +90,11 @@ func newDMARCHookPipeline(t *testing.T, cfg *config.Config) (*Pipeline, *db.DB) 
 		t.Fatalf("storage.New: %v", err)
 	}
 	cfg.DataDir = dir
-	if cfg.SpamScore == 0 {
-		cfg.SpamScore = 5
+	if cfg.Hot().SpamScore == 0 {
+		setHot(cfg, func(h *config.Hot) { h.SpamScore = 5 })
 	}
-	if cfg.RejectScore == 0 {
-		cfg.RejectScore = 15
+	if cfg.Hot().RejectScore == 0 {
+		setHot(cfg, func(h *config.Hot) { h.RejectScore = 15 })
 	}
 	return New(nil, store, gdb, nil, nil, nil, cfg, log, nil), gdb
 }

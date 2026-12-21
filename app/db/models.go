@@ -1211,3 +1211,42 @@ type SCIMGroupMember struct {
 	GroupID uint `gorm:"primaryKey;autoIncrement:false"`
 	UserID  uint `gorm:"primaryKey;autoIncrement:false;index"`
 }
+
+// UserActionToken is the server-side half of a signed end-user self-service
+// link. Only the random jti is stored: the token itself is never persisted or
+// logged, so a database leak cannot be replayed as a working link. ActionedAt
+// is the compare-and-set field that makes every link single-use, and the
+// organization/scan/purpose columns are re-checked against the signed payload
+// on every request so a token can never act outside the scan it was minted
+// for.
+type UserActionToken struct {
+	ID             uint   `gorm:"primaryKey"`
+	JTI            string `gorm:"uniqueIndex;not null"`
+	OrganizationID uint   `gorm:"index;not null"`
+	ScanID         uint   `gorm:"index:idx_user_action_scan_purpose,priority:1;not null"`
+	Purpose        string `gorm:"index:idx_user_action_scan_purpose,priority:2;not null"` // release | report
+	Recipient      string // intended end-user recipient shown on the confirmation page
+	ExpiresAt      time.Time
+	ActionedAt     *time.Time `gorm:"index"`
+	CreatedAt      time.Time
+}
+
+// ReleaseRequest is one end-user release awaiting an analyst decision (or
+// already decided). It is created by consuming a self-service release token,
+// so the token is single-use even though the request itself may be retried
+// after a denied or failed provider action. Status is the compare-and-set
+// field for approve/deny: a second analyst can never decide the same request.
+type ReleaseRequest struct {
+	ID             uint       `gorm:"primaryKey" json:"id"`
+	OrganizationID uint       `gorm:"index;not null" json:"organization_id"`
+	ScanID         uint       `gorm:"index;not null" json:"scan_id"`
+	TokenID        uint       `gorm:"index" json:"token_id"`
+	RequestedBy    string     `json:"requested_by"` // intended recipient from the token
+	Source         string     `gorm:"not null;default:user_action" json:"source"`
+	Status         string     `gorm:"not null;default:pending;index" json:"status"`
+	DecidedBy      string     `json:"decided_by"`
+	DecidedAt      *time.Time `json:"decided_at"`
+	Note           string     `json:"note"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+}

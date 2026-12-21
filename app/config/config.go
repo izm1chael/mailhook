@@ -11,7 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -86,33 +86,88 @@ func (a AccountConfig) EffectiveAuth() string {
 	return a.Auth
 }
 
-// Config is the complete runtime configuration for MailHook.
-// Global settings are read from environment variables.
-// Per-account IMAP settings are read from the YAML config file.
-type Config struct {
-	mu sync.RWMutex //nolint:govet // protects fields mutated by settings handlers at runtime
+// Hot is the immutable snapshot of every configuration value that can be
+// reloaded while MailHook runs. It is published atomically through
+// Config.hot and must never be mutated after Store: writers clone it,
+// change the clone, and publish that (see Reloader).
+//
+// Slices are deep-copied by Clone, so a reader holding a snapshot can
+// iterate them without racing a reload.
+type Hot struct {
+	// SpamScore and RejectScore are the verdict thresholds.
+	SpamScore   float64
+	RejectScore float64
 
-	// Loaded from YAML config file
+	// Accounts are the IMAP accounts from config.yaml. Settings-UI accounts
+	// live only in the database; the reloader reconciles both.
 	Accounts []AccountConfig
 
-	// Scanners
+	// Scanner endpoints and API keys.
 	RspamdURL    string
 	ClamAVAddr   string
 	YARARulesDir string
 	VTAPIKey     string
 	AbuseIPDBKey string
 	PhishTankKey string
+
+	// MISPFeeds is the raw MAILHOOK_MISP_FEEDS specification and MISPAPIKey
+	// the credential sent with every MISP feed request.
+	MISPFeeds  string
+	MISPAPIKey string
+
+	// Notifications.
+	NtfyURL                    string
+	NtfyTopic                  string
+	NtfyToken                  string
+	NtfyAllowedPrivateHosts    []string
+	MaxConcurrentNotifications int
+
+	// Feed scheduling.
+	FeedRefreshInterval time.Duration
+	FeedMaxStaleness    time.Duration
+
+	// Retention.
+	RetentionDays              int
+	EMLCleanRetain             bool
+	EMLQuarantineRetentionDays int
+
+	// Body-content search index.
+	BodyIndexEnabled  bool
+	BodyIndexMaxBytes int
+
+	// Business email compromise detection.
+	BECEnabled        bool
+	BECThreadLookup   bool
+	BECScoreThreshold float64
+}
+
+// Clone returns a deep copy of the snapshot. The copy shares no slice or map
+// storage with the original, so a writer may mutate it before publishing.
+func (h *Hot) Clone() *Hot {
+	if h == nil {
+		return &Hot{}
+	}
+	next := *h
+	next.Accounts = append([]AccountConfig(nil), h.Accounts...)
+	next.NtfyAllowedPrivateHosts = append([]string(nil), h.NtfyAllowedPrivateHosts...)
+	return &next
+}
+
+// Config is the complete runtime configuration for MailHook.
+// Global settings are read from environment variables.
+// Per-account IMAP settings are read from the YAML config file.
+//
+// Values that can change at runtime live in Hot and are read through Hot();
+// the fields below are fixed for the process lifetime.
+type Config struct {
+	// hot is the current immutable snapshot; generation counts publications.
+	hot        atomic.Pointer[Hot]
+	generation atomic.Uint64
+
+	// Scanners
 	// AbuseCHAuthKey authenticates URLhaus, ThreatFox and MalwareBazaar exports.
 	// abuse.ch has required an Auth-Key for all exports since 21 Oct 2026.
 	AbuseCHAuthKey string
-
-	// MISPFeeds is the raw MAILHOOK_MISP_FEEDS specification:
-	// "name|url[|format[|valueColumn[|commentColumn]]]" entries separated by
-	// newlines or ';'. It is parsed in main so a malformed entry can be logged
-	// and skipped without failing startup. MISPAPIKey is sent verbatim in the
-	// Authorization header of every MISP feed request.
-	MISPFeeds  string
-	MISPAPIKey string
 
 	// MISP publishing (outbound). An empty MISP publish URL disables sharing.
 	// The publish API key falls back to MISPAPIKey when unset. Distribution is
@@ -132,10 +187,6 @@ type Config struct {
 	MISPPublishIncludeSender bool
 	MISPPublishInsecureTLS   bool
 	MISPPublishPublished     bool
-
-	// Verdict thresholds
-	SpamScore   float64
-	RejectScore float64
 
 	// Web
 	ListenAddr          string
@@ -165,27 +216,11 @@ type Config struct {
 	DBStatementTimeout time.Duration
 	// ReportFolder is the IMAP folder watched for abuse reports. Empty
 	// disables the report watcher.
-	ReportFolder               string
-	RetentionDays              int
-	EMLCleanRetain             bool // store EMLs for clean mail
-	EMLQuarantineRetentionDays int  // longer retention for quarantined items
-
-	// Notifications
-	NtfyURL   string
-	NtfyTopic string
-	NtfyToken string
-	// NtfyAllowedPrivateHosts explicitly trusts these notification endpoints
-	// (hostnames or IPs) even when they resolve to private addresses.
-	NtfyAllowedPrivateHosts []string
-	// MaxConcurrentNotifications bounds in-flight outbound notification requests;
-	// excess notifications are dropped rather than queued without limit.
-	MaxConcurrentNotifications int
+	ReportFolder string
 
 	// Timing
-	ScanTimeout         time.Duration
-	FeedRefreshInterval time.Duration
-	FeedMaxStaleness    time.Duration
-	IMAPReconnectMax    time.Duration
+	ScanTimeout      time.Duration
+	IMAPReconnectMax time.Duration
 
 	// Concurrency
 	MaxConcurrentScans int
@@ -199,6 +234,17 @@ type Config struct {
 	DBEncryptionPreviousKeys string   // comma-separated key-id:hex-key pairs accepted during rotation
 	RedactWebhookPII         bool     // mask From/Subject in ntfy and webhook payloads
 
+	// End-user self-service (release/report links). Disabled by default: no
+	// link is minted and the public pages answer 404 until enabled. The
+	// dedicated action key is separate from the CSRF and audit keys so it can
+	// be rotated independently; previous keys only verify already-sent links.
+	SelfServiceEnabled             bool
+	UserActionKey                  string
+	UserActionPreviousKeys         []string
+	UserActionTTL                  time.Duration
+	SelfServiceAutoApprove         bool
+	SelfServiceAutoApproveDailyCap int
+
 	// Limits
 	MaxEmailSizeMB int // total attachment bytes per email before truncation (0 = unlimited)
 
@@ -206,12 +252,6 @@ type Config struct {
 	// zip attachments; MaxReportBytes caps the decompressed report size.
 	DMARCIngestEnabled  bool
 	DMARCMaxReportBytes int64
-
-	// Body-content search over the bounded text extracted from EML bodies.
-	// Indexing is best-effort and never affects a verdict; MaxBytes bounds the
-	// stored text per message (16 KiB .. 1 MiB).
-	BodyIndexEnabled  bool
-	BodyIndexMaxBytes int
 
 	// Logging
 	LogLevel  string
@@ -339,13 +379,7 @@ type Config struct {
 	ProtectedDomains []string // domains attackers may impersonate
 	VIPIdentities    []string // "Display Name <address>" or "Display Name=@domain"
 
-	// Business email compromise (BEC) detection. BECThreadLookup enables
-	// bounded local-history lookups for thread relationship checks;
-	// BECScoreThreshold is the body/thread score at which the scanner reports
-	// suspicious instead of clean.
-	BECEnabled        bool
-	BECThreadLookup   bool
-	BECScoreThreshold float64
+	// Business email compromise (BEC) detection tuning lives in Hot.
 
 	// Email authentication
 	// TrustedAuthservID is the authserv-id whose Authentication-Results headers
@@ -433,12 +467,6 @@ type yamlFile struct {
 // or validation fails.
 func Load() (*Config, error) {
 	cfg := &Config{
-		RspamdURL:           getEnv("MAILHOOK_RSPAMD_URL", "http://rspamd:11333"),
-		ClamAVAddr:          getEnv("MAILHOOK_CLAMAV_ADDR", "clamav:3310"),
-		YARARulesDir:        getEnv("MAILHOOK_YARA_RULES_DIR", "/rules"),
-		VTAPIKey:            getEnv("MAILHOOK_VT_API_KEY", ""),
-		AbuseIPDBKey:        getEnv("MAILHOOK_ABUSEIPDB_KEY", ""),
-		PhishTankKey:        getEnv("MAILHOOK_PHISHTANK_KEY", ""),
 		AbuseCHAuthKey:      getEnv("MAILHOOK_ABUSECH_AUTH_KEY", ""),
 		ListenAddr:          getEnv("MAILHOOK_LISTEN", "0.0.0.0:8080"),
 		AdminUser:           getEnv("MAILHOOK_ADMIN_USER", "admin"),
@@ -446,18 +474,26 @@ func Load() (*Config, error) {
 		DataDir:             getEnv("MAILHOOK_DATA_DIR", "/data"),
 		FeedsCacheDir:       getEnv("MAILHOOK_FEEDS_CACHE_DIR", "/feeds-cache"),
 		DBPath:              getEnv("MAILHOOK_DB_PATH", "/data/mailhook.db"),
-		NtfyURL:             getEnv("MAILHOOK_NTFY_URL", ""),
-		NtfyTopic:           getEnv("MAILHOOK_NTFY_TOPIC", "mailhook"),
-		NtfyToken:           getEnv("MAILHOOK_NTFY_TOKEN", ""),
 		LogLevel:            getEnv("MAILHOOK_LOG_LEVEL", "info"),
 		LogFormat:           getEnv("MAILHOOK_LOG_FORMAT", "json"),
+	}
+	hot := &Hot{
+		RspamdURL:    getEnv("MAILHOOK_RSPAMD_URL", "http://rspamd:11333"),
+		ClamAVAddr:   getEnv("MAILHOOK_CLAMAV_ADDR", "clamav:3310"),
+		YARARulesDir: getEnv("MAILHOOK_YARA_RULES_DIR", "/rules"),
+		VTAPIKey:     getEnv("MAILHOOK_VT_API_KEY", ""),
+		AbuseIPDBKey: getEnv("MAILHOOK_ABUSEIPDB_KEY", ""),
+		PhishTankKey: getEnv("MAILHOOK_PHISHTANK_KEY", ""),
+		NtfyURL:      getEnv("MAILHOOK_NTFY_URL", ""),
+		NtfyTopic:    getEnv("MAILHOOK_NTFY_TOPIC", "mailhook"),
+		NtfyToken:    getEnv("MAILHOOK_NTFY_TOKEN", ""),
 	}
 
 	cfg.PublicBaseURL = strings.TrimRight(getEnv("MAILHOOK_PUBLIC_BASE_URL", ""), "/")
 	cfg.ReportFolder = strings.TrimSpace(getEnv("MAILHOOK_REPORT_FOLDER", ""))
 	for _, host := range strings.Split(getEnv("MAILHOOK_NTFY_ALLOWED_PRIVATE_HOSTS", ""), ",") {
 		if host = strings.TrimSpace(host); host != "" {
-			cfg.NtfyAllowedPrivateHosts = append(cfg.NtfyAllowedPrivateHosts, host)
+			hot.NtfyAllowedPrivateHosts = append(hot.NtfyAllowedPrivateHosts, host)
 		}
 	}
 	cfg.M365OrganizationSlug = getEnv("MAILHOOK_M365_ORGANIZATION_SLUG", "default")
@@ -538,44 +574,44 @@ func Load() (*Config, error) {
 	if cfg.DBStatementTimeout, parseErr = getEnvDuration("MAILHOOK_DB_STATEMENT_TIMEOUT", defaultStatement); parseErr != nil {
 		return nil, parseErr
 	}
-	if cfg.SpamScore, parseErr = getEnvFloat("MAILHOOK_SPAM_SCORE", 5.0); parseErr != nil {
+	if hot.SpamScore, parseErr = getEnvFloat("MAILHOOK_SPAM_SCORE", 5.0); parseErr != nil {
 		return nil, parseErr
 	}
-	if cfg.RejectScore, parseErr = getEnvFloat("MAILHOOK_REJECT_SCORE", 15.0); parseErr != nil {
+	if hot.RejectScore, parseErr = getEnvFloat("MAILHOOK_REJECT_SCORE", 15.0); parseErr != nil {
 		return nil, parseErr
 	}
-	if cfg.BECEnabled, parseErr = getEnvBool("MAILHOOK_BEC_ENABLED", true); parseErr != nil {
+	if hot.BECEnabled, parseErr = getEnvBool("MAILHOOK_BEC_ENABLED", true); parseErr != nil {
 		return nil, parseErr
 	}
-	if cfg.BECThreadLookup, parseErr = getEnvBool("MAILHOOK_BEC_THREAD_LOOKUP", true); parseErr != nil {
+	if hot.BECThreadLookup, parseErr = getEnvBool("MAILHOOK_BEC_THREAD_LOOKUP", true); parseErr != nil {
 		return nil, parseErr
 	}
-	if cfg.BECScoreThreshold, parseErr = getEnvFloat("MAILHOOK_BEC_SCORE_THRESHOLD", 20); parseErr != nil {
+	if hot.BECScoreThreshold, parseErr = getEnvFloat("MAILHOOK_BEC_SCORE_THRESHOLD", 20); parseErr != nil {
 		return nil, parseErr
 	}
-	if cfg.RetentionDays, parseErr = getEnvInt("MAILHOOK_RETENTION_DAYS", 30); parseErr != nil {
+	if hot.RetentionDays, parseErr = getEnvInt("MAILHOOK_RETENTION_DAYS", 30); parseErr != nil {
 		return nil, parseErr
 	}
 	// Keep clean EMLs by default: a later AV/feed update must be able to rescan
 	// mail that was clean when it was first seen. They are purged after
 	// MAILHOOK_RETENTION_DAYS by daily maintenance. Set to false to delete
 	// clean EMLs immediately after scanning.
-	if cfg.EMLCleanRetain, parseErr = getEnvBool("MAILHOOK_EML_CLEAN_RETAIN", true); parseErr != nil {
+	if hot.EMLCleanRetain, parseErr = getEnvBool("MAILHOOK_EML_CLEAN_RETAIN", true); parseErr != nil {
 		return nil, parseErr
 	}
-	if cfg.EMLQuarantineRetentionDays, parseErr = getEnvInt("MAILHOOK_EML_QUARANTINE_RETENTION_DAYS", 90); parseErr != nil {
+	if hot.EMLQuarantineRetentionDays, parseErr = getEnvInt("MAILHOOK_EML_QUARANTINE_RETENTION_DAYS", 90); parseErr != nil {
 		return nil, parseErr
 	}
 	if cfg.ScanTimeout, parseErr = getEnvDuration("MAILHOOK_SCAN_TIMEOUT", 60*time.Second); parseErr != nil {
 		return nil, parseErr
 	}
-	if cfg.FeedRefreshInterval, parseErr = getEnvDuration("MAILHOOK_FEED_REFRESH_INTERVAL", 6*time.Hour); parseErr != nil {
+	if hot.FeedRefreshInterval, parseErr = getEnvDuration("MAILHOOK_FEED_REFRESH_INTERVAL", 6*time.Hour); parseErr != nil {
 		return nil, parseErr
 	}
-	if cfg.FeedMaxStaleness, parseErr = getEnvDuration("MAILHOOK_FEED_MAX_STALENESS", 24*time.Hour); parseErr != nil {
+	if hot.FeedMaxStaleness, parseErr = getEnvDuration("MAILHOOK_FEED_MAX_STALENESS", 24*time.Hour); parseErr != nil {
 		return nil, parseErr
 	}
-	if cfg.FeedMaxStaleness <= 0 {
+	if hot.FeedMaxStaleness <= 0 {
 		return nil, fmt.Errorf("MAILHOOK_FEED_MAX_STALENESS must be greater than zero")
 	}
 	if cfg.IMAPReconnectMax, parseErr = getEnvDuration("MAILHOOK_IMAP_RECONNECT_MAX", 5*time.Minute); parseErr != nil {
@@ -584,7 +620,7 @@ func Load() (*Config, error) {
 	if cfg.MaxConcurrentScans, parseErr = getEnvInt("MAILHOOK_MAX_CONCURRENT_SCANS", 20); parseErr != nil {
 		return nil, parseErr
 	}
-	if cfg.MaxConcurrentNotifications, parseErr = getEnvInt("MAILHOOK_MAX_CONCURRENT_NOTIFICATIONS", 8); parseErr != nil {
+	if hot.MaxConcurrentNotifications, parseErr = getEnvInt("MAILHOOK_MAX_CONCURRENT_NOTIFICATIONS", 8); parseErr != nil {
 		return nil, parseErr
 	}
 	if cfg.MaxEmailSizeMB, parseErr = getEnvInt("MAILHOOK_MAX_EMAIL_SIZE_MB", 100); parseErr != nil {
@@ -596,16 +632,37 @@ func Load() (*Config, error) {
 	if cfg.DMARCMaxReportBytes, parseErr = getEnvInt64("MAILHOOK_DMARC_MAX_REPORT_BYTES", 10<<20); parseErr != nil {
 		return nil, parseErr
 	}
-	if cfg.BodyIndexEnabled, parseErr = getEnvBool("MAILHOOK_BODY_INDEX_ENABLED", true); parseErr != nil {
+	if hot.BodyIndexEnabled, parseErr = getEnvBool("MAILHOOK_BODY_INDEX_ENABLED", true); parseErr != nil {
 		return nil, parseErr
 	}
-	if cfg.BodyIndexMaxBytes, parseErr = getEnvInt("MAILHOOK_BODY_INDEX_MAX_BYTES", DefaultBodyIndexMaxBytes); parseErr != nil {
+	if hot.BodyIndexMaxBytes, parseErr = getEnvInt("MAILHOOK_BODY_INDEX_MAX_BYTES", DefaultBodyIndexMaxBytes); parseErr != nil {
 		return nil, parseErr
 	}
 	if cfg.InsecureCookies, parseErr = getEnvBool("MAILHOOK_INSECURE_COOKIES", false); parseErr != nil {
 		return nil, parseErr
 	}
 	if cfg.RedactWebhookPII, parseErr = getEnvBool("MAILHOOK_REDACT_WEBHOOK_PII", true); parseErr != nil {
+		return nil, parseErr
+	}
+	// End-user self-service links. The key is a dedicated secret: rotating it
+	// keeps old links valid through MAILHOOK_USER_ACTION_PREVIOUS_KEYS until
+	// they expire (MAILHOOK_USER_ACTION_TTL, default 72h, max 30 days).
+	if cfg.SelfServiceEnabled, parseErr = getEnvBool("MAILHOOK_SELF_SERVICE_ENABLED", false); parseErr != nil {
+		return nil, parseErr
+	}
+	cfg.UserActionKey = strings.TrimSpace(getEnv("MAILHOOK_USER_ACTION_KEY", ""))
+	for _, key := range strings.Split(getEnv("MAILHOOK_USER_ACTION_PREVIOUS_KEYS", ""), ",") {
+		if key = strings.TrimSpace(key); key != "" {
+			cfg.UserActionPreviousKeys = append(cfg.UserActionPreviousKeys, key)
+		}
+	}
+	if cfg.UserActionTTL, parseErr = getEnvDuration("MAILHOOK_USER_ACTION_TTL", 72*time.Hour); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.SelfServiceAutoApprove, parseErr = getEnvBool("MAILHOOK_SELF_SERVICE_AUTO_APPROVE", false); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.SelfServiceAutoApproveDailyCap, parseErr = getEnvInt("MAILHOOK_SELF_SERVICE_AUTO_APPROVE_DAILY_CAP", 10); parseErr != nil {
 		return nil, parseErr
 	}
 	if cfg.M365Enabled, parseErr = getEnvBool("MAILHOOK_M365_ENABLED", false); parseErr != nil {
@@ -804,13 +861,13 @@ func Load() (*Config, error) {
 	}
 	// Optional MISP/CSV feeds. Parsing happens in main so an invalid spec is a
 	// warning that skips the feeds, never a startup failure.
-	cfg.MISPFeeds = getEnv("MAILHOOK_MISP_FEEDS", "")
-	cfg.MISPAPIKey = getEnv("MAILHOOK_MISP_API_KEY", "")
+	hot.MISPFeeds = getEnv("MAILHOOK_MISP_FEEDS", "")
+	hot.MISPAPIKey = getEnv("MAILHOOK_MISP_API_KEY", "")
 
 	// Outbound MISP sharing is opt-in through MAILHOOK_MISP_PUBLISH_URL. The
 	// publish key falls back to the feed key so one MISP credential is enough.
 	cfg.MISPPublishURL = strings.TrimRight(strings.TrimSpace(getEnv("MAILHOOK_MISP_PUBLISH_URL", "")), "/")
-	cfg.MISPPublishAPIKey = getEnv("MAILHOOK_MISP_PUBLISH_API_KEY", cfg.MISPAPIKey)
+	cfg.MISPPublishAPIKey = getEnv("MAILHOOK_MISP_PUBLISH_API_KEY", hot.MISPAPIKey)
 	cfg.MISPPublishEventID = strings.TrimSpace(getEnv("MAILHOOK_MISP_PUBLISH_EVENT_ID", ""))
 	if cfg.MISPPublishDistribution, parseErr = getEnvInt("MAILHOOK_MISP_PUBLISH_DISTRIBUTION", 0); parseErr != nil {
 		return nil, parseErr
@@ -959,13 +1016,16 @@ func Load() (*Config, error) {
 	if !cfgExplicit {
 		cfgPath = "config.yaml"
 	}
-	if err := cfg.loadYAML(cfgPath); err != nil {
+	accounts, err := loadYAML(cfgPath)
+	if err != nil {
 		if !cfgExplicit && errors.Is(err, os.ErrNotExist) {
 			// Default path absent: run without IMAP accounts.
 		} else {
 			return nil, fmt.Errorf("config file: %w", err)
 		}
 	}
+	hot.Accounts = accounts
+	cfg.hot.Store(hot)
 
 	if err := cfg.validate(); err != nil {
 		return nil, fmt.Errorf("config validation: %w", err)
@@ -974,10 +1034,10 @@ func Load() (*Config, error) {
 	return cfg, nil
 }
 
-func (c *Config) loadYAML(path string) error {
+func loadYAML(path string) ([]AccountConfig, error) {
 	f, err := os.Open(path) // #nosec G304 -- path is the operator-provided config file path, not request input
 	if err != nil {
-		return err // preserve os.ErrNotExist for caller to inspect
+		return nil, err // preserve os.ErrNotExist for caller to inspect
 	}
 	defer f.Close()
 
@@ -985,9 +1045,10 @@ func (c *Config) loadYAML(path string) error {
 	dec := yaml.NewDecoder(f)
 	dec.KnownFields(true)
 	if err := dec.Decode(&yf); err != nil {
-		return fmt.Errorf("parse %s: %w", path, err)
+		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
 
+	var accounts []AccountConfig
 	for i, a := range yf.Accounts {
 		ac := AccountConfig{
 			Name:               a.Name,
@@ -1023,10 +1084,10 @@ func (c *Config) loadYAML(path string) error {
 		if ac.Name == "" {
 			ac.Name = fmt.Sprintf("account%d", i+1)
 		}
-		c.Accounts = append(c.Accounts, ac)
+		accounts = append(accounts, ac)
 	}
 
-	return nil
+	return accounts, nil
 }
 
 func (c *Config) loadGoogleServiceAccount(path string) error {
@@ -1059,8 +1120,9 @@ func (c *Config) loadGoogleServiceAccount(path string) error {
 }
 
 func (c *Config) validate() error {
+	hot := c.Hot()
 	seen := make(map[string]bool)
-	for i, a := range c.Accounts {
+	for i, a := range hot.Accounts {
 		if a.Host == "" {
 			return fmt.Errorf("accounts[%d].host is required", i)
 		}
@@ -1097,11 +1159,11 @@ func (c *Config) validate() error {
 		return fmt.Errorf("MAILHOOK_ADMIN_PASSWORD_BCRYPT is not a valid bcrypt or Argon2id hash")
 	}
 
-	if c.SpamScore >= c.RejectScore {
+	if hot.SpamScore >= hot.RejectScore {
 		return fmt.Errorf("MAILHOOK_SPAM_SCORE (%.1f) must be less than MAILHOOK_REJECT_SCORE (%.1f)",
-			c.SpamScore, c.RejectScore)
+			hot.SpamScore, hot.RejectScore)
 	}
-	if c.BECScoreThreshold <= 0 || c.BECScoreThreshold > 100 {
+	if hot.BECScoreThreshold <= 0 || hot.BECScoreThreshold > 100 {
 		return fmt.Errorf("MAILHOOK_BEC_SCORE_THRESHOLD must be greater than zero and at most 100")
 	}
 	if c.ATOInterval <= 0 {
@@ -1113,10 +1175,10 @@ func (c *Config) validate() error {
 
 	// A negative retention turns the purge cutoff into the future, which would
 	// delete every stored EML (including quarantined evidence) on the next run.
-	if c.RetentionDays < 0 {
+	if hot.RetentionDays < 0 {
 		return fmt.Errorf("MAILHOOK_RETENTION_DAYS must be greater than or equal to 0")
 	}
-	if c.EMLQuarantineRetentionDays < 0 {
+	if hot.EMLQuarantineRetentionDays < 0 {
 		return fmt.Errorf("MAILHOOK_EML_QUARANTINE_RETENTION_DAYS must be greater than or equal to 0")
 	}
 
@@ -1158,12 +1220,12 @@ func (c *Config) validate() error {
 		return fmt.Errorf("MAILHOOK_DB_STATEMENT_TIMEOUT must be greater than or equal to 0")
 	}
 
-	if c.NtfyURL != "" {
-		if _, err := url.ParseRequestURI(c.NtfyURL); err != nil {
+	if hot.NtfyURL != "" {
+		if _, err := url.ParseRequestURI(hot.NtfyURL); err != nil {
 			return fmt.Errorf("MAILHOOK_NTFY_URL is not a valid URL: %w", err)
 		}
 	}
-	if c.MaxConcurrentNotifications < 1 {
+	if hot.MaxConcurrentNotifications < 1 {
 		return fmt.Errorf("MAILHOOK_MAX_CONCURRENT_NOTIFICATIONS must be at least 1")
 	}
 
@@ -1174,7 +1236,7 @@ func (c *Config) validate() error {
 	}
 	// The body index bounds are validated even when indexing is disabled so a
 	// typo fails at startup rather than at the first backfill.
-	if c.BodyIndexMaxBytes < MinBodyIndexMaxBytes || c.BodyIndexMaxBytes > MaxBodyIndexMaxBytes {
+	if hot.BodyIndexMaxBytes < MinBodyIndexMaxBytes || hot.BodyIndexMaxBytes > MaxBodyIndexMaxBytes {
 		return fmt.Errorf("MAILHOOK_BODY_INDEX_MAX_BYTES must be between %d and %d",
 			MinBodyIndexMaxBytes, MaxBodyIndexMaxBytes)
 	}
@@ -1320,6 +1382,39 @@ func (c *Config) validate() error {
 	}
 	if len(c.CSRFSecret) < 32 {
 		return fmt.Errorf("MAILHOOK_CSRF_SECRET must be at least 32 characters; generate with: openssl rand -hex 32")
+	}
+
+	// End-user self-service. The action key is validated whenever it is set so
+	// a short secret fails at startup, and enabling the feature additionally
+	// requires the public origin that links are built from and a sane TTL.
+	if key := strings.TrimSpace(c.UserActionKey); key != "" && len(key) < 32 {
+		return fmt.Errorf("MAILHOOK_USER_ACTION_KEY must be at least 32 bytes; generate with: openssl rand -hex 32")
+	}
+	for _, key := range c.UserActionPreviousKeys {
+		if len(key) < 32 {
+			return fmt.Errorf("MAILHOOK_USER_ACTION_PREVIOUS_KEYS entries must be at least 32 bytes")
+		}
+	}
+	if c.UserActionTTL <= 0 || c.UserActionTTL > 30*24*time.Hour {
+		return fmt.Errorf("MAILHOOK_USER_ACTION_TTL must be greater than zero and at most 30 days")
+	}
+	if c.SelfServiceAutoApproveDailyCap < 0 {
+		return fmt.Errorf("MAILHOOK_SELF_SERVICE_AUTO_APPROVE_DAILY_CAP must be greater than or equal to 0")
+	}
+	if c.SelfServiceEnabled {
+		if strings.TrimSpace(c.UserActionKey) == "" {
+			return fmt.Errorf("MAILHOOK_SELF_SERVICE_ENABLED requires MAILHOOK_USER_ACTION_KEY; generate with: openssl rand -hex 32")
+		}
+		if c.PublicBaseURL == "" {
+			return fmt.Errorf("MAILHOOK_SELF_SERVICE_ENABLED requires MAILHOOK_PUBLIC_BASE_URL so links are absolute")
+		}
+		u, err := url.Parse(c.PublicBaseURL)
+		if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("MAILHOOK_PUBLIC_BASE_URL must be an absolute URL without credentials, query or fragment")
+		}
+		if u.Scheme != "https" && !c.InsecureCookies {
+			return fmt.Errorf("MAILHOOK_PUBLIC_BASE_URL must use https for self-service links (set MAILHOOK_INSECURE_COOKIES=true only for local development)")
+		}
 	}
 
 	if c.M365Enabled && c.GoogleEnabled && (!strings.EqualFold(c.M365OrganizationSlug, c.GoogleOrganizationSlug) || c.M365OrganizationName != c.GoogleOrganizationName) {
@@ -1653,43 +1748,34 @@ func getEnvDuration(key string, def time.Duration) (time.Duration, error) {
 	return d, nil
 }
 
-// Thread-safe accessors for fields mutated at runtime by settings handlers.
-// These fields are read by pipeline goroutines and auth handlers concurrently.
-
-func (c *Config) GetSpamScore() float64 {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.SpamScore
+// Hot returns the current immutable configuration snapshot. It is never nil
+// for a Config built by Load. Callers that need several values for one
+// operation must capture it once and read from the returned value so the
+// operation sees one consistent policy.
+func (c *Config) Hot() *Hot {
+	if h := c.hot.Load(); h != nil {
+		return h
+	}
+	return &Hot{}
 }
 
-func (c *Config) SetSpamScore(v float64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.SpamScore = v
+// Generation returns the number of hot snapshots published since startup.
+func (c *Config) Generation() uint64 {
+	return c.generation.Load()
 }
 
-func (c *Config) GetRejectScore() float64 {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.RejectScore
+// Publish replaces the hot snapshot and returns the new generation. It is for
+// startup bootstrap (environment/YAML plus database overrides) and for the
+// Reloader; runtime code must go through the Reloader so appliers run too.
+func (c *Config) Publish(h *Hot) uint64 {
+	return c.storeHot(h)
 }
 
-func (c *Config) SetRejectScore(v float64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.RejectScore = v
-}
-
-func (c *Config) GetAdminPasswordBcrypt() string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.AdminPasswordBcrypt
-}
-
-func (c *Config) SetAdminPasswordBcrypt(v string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.AdminPasswordBcrypt = v
+// storeHot publishes an immutable snapshot and increments the generation.
+// Callers must pass a value that is no longer mutated (see Hot.Clone).
+func (c *Config) storeHot(h *Hot) uint64 {
+	c.hot.Store(h)
+	return c.generation.Add(1)
 }
 
 // validAdminPasswordHash accepts a legacy bcrypt hash or a modern Argon2id PHC

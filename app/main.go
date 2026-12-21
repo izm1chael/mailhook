@@ -54,7 +54,7 @@ func main() {
 	}
 
 	log := initLogger(cfg)
-	log.Info("MailHook starting", "version", version, "accounts", len(cfg.Accounts))
+	log.Info("MailHook starting", "version", version, "accounts", len(cfg.Hot().Accounts))
 	csrfFP := sha256.Sum256([]byte(cfg.CSRFSecret))
 	dbKeyFP := sha256.Sum256([]byte(cfg.DBEncryptionKey))
 	log.Info("secrets loaded",
@@ -66,7 +66,7 @@ func main() {
 		filepath.Dir(cfg.DBPath),
 		filepath.Join(cfg.DataDir, "emls"),
 		cfg.FeedsCacheDir,
-		cfg.YARARulesDir,
+		cfg.Hot().YARARulesDir,
 	} {
 		if err := os.MkdirAll(dir, 0750); err != nil {
 			log.Error("failed to create runtime directory", "path", dir, "err", err)
@@ -84,6 +84,14 @@ func main() {
 		os.Exit(1)
 	}
 	log.Info("at-rest credential encryption enabled", "key_id", keyID, "previous_keys", len(previousKeys))
+
+	// A staged restore from the previous run is applied before the database is
+	// opened: the live file is swapped on disk and never restored in-process.
+	restoreCompletion, err := handlers.ConsumePendingRestore(cfg, log)
+	if err != nil {
+		log.Error("pending database restore could not be applied", "err", err)
+		os.Exit(1)
+	}
 
 	gdb, err := db.OpenConfig(db.DBConfig{
 		Driver:           cfg.DBDriver,
@@ -107,6 +115,15 @@ func main() {
 		log.Error("db migrate failed", "err", err)
 		os.Exit(1)
 	}
+	// A restore applied above is finalised on the migrated database: revoke
+	// every persisted session, record the restore in the audit chain and mark
+	// the external anchors stale until an administrator acknowledges them.
+	if restoreCompletion != nil {
+		if err := handlers.FinalizeRestoredDatabase(gdb, cfg, restoreCompletion, log); err != nil {
+			log.Error("post-restore finalisation failed", "err", err)
+			os.Exit(1)
+		}
+	}
 	// QuickCheck is the cheap liveness probe documented for startup; the full
 	// integrity_check runs in daily maintenance. A database that cannot answer
 	// a trivial query must not be trusted to ingest or quarantine mail, so fail
@@ -127,15 +144,15 @@ func main() {
 	}
 
 	loadPersistedSettings(gdb, cfg, log)
-	if cfg.NtfyURL != "" {
-		if _, err := url.ParseRequestURI(cfg.NtfyURL); err != nil {
+	if hot := cfg.Hot(); hot.NtfyURL != "" {
+		if _, err := url.ParseRequestURI(hot.NtfyURL); err != nil {
 			log.Error("invalid ntfy_url loaded from DB", "err", err)
 			os.Exit(1)
 		}
 	}
-	if cfg.SpamScore >= cfg.RejectScore {
+	if hot := cfg.Hot(); hot.SpamScore >= hot.RejectScore {
 		log.Error("persisted spam_score/reject_score are invalid",
-			"spam_score", cfg.SpamScore, "reject_score", cfg.RejectScore)
+			"spam_score", hot.SpamScore, "reject_score", hot.RejectScore)
 		os.Exit(1)
 	}
 	migrateAccountsToDB(gdb, cfg, log)
@@ -195,8 +212,8 @@ func main() {
 
 	hub := web.NewSSEHub()
 	notifier := notify.New(cfg, log)
-	notifier.SetMaxConcurrentNotifications(cfg.MaxConcurrentNotifications)
-	notifier.SetAllowedPrivateHosts(cfg.NtfyAllowedPrivateHosts...)
+	notifier.SetMaxConcurrentNotifications(cfg.Hot().MaxConcurrentNotifications)
+	notifier.SetAllowedPrivateHosts(cfg.Hot().NtfyAllowedPrivateHosts...)
 	notifier.AttachDB(gdb)
 
 	// Load persisted webhook config
@@ -233,15 +250,16 @@ func main() {
 		)
 	}
 
-	rspamd := scanners.NewRspamd(cfg.RspamdURL, log)
-	clamav := scanners.NewClamAV(cfg.ClamAVAddr, log)
-	yaraScanner, err := scanners.NewYARA(cfg.YARARulesDir, log)
+	rspamd := scanners.NewRspamd(cfg.Hot().RspamdURL, log)
+	clamav := scanners.NewClamAV(cfg.Hot().ClamAVAddr, log)
+	yaraScanner, err := scanners.NewYARA(cfg.Hot().YARARulesDir, log)
 	if err != nil {
 		log.Error("YARA init failed", "err", err)
 		os.Exit(1)
 	}
 	feedManager := feeds.New(cfg.FeedsCacheDir, gdb, log)
-	feedManager.SetPhishTankKey(cfg.PhishTankKey)
+	feedManager.SetPhishTankKey(cfg.Hot().PhishTankKey)
+	feedManager.SetMaxStaleness(cfg.Hot().FeedMaxStaleness)
 	// Outbound MISP sharing is opt-in (an empty URL disables it). The publisher
 	// is an asynchronous bounded queue: Enqueue never blocks mail processing.
 	var mispPublisher *feeds.MISPPublisher
@@ -267,22 +285,13 @@ func main() {
 	}
 	// Generic MISP/CSV feeds are optional: a malformed spec is logged and
 	// skipped so a typo can never stop mail processing.
-	if defs, err := feeds.ParseFeedDefinitions(cfg.MISPFeeds); err != nil {
-		log.Warn("ignoring invalid MAILHOOK_MISP_FEEDS", "err", err)
-	} else if len(defs) > 0 {
-		if cfg.MISPAPIKey != "" {
-			for i := range defs {
-				defs[i].Auth = feeds.FeedAuth{Header: "Authorization", Key: cfg.MISPAPIKey}
-			}
-		}
-		feedManager.SetExtraFeeds(defs)
-	}
+	applyMISPFeedDefinitions(feedManager, cfg.Hot(), log)
 	urlCheck := scanners.NewURLCheck(feedManager, log)
 	urlUnshorten := scanners.NewURLUnshorten(feedManager, cfg, log)
 	nrdCheck := scanners.NewNRDCheck(gdb, cfg, log)
-	ipRep := scanners.NewIPReputation(cfg.AbuseIPDBKey, gdb, log)
+	ipRep := scanners.NewIPReputation(cfg.Hot().AbuseIPDBKey, gdb, log)
 	vt := scanners.NewVirusTotal(
-		cfg.VTAPIKey, gdb, log,
+		cfg.Hot().VTAPIKey, gdb, log,
 		time.Duration(cfg.VTCacheTTLHours)*time.Hour,
 		time.Duration(cfg.VTNotFoundCacheTTLHours)*time.Hour,
 	)
@@ -333,6 +342,11 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	// SIGHUP is handled separately: it reloads the configuration instead of
+	// shutting down. The dedicated channel keeps it out of the shutdown path.
+	reloadSignals := make(chan os.Signal, 1)
+	signal.Notify(reloadSignals, syscall.SIGHUP)
+	defer signal.Stop(reloadSignals)
 
 	// bgCtx is separate from the signal context so background I/O tasks (feed
 	// downloads, YARA watcher) get a grace window to finish their current
@@ -423,6 +437,10 @@ func main() {
 	// race-free, and newly created accounts are immediately available for actions.
 	registry := handlers.NewAccountRegistry()
 
+	// restoreGate is the in-memory maintenance switch: a staged restore pauses
+	// mail processing and rejects mutating HTTP routes until the restart.
+	restoreGate := handlers.NewRestoreGate()
+
 	// reportIntake is shared by the HTTP intake and the IMAP abuse mailbox so
 	// deduplication covers both entry points. Raw EMLs for messages that are
 	// not in the local scan database are kept under DataDir/reports.
@@ -479,6 +497,9 @@ func main() {
 		handlerAct := imaplib.NewActions(account, log)
 		registry.Add(account.Name, handlerAct, p)
 		return func(ctx context.Context, accountName string, raw []byte, uid uint32, mailbox string) {
+			if restoreGate.Active() {
+				return // restore pending restart: leave the message on the server
+			}
 			if !pipelineGate.begin() {
 				return // shutting down: leave the message for the next run
 			}
@@ -489,17 +510,7 @@ func main() {
 	}
 
 	for _, a := range dbAccounts {
-		acfg := config.AccountConfig{
-			Name: a.Name, Host: a.Host, Port: a.Port,
-			User: a.User, Pass: string(a.Pass),
-			Mailbox: a.Mailbox, Quarantine: a.Quarantine,
-			TLSSkipVerify: a.TLSSkipVerify,
-			TLSMode:       a.TLSMode, TLSCAFile: a.TLSCAFile,
-			Auth:               a.AuthMode,
-			OAuth2AccessToken:  string(a.OAuth2AccessToken),
-			OAuth2TokenCommand: string(a.OAuth2TokenCommand),
-			BackfillDays:       a.BackfillDays,
-		}
+		acfg := accountConfigFromRow(a)
 		act := imaplib.NewActions(acfg, log)
 		if err := act.EnsureFolderExists(ctx); err != nil {
 			log.Warn("could not verify quarantine folder", "account", a.Name, "err", err)
@@ -522,6 +533,9 @@ func main() {
 				pipelineAct := imaplib.NewActions(account, log)
 				p := newPipeline(pipelineAct)
 				return func(ctx context.Context, accountName string, raw []byte, uid uint32, mailbox string) {
+					if restoreGate.Active() {
+						return // restore pending restart: leave the message for later
+					}
 					if !pipelineGate.begin() {
 						return // shutting down: leave the message for the next run
 					}
@@ -542,7 +556,22 @@ func main() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		feedManager.Run(bgCtx, cfg.FeedRefreshInterval)
+		// The refresh interval is hot: re-read it every cycle instead of
+		// fixing the ticker at startup.
+		for {
+			interval := cfg.Hot().FeedRefreshInterval
+			if interval <= 0 {
+				interval = 6 * time.Hour
+			}
+			timer := time.NewTimer(interval)
+			select {
+			case <-timer.C:
+				feedManager.Refresh(bgCtx)
+			case <-bgCtx.Done():
+				timer.Stop()
+				return
+			}
+		}
 	}()
 
 	// SIEM delivery runs on bgCtx like the other background I/O tasks: shutdown
@@ -734,6 +763,161 @@ func main() {
 	enterpriseAdmin := handlers.NewEnterpriseAdminHandler(gdb, authMiddleware, sessions, enterpriseMgr.Wake, enterpriseMgr.Reconfigure, log)
 	allowlistsHandler := handlers.NewAllowlistsHandler(gdb, authMiddleware, log)
 	settingsHandler := handlers.NewSettingsHandler(gdb, cfg, feedManager, feedManager, yaraScanner, notifier, vt, ipRep, settingsScanners, rspamd, clamav, accountMgr, makeOnEmail, registry, sessions, authMiddleware, log)
+	backupsHandler := handlers.NewBackupsHandler(gdb, cfg, restoreGate, authMiddleware, log)
+
+	// ── Hot configuration reload ────────────────────────────────────────────
+	// One Reloader is the only runtime mutation path: the settings handlers
+	// persist to the database and ask it to reload, and the fsnotify watcher
+	// and SIGHUP drive the same pipeline.
+	accountReconciler := newAccountReconciler(gdb, accountMgr, makeOnEmail, registry, log, dbAccounts, reportFolder)
+	reloader := config.NewReloader(cfg, config.ReloaderOptions{
+		Load: config.Load,
+		// Database rows win over env/YAML, exactly like startup.
+		ApplyPersisted: func(hot *config.Hot) error {
+			loadPersistedHotSettings(gdb, hot, log)
+			// Load() validates the environment/YAML values; database overrides
+			// land afterwards, so re-check the invariants that depend on them.
+			if hot.NtfyURL != "" {
+				if _, err := url.ParseRequestURI(hot.NtfyURL); err != nil {
+					return fmt.Errorf("invalid ntfy_url: %w", err)
+				}
+			}
+			if hot.SpamScore >= hot.RejectScore {
+				return fmt.Errorf("spam_score (%.1f) must be less than reject_score (%.1f)", hot.SpamScore, hot.RejectScore)
+			}
+			return nil
+		},
+		Appliers: []config.Applier{
+			{
+				Name: "notifications",
+				Keys: []string{"ntfy_url", "ntfy_topic", "ntfy_token", "ntfy_allowed_private_hosts", "max_concurrent_notifications"},
+				Apply: func(hot *config.Hot) error {
+					notifier.SetMaxConcurrentNotifications(hot.MaxConcurrentNotifications)
+					notifier.SetAllowedPrivateHosts(hot.NtfyAllowedPrivateHosts...)
+					return nil
+				},
+				Rollback: func(old *config.Hot) error {
+					notifier.SetMaxConcurrentNotifications(old.MaxConcurrentNotifications)
+					notifier.SetAllowedPrivateHosts(old.NtfyAllowedPrivateHosts...)
+					return nil
+				},
+			},
+			{
+				Name: "scanner_endpoints",
+				Keys: []string{"rspamd_url", "clamav_addr", "yara_rules_dir"},
+				Apply: func(hot *config.Hot) error {
+					rspamd.SetURL(hot.RspamdURL)
+					clamav.SetAddr(hot.ClamAVAddr)
+					if hot.YARARulesDir != "" {
+						if err := yaraScanner.SetRulesDir(hot.YARARulesDir); err != nil {
+							return err
+						}
+					}
+					return nil
+				},
+				Rollback: func(old *config.Hot) error {
+					rspamd.SetURL(old.RspamdURL)
+					clamav.SetAddr(old.ClamAVAddr)
+					if old.YARARulesDir != "" {
+						if err := yaraScanner.SetRulesDir(old.YARARulesDir); err != nil {
+							return err
+						}
+					}
+					return nil
+				},
+			},
+			{
+				Name: "api_keys",
+				Keys: []string{"vt_api_key", "abuseipdb_key", "phishtank_key"},
+				Apply: func(hot *config.Hot) error {
+					vt.SetAPIKey(hot.VTAPIKey)
+					ipRep.SetAPIKey(hot.AbuseIPDBKey)
+					feedManager.SetPhishTankKey(hot.PhishTankKey)
+					return nil
+				},
+				Rollback: func(old *config.Hot) error {
+					vt.SetAPIKey(old.VTAPIKey)
+					ipRep.SetAPIKey(old.AbuseIPDBKey)
+					feedManager.SetPhishTankKey(old.PhishTankKey)
+					return nil
+				},
+			},
+			{
+				Name: "feeds",
+				Keys: []string{"misp_feeds", "misp_api_key", "feed_max_staleness", "feed_refresh_interval"},
+				Apply: func(hot *config.Hot) error {
+					feedManager.SetMaxStaleness(hot.FeedMaxStaleness)
+					applyMISPFeedDefinitions(feedManager, hot, log)
+					return nil
+				},
+				Rollback: func(old *config.Hot) error {
+					feedManager.SetMaxStaleness(old.FeedMaxStaleness)
+					applyMISPFeedDefinitions(feedManager, old, log)
+					return nil
+				},
+			},
+			{
+				Name: "bec",
+				Keys: []string{"bec_score_threshold"},
+				Apply: func(hot *config.Hot) error {
+					becScanner.SetThreshold(hot.BECScoreThreshold)
+					return nil
+				},
+				Rollback: func(old *config.Hot) error {
+					becScanner.SetThreshold(old.BECScoreThreshold)
+					return nil
+				},
+			},
+			{
+				// Accounts reconcile on every reload: a settings-UI account edit
+				// changes the database, not the YAML snapshot.
+				Name:  "accounts",
+				Apply: accountReconciler.Apply,
+			},
+		},
+		ExtraRestartRequired: accountReconciler.RestartRequired,
+		Audit: func(action string, keys []string, err error) {
+			details := map[string]any{"keys": keys}
+			if err != nil {
+				details["error"] = err.Error()
+			}
+			if auditErr := gdb.AuditEnterprise(&db.EnterpriseAuditLog{
+				OrganizationID: bootstrapOrg.ID,
+				Actor:          "system:config-reload",
+				Action:         action,
+				ResourceType:   "config",
+				Details:        db.AuditDetails(details),
+				CreatedAt:      time.Now(),
+			}); auditErr != nil {
+				log.Warn("config reload audit write failed", "err", auditErr)
+			}
+		},
+		Log: log,
+	})
+	settingsHandler.SetReloader(reloader)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		config.RunSignalLoop(bgCtx, reloadSignals, func() {
+			if _, err := reloader.Reload("sighup"); err != nil {
+				log.Warn("configuration reload from SIGHUP failed", "err", err)
+			}
+		})
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		watcher := config.NewWatcher(config.ConfigDir(), config.ConfigFilePath(), 2*time.Second, func() {
+			if _, err := reloader.Reload("fsnotify"); err != nil {
+				log.Warn("configuration reload from file change failed", "err", err)
+			}
+		}, log)
+		if err := watcher.Run(bgCtx); err != nil {
+			log.Warn("config file watcher stopped", "err", err)
+		}
+	}()
 	// SCIM provisioning uses its own bearer-token authentication (never
 	// cookies) and its own rate-limit namespace.
 	scimHandler := handlers.NewSCIMHandler(gdb, cfg, sessions, authMiddleware, log)
@@ -771,6 +955,26 @@ func main() {
 	mux.Handle("POST /api/connectors/microsoft365/lifecycle", microsoftWebhook)
 	mux.Handle("POST /api/connectors/google/webhook", googleWebhook)
 
+	// End-user self-service: signed, single-use links for releasing or
+	// reporting a quarantined message. Disabled by default; when disabled the
+	// pages answer the same 404 as an invalid token. The confirm POSTs are
+	// cross-origin guarded (no session cookie or CSRF token exists for an end
+	// user) and the handlers rate-limit per IP and per token.
+	selfServiceHandler, err := handlers.NewSelfServiceHandler(gdb, reportIntake, actionsHandler, cfg, log)
+	if err != nil {
+		log.Error("self-service init failed", "err", err)
+		os.Exit(1)
+	}
+	selfServiceHandler.SetClientIP(authMiddleware.ClientIP)
+	if cfg.SelfServiceEnabled {
+		notifier.SetLinkMinter(selfServiceHandler)
+	}
+	releaseRequestsHandler := handlers.NewReleaseRequestsHandler(gdb, actionsHandler, cfg, log)
+	mux.HandleFunc("GET /u/release/{token}", selfServiceHandler.GetRelease)
+	mux.HandleFunc("POST /u/release/{token}", authMiddleware.SameOrigin(selfServiceHandler.PostRelease))
+	mux.HandleFunc("GET /u/report/{token}", selfServiceHandler.GetReport)
+	mux.HandleFunc("POST /u/report/{token}", authMiddleware.SameOrigin(selfServiceHandler.PostReport))
+
 	// SCIM 2.0 provisioning. The handler mounts its own authenticated
 	// sub-mux under /scim (bearer-only), and answers SCIM 404 when disabled.
 	mux.Handle("/scim/", http.StripPrefix("/scim", scimHandler.Routes(scimTokenAuth)))
@@ -796,6 +1000,7 @@ func main() {
 	mux.HandleFunc("GET /dmarc", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(dmarcHandler.GetPage))
 	mux.HandleFunc("GET /ato", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(atoHandler.GetPage))
 	mux.HandleFunc("GET /reports", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(reportsHandler.GetReports))
+	mux.HandleFunc("GET /release-requests", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(releaseRequestsHandler.GetPage))
 
 	// API — read-only
 	mux.HandleFunc("POST /api/scan", authMiddleware.Require(scanHandler.PostScan))
@@ -819,6 +1024,7 @@ func main() {
 	mux.HandleFunc("GET /api/reports", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(reportsHandler.ListReports))
 	mux.HandleFunc("GET /api/reports/{id}", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(reportsHandler.GetReportAPI))
 	mux.HandleFunc("GET /api/reports/{id}/eml", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(reportsHandler.DownloadReportEML))
+	mux.HandleFunc("GET /api/release-requests", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(releaseRequestsHandler.List))
 
 	// API — mutating (CSRF required)
 	csrf := authMiddleware.CSRF
@@ -852,6 +1058,10 @@ func main() {
 	// cookie clients still need the token. Triage stays admin/analyst only.
 	mux.HandleFunc("POST /api/report", authMiddleware.Require(csrf(reportsHandler.PostReport)))
 	mux.HandleFunc("POST /api/reports/{id}/action", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(reportsHandler.PostReportAction)))
+	// Release requests: approving performs the shared provider release, so it
+	// needs an operator role and a CSRF token like every other mailbox action.
+	mux.HandleFunc("POST /api/release-requests/{id}/approve", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(releaseRequestsHandler.Approve)))
+	mux.HandleFunc("POST /api/release-requests/{id}/deny", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(releaseRequestsHandler.Deny)))
 	mux.HandleFunc("POST /api/learn-spam/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(siemAction(siemExporter, gdb, db.ActionLearnSpam, db.StatusLearnedSpam, actionsHandler.LearnSpam))))
 	mux.HandleFunc("POST /api/rescan/", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst)(csrf(actionsHandler.Rescan)))
 	mux.HandleFunc("POST /api/whitelist", authMiddleware.RequireRole(db.RoleAdmin)(csrf(allowlistsHandler.AddWhitelist)))
@@ -897,11 +1107,28 @@ func main() {
 	mux.HandleFunc("DELETE /api/settings/custom-feed/", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.DeleteCustomFeed)))
 	mux.HandleFunc("POST /api/settings/scanners", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.UpdateScanners)))
 	mux.HandleFunc("POST /api/settings/endpoints", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.UpdateEndpoints)))
+	mux.HandleFunc("POST /api/settings/reload", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.ReloadConfig)))
+	mux.HandleFunc("GET /api/settings/config-status", authMiddleware.RequireRole(db.RoleAdmin)(settingsHandler.GetConfigStatus))
 	mux.HandleFunc("GET /api/settings/accounts", authMiddleware.Require(settingsHandler.GetAccounts))
 	mux.HandleFunc("POST /api/settings/accounts/test", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.TestAccount)))
 	mux.HandleFunc("POST /api/settings/accounts", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.CreateAccount)))
 	mux.HandleFunc("PUT /api/settings/accounts/", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.UpdateAccount)))
 	mux.HandleFunc("DELETE /api/settings/accounts/", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.DeleteAccount)))
+
+	// Backups and staged restore. Everything is administrator-only; the restore
+	// POST additionally re-authenticates the caller's password in the handler.
+	mux.HandleFunc("GET /backups", authMiddleware.RequireRole(db.RoleAdmin)(backupsHandler.GetPage))
+	mux.HandleFunc("GET /api/backups", authMiddleware.RequireRole(db.RoleAdmin)(backupsHandler.List))
+	mux.HandleFunc("POST /api/backups", authMiddleware.RequireRole(db.RoleAdmin)(csrf(backupsHandler.Create)))
+	mux.HandleFunc("GET /api/backups/restore", authMiddleware.RequireRole(db.RoleAdmin)(backupsHandler.RestoreStatus))
+	mux.HandleFunc("POST /api/backups/restore", authMiddleware.RequireRole(db.RoleAdmin)(csrf(backupsHandler.Restore)))
+	mux.HandleFunc("DELETE /api/backups/restore", authMiddleware.RequireRole(db.RoleAdmin)(csrf(backupsHandler.CancelRestore)))
+	mux.HandleFunc("GET /api/backups/{name}", authMiddleware.RequireRole(db.RoleAdmin)(backupsHandler.Download))
+	mux.HandleFunc("DELETE /api/backups/{name}", authMiddleware.RequireRole(db.RoleAdmin)(csrf(backupsHandler.Delete)))
+	// Post-restore audit-anchor acknowledgement (audit readers see the warning,
+	// administrators re-anchor the restored chain).
+	mux.HandleFunc("GET /api/audit/anchor-stale", authMiddleware.RequireRole(db.RoleAdmin, db.RoleAnalyst, db.RoleAuditor)(backupsHandler.AnchorStaleStatus))
+	mux.HandleFunc("POST /api/audit/anchor-stale/ack", authMiddleware.RequireRole(db.RoleAdmin)(csrf(backupsHandler.AcknowledgeAnchorStale)))
 
 	// Enterprise administration and policy APIs.
 	mux.HandleFunc("POST /api/enterprise/users", authMiddleware.RequireRole(db.RoleAdmin)(csrf(enterpriseAdmin.CreateUser)))
@@ -938,7 +1165,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           web.Recovery(log, web.SecurityHeaders(i18n.Middleware(mux))),
+		Handler:           web.Recovery(log, web.SecurityHeaders(i18n.Middleware(restoreGate.Middleware(mux)))),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      60 * time.Second,
@@ -1264,7 +1491,7 @@ func announceATOAlert(hub *web.SSEHub, notifier *notify.Notifier, exporter *siem
 	}
 	// Detached context: an alert must not be dropped because the poll cycle
 	// ended (or shutdown started) at the same moment.
-	notifier.Send(context.Background(), email, pipeline.VerdictDecision{
+	notifier.Send(context.Background(), nil, email, pipeline.VerdictDecision{
 		Verdict:    db.VerdictSuspicious,
 		Decision:   "flag",
 		Reason:     reason,
@@ -1287,6 +1514,7 @@ func durationUntilHour(hour int) time.Duration {
 // MAILHOOK_EML_QUARANTINE_RETENTION_DAYS for quarantined evidence. A zero
 // retention disables that class of purge, exactly like the EML sweep.
 func purgeBodyIndex(cfg *config.Config, gdb *db.DB, log *slog.Logger) {
+	hot := cfg.Hot()
 	purge := func(label string, condition string, args ...any) {
 		var deleted int64
 		err := gdb.Write(func(tx *gorm.DB) error {
@@ -1303,18 +1531,55 @@ func purgeBodyIndex(cfg *config.Config, gdb *db.DB, log *slog.Logger) {
 			log.Info("body index retention", "class", label, "deleted", deleted)
 		}
 	}
-	if cfg.RetentionDays > 0 {
+	if hot.RetentionDays > 0 {
 		purge("clean", "status <> ? AND created_at < ?",
-			db.StatusQuarantined, time.Now().AddDate(0, 0, -cfg.RetentionDays))
+			db.StatusQuarantined, time.Now().AddDate(0, 0, -hot.RetentionDays))
 	}
-	if cfg.EMLQuarantineRetentionDays > 0 {
+	if hot.EMLQuarantineRetentionDays > 0 {
 		purge("quarantined", "status = ? AND created_at < ?",
-			db.StatusQuarantined, time.Now().AddDate(0, 0, -cfg.EMLQuarantineRetentionDays))
+			db.StatusQuarantined, time.Now().AddDate(0, 0, -hot.EMLQuarantineRetentionDays))
+	}
+}
+
+// purgeSelfServiceArtifacts removes expired one-time action tokens and decided
+// release requests older than the retention window. Pending requests are kept
+// for at most twice the window so abandoned rows cannot accumulate forever.
+func purgeSelfServiceArtifacts(cfg *config.Config, gdb *db.DB, log *slog.Logger) {
+	retention := cfg.Hot().RetentionDays
+	if retention <= 0 {
+		retention = 30
+	}
+	now := time.Now()
+	cutoff := now.AddDate(0, 0, -retention)
+	stalePending := now.AddDate(0, 0, -2*retention)
+	var tokens, requests int64
+	err := gdb.Write(func(tx *gorm.DB) error {
+		res := tx.Where("expires_at < ? OR (actioned_at IS NOT NULL AND actioned_at < ?)", now, cutoff).
+			Delete(&db.UserActionToken{})
+		tokens = res.RowsAffected
+		if res.Error != nil {
+			return res.Error
+		}
+		res = tx.Where("(status <> ? AND updated_at < ?) OR (status = ? AND created_at < ?)",
+			db.ReleaseRequestPending, cutoff, db.ReleaseRequestPending, stalePending).
+			Delete(&db.ReleaseRequest{})
+		requests = res.RowsAffected
+		return res.Error
+	})
+	if err != nil {
+		log.Warn("self-service retention failed", "err", err)
+		return
+	}
+	if tokens > 0 || requests > 0 {
+		log.Info("self-service retention", "tokens", tokens, "release_requests", requests)
 	}
 }
 
 // runDailyMaintenance runs all scheduled DB/EML/backup tasks.
 func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, log *slog.Logger) {
+	// One snapshot for the whole maintenance run: retention limits stay
+	// consistent even if an operator reloads the config mid-run.
+	hot := cfg.Hot()
 	log.Info("daily maintenance starting")
 
 	// Only one instance may run maintenance against a shared Postgres
@@ -1340,7 +1605,7 @@ func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, l
 
 	// EML retention for clean mail (only stored when EMLCleanRetain=true).
 	// Quarantined EML paths are excluded — they have their own longer retention below.
-	if cfg.EMLCleanRetain && cfg.RetentionDays > 0 {
+	if hot.EMLCleanRetain && hot.RetentionDays > 0 {
 		var quarantinedPaths []string
 		if err := gdb.Model(&db.Scan{}).
 			Where("status = ? AND eml_path != ''", db.StatusQuarantined).
@@ -1353,18 +1618,18 @@ func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, l
 			for _, p := range quarantinedPaths {
 				quarantineSet[p] = struct{}{}
 			}
-			age := time.Duration(cfg.RetentionDays) * 24 * time.Hour
+			age := time.Duration(hot.RetentionDays) * 24 * time.Hour
 			if n, err := store.PurgeOlderThan(age, quarantineSet); err != nil {
 				log.Warn("eml clean retention error", "err", err)
 			} else if n > 0 {
-				log.Info("eml clean retention", "deleted", n, "retention_days", cfg.RetentionDays)
+				log.Info("eml clean retention", "deleted", n, "retention_days", hot.RetentionDays)
 			}
 		}
 	}
 
 	// EML retention for quarantined mail (longer retention)
-	if cfg.EMLQuarantineRetentionDays > 0 {
-		cutoff := time.Now().AddDate(0, 0, -cfg.EMLQuarantineRetentionDays)
+	if hot.EMLQuarantineRetentionDays > 0 {
+		cutoff := time.Now().AddDate(0, 0, -hot.EMLQuarantineRetentionDays)
 		var oldScans []db.Scan
 		if err := gdb.Where("status = ? AND created_at < ? AND eml_path != ''",
 			db.StatusQuarantined, cutoff).
@@ -1388,7 +1653,7 @@ func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, l
 			}
 			if deleted > 0 {
 				log.Info("quarantined eml retention", "deleted", deleted,
-					"retention_days", cfg.EMLQuarantineRetentionDays)
+					"retention_days", hot.EMLQuarantineRetentionDays)
 			}
 		}
 	}
@@ -1397,6 +1662,7 @@ func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, l
 	// use the short cutoff, quarantined evidence the longer one. The rows are
 	// deleted by scan age so a purged EML never leaves its body text behind.
 	purgeBodyIndex(cfg, gdb, log)
+	purgeSelfServiceArtifacts(cfg, gdb, log)
 
 	// IP reputation cache 7-day sweep
 	cutoff7d := time.Now().Add(-7 * 24 * time.Hour)
@@ -1415,34 +1681,22 @@ func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, l
 		return tx.Where("fetched_at < ?", time.Now().Add(-7*24*time.Hour)).Delete(&db.VTHashCache{}).Error
 	})
 
-	// Daily backup via VACUUM INTO. VacuumInto is idempotent per destination and
-	// verifies the snapshot, so a same-day retry keeps an intact existing file
-	// and only replaces a corrupt one. Postgres backups are produced by the
-	// deployment's pg_dump/pg_basebackup tooling, not by the gateway.
-	if gdb.Dialect().Name() == db.SQLiteDriver {
-		backupPath := filepath.Join(cfg.DataDir,
-			fmt.Sprintf("mailhook-backup-%s.db", time.Now().Format("2006-01-02")))
-		if err := gdb.VacuumInto(backupPath); err != nil {
+	// Daily backup via VACUUM INTO into the backup store. VacuumInto verifies
+	// the snapshot, and rotation only runs after a verified replacement, so a
+	// failed backup never removes the last good copy. A staged restore pauses
+	// backup creation: the pending file is the operator's chosen target.
+	// Postgres backups are produced by the deployment's pg_dump/pg_basebackup
+	// tooling, not by the gateway.
+	if gdb.Dialect().Name() == db.SQLiteDriver && !handlers.HasPendingRestore(cfg.DataDir) {
+		backupStore := handlers.NewBackupStore(cfg.DataDir)
+		backupName := fmt.Sprintf("mailhook-backup-%s.db", time.Now().Format("2006-01-02"))
+		info, err := backupStore.Create(gdb, backupName)
+		if err != nil {
 			// Never rotate older backups away without a verified replacement.
 			log.Warn("db backup failed; skipping backup rotation", "err", err)
 		} else {
-			log.Info("db backup complete", "path", backupPath)
-
-			// Rotate old backups — keep 7 days
-			if matches, err := filepath.Glob(filepath.Join(cfg.DataDir, "mailhook-backup-*.db")); err == nil {
-				cutoff := time.Now().AddDate(0, 0, -7)
-				for _, f := range matches {
-					base := filepath.Base(f)
-					dateStr := strings.TrimPrefix(strings.TrimSuffix(base, ".db"), "mailhook-backup-")
-					if t, err2 := time.Parse("2006-01-02", dateStr); err2 == nil && t.Before(cutoff) {
-						if err3 := os.Remove(f); err3 == nil {
-							log.Info("db backup rotated", "path", f)
-						} else {
-							log.Warn("db backup rotation failed", "path", f, "err", err3)
-						}
-					}
-				}
-			}
+			log.Info("db backup complete", "path", filepath.Join(backupStore.Dir(), info.Name))
+			backupStore.Rotate(7*24*time.Hour, time.Now(), log)
 		}
 	}
 
@@ -1476,9 +1730,16 @@ func runDailyMaintenance(cfg *config.Config, gdb *db.DB, store *storage.Store, l
 	}
 
 	// External audit anchor: export each organization's verified chain head so
-	// truncating the newest audit rows (which the in-database chain alone cannot
+	// truncating the newest audit rows (which in-database chain alone cannot
 	// detect) is visible on the next comparison. A broken chain is not anchored.
-	if anchors, err := gdb.WriteAuditAnchors(cfg.DataDir); err != nil {
+	// After a restore the anchors are deliberately stale until an administrator
+	// acknowledges them in the audit UI, so maintenance must not silently
+	// re-anchor the restored chain.
+	if stale, err := handlers.ReadAuditAnchorStale(cfg.DataDir); err != nil {
+		log.Error("audit anchor stale marker read failed", "err", err)
+	} else if stale != nil {
+		log.Warn("audit chain anchoring skipped: a database restore awaits acknowledgement")
+	} else if anchors, err := gdb.WriteAuditAnchors(cfg.DataDir); err != nil {
 		log.Error("audit anchor write failed", "err", err)
 	} else if len(anchors) > 0 {
 		log.Info("audit chain anchored", "organizations", len(anchors))
@@ -1647,8 +1908,10 @@ func rotateEncryptedData(gdb *db.DB) error {
 	})
 }
 
-// loadPersistedSettings overrides config values from AppSetting DB rows if present.
-func loadPersistedSettings(gdb *db.DB, cfg *config.Config, log *slog.Logger) {
+// loadPersistedHotSettings re-applies database-backed settings on top of a hot
+// snapshot. Database values win over environment/YAML, exactly like startup,
+// so a reload never silently reverts an operator's saved choice.
+func loadPersistedHotSettings(gdb *db.DB, hot *config.Hot, log *slog.Logger) {
 	loadStr := func(key string, apply func(string)) {
 		var s db.AppSetting
 		if err := gdb.Where("key = ?", key).First(&s).Error; err == nil && s.Value != "" {
@@ -1672,18 +1935,30 @@ func loadPersistedSettings(gdb *db.DB, cfg *config.Config, log *slog.Logger) {
 			}
 		}
 	}
-	loadFloat("spam_score", func(v float64) { log.Info("loaded spam_score from db", "value", v); cfg.SetSpamScore(v) })
-	loadFloat("reject_score", func(v float64) { log.Info("loaded reject_score from db", "value", v); cfg.SetRejectScore(v) })
-	loadSecret("ntfy_url", func(v string) { cfg.NtfyURL = v })
-	loadStr("ntfy_topic", func(v string) { cfg.NtfyTopic = v })
-	loadSecret("ntfy_token", func(v string) { cfg.NtfyToken = v })
-	loadSecret("vt_api_key", func(v string) { cfg.VTAPIKey = v })
-	loadSecret("abuseipdb_key", func(v string) { cfg.AbuseIPDBKey = v })
-	loadSecret("phishtank_key", func(v string) { cfg.PhishTankKey = v })
-	loadStr("rspamd_url", func(v string) { cfg.RspamdURL = v })
-	loadStr("clamav_addr", func(v string) { cfg.ClamAVAddr = v })
-	loadStr("yara_rules_dir", func(v string) { cfg.YARARulesDir = v })
-	loadStr("admin_password_bcrypt", func(v string) { cfg.SetAdminPasswordBcrypt(v) })
+	loadFloat("spam_score", func(v float64) { log.Info("loaded spam_score from db", "value", v); hot.SpamScore = v })
+	loadFloat("reject_score", func(v float64) { log.Info("loaded reject_score from db", "value", v); hot.RejectScore = v })
+	loadSecret("ntfy_url", func(v string) { hot.NtfyURL = v })
+	loadStr("ntfy_topic", func(v string) { hot.NtfyTopic = v })
+	loadSecret("ntfy_token", func(v string) { hot.NtfyToken = v })
+	loadSecret("vt_api_key", func(v string) { hot.VTAPIKey = v })
+	loadSecret("abuseipdb_key", func(v string) { hot.AbuseIPDBKey = v })
+	loadSecret("phishtank_key", func(v string) { hot.PhishTankKey = v })
+	loadStr("rspamd_url", func(v string) { hot.RspamdURL = v })
+	loadStr("clamav_addr", func(v string) { hot.ClamAVAddr = v })
+	loadStr("yara_rules_dir", func(v string) { hot.YARARulesDir = v })
+}
+
+// loadPersistedSettings publishes the startup snapshot after applying the
+// database overrides, including the bootstrap administrator hash (which is
+// restart-only and therefore stays on Config).
+func loadPersistedSettings(gdb *db.DB, cfg *config.Config, log *slog.Logger) {
+	next := cfg.Hot().Clone()
+	loadPersistedHotSettings(gdb, next, log)
+	var admin db.AppSetting
+	if err := gdb.Where("key = ?", "admin_password_bcrypt").First(&admin).Error; err == nil && admin.Value != "" {
+		cfg.AdminPasswordBcrypt = admin.Value
+	}
+	cfg.Publish(next)
 }
 
 // webhookSetter receives the persisted outbound webhook configuration.
@@ -1720,23 +1995,45 @@ func loadWebhookSettings(gdb *db.DB, setter webhookSetter, log *slog.Logger) {
 // Accounts managed exclusively via the Settings UI should be removed from config.yaml
 // to avoid overwriting UI changes on restart.
 func migrateAccountsToDB(gdb *db.DB, cfg *config.Config, log *slog.Logger) {
-	for _, a := range cfg.Accounts {
-		acc := db.Account{
-			Name: a.Name, Host: a.Host, Port: a.Port,
-			User: a.User, Pass: db.EncryptedString(a.Pass),
-			Mailbox: a.Mailbox, Quarantine: a.Quarantine,
-			TLSSkipVerify: a.TLSSkipVerify,
-			TLSMode:       a.TLSMode, TLSCAFile: a.TLSCAFile,
-			AuthMode:           a.Auth,
-			OAuth2AccessToken:  db.EncryptedString(a.OAuth2AccessToken),
-			OAuth2TokenCommand: db.EncryptedString(a.OAuth2TokenCommand),
-			BackfillDays:       a.BackfillDays,
-		}
-		if err := gdb.Write(func(tx *gorm.DB) error {
-			return tx.Save(&acc).Error
-		}); err != nil {
+	for _, a := range cfg.Hot().Accounts {
+		if err := upsertAccountToDB(gdb, a); err != nil {
 			log.Warn("account upsert failed", "account", a.Name, "err", err)
 		}
+	}
+}
+
+// upsertAccountToDB writes one YAML account over its database row. Name is the
+// primary key, so Save updates an existing account and never deletes one.
+func upsertAccountToDB(gdb *db.DB, a config.AccountConfig) error {
+	acc := db.Account{
+		Name: a.Name, Host: a.Host, Port: a.Port,
+		User: a.User, Pass: db.EncryptedString(a.Pass),
+		Mailbox: a.Mailbox, Quarantine: a.Quarantine,
+		TLSSkipVerify: a.TLSSkipVerify,
+		TLSMode:       a.TLSMode, TLSCAFile: a.TLSCAFile,
+		AuthMode:           a.Auth,
+		OAuth2AccessToken:  db.EncryptedString(a.OAuth2AccessToken),
+		OAuth2TokenCommand: db.EncryptedString(a.OAuth2TokenCommand),
+		BackfillDays:       a.BackfillDays,
+	}
+	return gdb.Write(func(tx *gorm.DB) error {
+		return tx.Save(&acc).Error
+	})
+}
+
+// accountConfigFromRow converts a persisted account row into the runtime IMAP
+// configuration (the inverse of upsertAccountToDB).
+func accountConfigFromRow(a db.Account) config.AccountConfig {
+	return config.AccountConfig{
+		Name: a.Name, Host: a.Host, Port: a.Port,
+		User: a.User, Pass: string(a.Pass),
+		Mailbox: a.Mailbox, Quarantine: a.Quarantine,
+		TLSSkipVerify: a.TLSSkipVerify,
+		TLSMode:       a.TLSMode, TLSCAFile: a.TLSCAFile,
+		Auth:               a.AuthMode,
+		OAuth2AccessToken:  string(a.OAuth2AccessToken),
+		OAuth2TokenCommand: string(a.OAuth2TokenCommand),
+		BackfillDays:       a.BackfillDays,
 	}
 }
 
@@ -1761,4 +2058,110 @@ func initLogger(cfg *config.Config) *slog.Logger {
 		h = slog.NewJSONHandler(os.Stdout, opts)
 	}
 	return slog.New(h)
+}
+
+// applyMISPFeedDefinitions replaces the generic MISP/CSV feeds from one hot
+// snapshot. A malformed spec is logged and ignored: a typo must never stop
+// mail processing.
+func applyMISPFeedDefinitions(feedManager *feeds.Manager, hot *config.Hot, log *slog.Logger) {
+	defs, err := feeds.ParseFeedDefinitions(hot.MISPFeeds)
+	if err != nil {
+		log.Warn("ignoring invalid MAILHOOK_MISP_FEEDS", "err", err)
+		return
+	}
+	if hot.MISPAPIKey != "" {
+		for i := range defs {
+			defs[i].Auth = feeds.FeedAuth{Header: "Authorization", Key: hot.MISPAPIKey}
+		}
+	}
+	feedManager.SetExtraFeeds(defs)
+}
+
+// accountListenerManager is the slice of the IMAP manager the reconciler
+// needs; *imaplib.Manager implements it and tests can substitute a fake.
+type accountListenerManager interface {
+	Start(account config.AccountConfig, onEmail imaplib.OnEmailFn) error
+	Stop(name string)
+	Restart(account config.AccountConfig, onEmail imaplib.OnEmailFn) error
+	IsRunning(name string) bool
+}
+
+// accountReconciler applies YAML account changes to the live IMAP manager on
+// reload. Database-only accounts are never deleted: it only iterates the YAML
+// list, so an account managed from the settings UI survives a reload.
+type accountReconciler struct {
+	mu           sync.Mutex
+	gdb          *db.DB
+	mgr          accountListenerManager
+	makeEmail    handlers.OnEmailFactory
+	registry     *handlers.AccountRegistry
+	log          *slog.Logger
+	applied      map[string]config.AccountConfig
+	reportFolder string
+}
+
+// newAccountReconciler seeds the applied state from the accounts started at
+// boot, so the first reload does not restart every listener.
+func newAccountReconciler(gdb *db.DB, mgr accountListenerManager, makeEmail handlers.OnEmailFactory, registry *handlers.AccountRegistry, log *slog.Logger, seeded []db.Account, reportFolder string) *accountReconciler {
+	r := &accountReconciler{
+		gdb: gdb, mgr: mgr, makeEmail: makeEmail, registry: registry, log: log,
+		applied: make(map[string]config.AccountConfig, len(seeded)), reportFolder: reportFolder,
+	}
+	for _, a := range seeded {
+		r.applied[a.Name] = accountConfigFromRow(a)
+	}
+	return r
+}
+
+// Apply upserts the YAML accounts and starts or restarts their listeners.
+func (r *accountReconciler) Apply(hot *config.Hot) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, a := range hot.Accounts {
+		if err := upsertAccountToDB(r.gdb, a); err != nil {
+			r.log.Warn("account upsert failed", "account", a.Name, "err", err)
+		}
+	}
+	for _, a := range hot.Accounts {
+		prev, seen := r.applied[a.Name]
+		switch {
+		case !r.mgr.IsRunning(a.Name):
+			if err := r.mgr.Start(a, r.makeEmail(a)); err != nil {
+				return fmt.Errorf("start account %q: %w", a.Name, err)
+			}
+		case !seen || prev != a:
+			if err := r.mgr.Restart(a, r.makeEmail(a)); err != nil {
+				return fmt.Errorf("restart account %q: %w", a.Name, err)
+			}
+		}
+		r.applied[a.Name] = a
+	}
+	return nil
+}
+
+// RestartRequired reports account settings whose watcher/backfill goroutines
+// are created once at boot and cannot be reconciled in place.
+func (r *accountReconciler) RestartRequired(old, next *config.Hot) []string {
+	prev := make(map[string]config.AccountConfig, len(old.Accounts))
+	for _, a := range old.Accounts {
+		prev[a.Name] = a
+	}
+	var backfill, reportWatcher bool
+	for _, a := range next.Accounts {
+		before, existed := prev[a.Name]
+		if (!existed && a.BackfillDays != 0) || (existed && before.BackfillDays != a.BackfillDays) {
+			backfill = true
+		}
+		if !existed && r.reportFolder != "" {
+			reportWatcher = true
+		}
+	}
+	var keys []string
+	if backfill {
+		keys = append(keys, "accounts.backfill")
+	}
+	if reportWatcher {
+		keys = append(keys, "accounts.report_watcher")
+	}
+	return keys
 }

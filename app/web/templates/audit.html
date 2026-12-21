@@ -10,6 +10,31 @@
       class="text-sm border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-1.5 hover:bg-gray-50 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200">{{t "audit.verify"}}</button>
     <span id="verify-audit-result" class="text-sm text-gray-500 dark:text-gray-400" aria-live="polite"></span>
   </div>
+  <div id="anchor-stale-banner" class="hidden mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:bg-amber-900/20 dark:text-amber-200 dark:border-amber-700">
+    <span>{{t "backup.anchorStale"}}</span>
+    {{if .IsAdmin}}<button type="button" id="anchor-stale-ack"
+      class="ml-2 px-3 py-1 rounded-lg border border-amber-400 hover:bg-amber-100 dark:hover:bg-amber-900/40">{{t "backup.acknowledge"}}</button>{{end}}
+  </div>
+  <script nonce="{{.Nonce}}">
+    fetch('/api/audit/anchor-stale', {headers: {'Accept': 'application/json'}})
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (d) {
+        if (d && d.stale) document.getElementById('anchor-stale-banner').classList.remove('hidden');
+      })
+      .catch(function () { /* advisory */ });
+    document.getElementById('anchor-stale-ack')?.addEventListener('click', async function () {
+      try {
+        var r = await fetch('/api/audit/anchor-stale/ack', {method: 'POST', headers: {'X-CSRF-Token': csrf()}});
+        if (!r.ok) {
+          var d = await r.json().catch(function () { return {}; });
+          throw new Error(d.error || ('HTTP ' + r.status));
+        }
+        document.getElementById('anchor-stale-banner').classList.add('hidden');
+      } catch (err) {
+        alert(err.message);
+      }
+    });
+  </script>
   <script nonce="{{.Nonce}}">
     document.getElementById('verify-audit-chain').addEventListener('click', async function () {
       var out = document.getElementById('verify-audit-result');

@@ -64,14 +64,14 @@ func TestLoad_ValidConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if len(cfg.Accounts) != 1 {
-		t.Errorf("expected 1 account, got %d", len(cfg.Accounts))
+	if len(cfg.Hot().Accounts) != 1 {
+		t.Errorf("expected 1 account, got %d", len(cfg.Hot().Accounts))
 	}
-	if cfg.Accounts[0].Name != "primary" {
-		t.Errorf("account name = %q, want primary", cfg.Accounts[0].Name)
+	if cfg.Hot().Accounts[0].Name != "primary" {
+		t.Errorf("account name = %q, want primary", cfg.Hot().Accounts[0].Name)
 	}
-	if cfg.Accounts[0].Host != "imap.example.com" {
-		t.Errorf("host = %q, want imap.example.com", cfg.Accounts[0].Host)
+	if cfg.Hot().Accounts[0].Host != "imap.example.com" {
+		t.Errorf("host = %q, want imap.example.com", cfg.Hot().Accounts[0].Host)
 	}
 }
 
@@ -88,19 +88,19 @@ func TestLoad_DefaultValues(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.SpamScore != 5.0 {
-		t.Errorf("SpamScore = %.1f, want 5.0", cfg.SpamScore)
+	if cfg.Hot().SpamScore != 5.0 {
+		t.Errorf("SpamScore = %.1f, want 5.0", cfg.Hot().SpamScore)
 	}
-	if cfg.RejectScore != 15.0 {
-		t.Errorf("RejectScore = %.1f, want 15.0", cfg.RejectScore)
+	if cfg.Hot().RejectScore != 15.0 {
+		t.Errorf("RejectScore = %.1f, want 15.0", cfg.Hot().RejectScore)
 	}
-	if cfg.RetentionDays != 30 {
-		t.Errorf("RetentionDays = %d, want 30", cfg.RetentionDays)
+	if cfg.Hot().RetentionDays != 30 {
+		t.Errorf("RetentionDays = %d, want 30", cfg.Hot().RetentionDays)
 	}
-	if cfg.EMLQuarantineRetentionDays != 90 {
-		t.Errorf("EMLQuarantineRetentionDays = %d, want 90", cfg.EMLQuarantineRetentionDays)
+	if cfg.Hot().EMLQuarantineRetentionDays != 90 {
+		t.Errorf("EMLQuarantineRetentionDays = %d, want 90", cfg.Hot().EMLQuarantineRetentionDays)
 	}
-	if !cfg.EMLCleanRetain {
+	if !cfg.Hot().EMLCleanRetain {
 		t.Errorf("EMLCleanRetain should default to true so clean mail can be rescanned")
 	}
 }
@@ -114,8 +114,8 @@ func TestLoad_MaxConcurrentNotifications(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.MaxConcurrentNotifications != 8 {
-		t.Errorf("MaxConcurrentNotifications = %d, want default 8", cfg.MaxConcurrentNotifications)
+	if cfg.Hot().MaxConcurrentNotifications != 8 {
+		t.Errorf("MaxConcurrentNotifications = %d, want default 8", cfg.Hot().MaxConcurrentNotifications)
 	}
 
 	os.Setenv("MAILHOOK_MAX_CONCURRENT_NOTIFICATIONS", "3")
@@ -124,8 +124,8 @@ func TestLoad_MaxConcurrentNotifications(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load with override: %v", err)
 	}
-	if cfg.MaxConcurrentNotifications != 3 {
-		t.Errorf("MaxConcurrentNotifications = %d, want 3", cfg.MaxConcurrentNotifications)
+	if cfg.Hot().MaxConcurrentNotifications != 3 {
+		t.Errorf("MaxConcurrentNotifications = %d, want 3", cfg.Hot().MaxConcurrentNotifications)
 	}
 }
 
@@ -182,13 +182,13 @@ func TestLoad_EnvOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.SpamScore != 8.0 {
-		t.Errorf("SpamScore = %.1f, want 8.0", cfg.SpamScore)
+	if cfg.Hot().SpamScore != 8.0 {
+		t.Errorf("SpamScore = %.1f, want 8.0", cfg.Hot().SpamScore)
 	}
-	if cfg.RejectScore != 20.0 {
-		t.Errorf("RejectScore = %.1f, want 20.0", cfg.RejectScore)
+	if cfg.Hot().RejectScore != 20.0 {
+		t.Errorf("RejectScore = %.1f, want 20.0", cfg.Hot().RejectScore)
 	}
-	if !cfg.EMLCleanRetain {
+	if !cfg.Hot().EMLCleanRetain {
 		t.Error("EMLCleanRetain should be true")
 	}
 }
@@ -285,8 +285,8 @@ func TestLoad_NoAccounts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error for empty accounts list: %v", err)
 	}
-	if len(cfg.Accounts) != 0 {
-		t.Errorf("expected 0 accounts, got %d", len(cfg.Accounts))
+	if len(cfg.Hot().Accounts) != 0 {
+		t.Errorf("expected 0 accounts, got %d", len(cfg.Hot().Accounts))
 	}
 }
 
@@ -306,14 +306,14 @@ accounts:
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.Accounts[0].Port != 993 {
-		t.Errorf("default port = %d, want 993", cfg.Accounts[0].Port)
+	if cfg.Hot().Accounts[0].Port != 993 {
+		t.Errorf("default port = %d, want 993", cfg.Hot().Accounts[0].Port)
 	}
-	if cfg.Accounts[0].Mailbox != "INBOX" {
-		t.Errorf("default mailbox = %q, want INBOX", cfg.Accounts[0].Mailbox)
+	if cfg.Hot().Accounts[0].Mailbox != "INBOX" {
+		t.Errorf("default mailbox = %q, want INBOX", cfg.Hot().Accounts[0].Mailbox)
 	}
-	if cfg.Accounts[0].Quarantine != "Quarantine" {
-		t.Errorf("default quarantine = %q, want Quarantine", cfg.Accounts[0].Quarantine)
+	if cfg.Hot().Accounts[0].Quarantine != "Quarantine" {
+		t.Errorf("default quarantine = %q, want Quarantine", cfg.Hot().Accounts[0].Quarantine)
 	}
 }
 

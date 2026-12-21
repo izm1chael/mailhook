@@ -30,6 +30,10 @@ type Notifier struct {
 	log    *slog.Logger
 	gdb    *db.DB
 
+	// linkMinter mints end-user self-service links for quarantined scans.
+	// Optional: nil (the default) sends notifications without links.
+	linkMinter LinkMinter
+
 	// Debounce: track last engine-down notification to avoid spam
 	lastEngineDown map[string]time.Time
 	engineDownMu   sync.Mutex
@@ -158,6 +162,60 @@ func (n *Notifier) dispatchNotification(label string, fn func()) bool {
 // from New so existing integrations and tests remain source-compatible.
 func (n *Notifier) AttachDB(gdb *db.DB) { n.gdb = gdb }
 
+// LinkMinter mints the end-user self-service links included in a
+// notification. It is implemented by selfservice.LinkService; the interface
+// lives here so notify stays independent of the token implementation.
+type LinkMinter interface {
+	MintLinks(scan *db.Scan) (releaseURL, reportURL string)
+}
+
+// SetLinkMinter enables self-service links in notifications. A nil minter
+// (the default) disables them.
+func (n *Notifier) SetLinkMinter(m LinkMinter) { n.linkMinter = m }
+
+// actionLinks carries the self-service URLs for one notification. Empty
+// fields are omitted from every payload.
+type actionLinks struct {
+	Release string
+	Report  string
+}
+
+// mintLinks returns the links for a quarantined scan, or zero links when the
+// scan is not quarantined or no minter is configured.
+func (n *Notifier) mintLinks(scan *db.Scan) actionLinks {
+	if n.linkMinter == nil || scan == nil || scan.ID == 0 || scan.Status != db.StatusQuarantined {
+		return actionLinks{}
+	}
+	release, report := n.linkMinter.MintLinks(scan)
+	return actionLinks{Release: release, Report: report}
+}
+
+// appendLinkLines adds the self-service links to a plain-text notification body.
+func appendLinkLines(body string, links actionLinks) string {
+	if links.Release != "" {
+		body += "\nRelease: " + links.Release
+	}
+	if links.Report != "" {
+		body += "\nReport phishing: " + links.Report
+	}
+	return body
+}
+
+// lazyLinks mints a notification's links at most once, and only when a payload
+// actually needs them: a deployment with no notification targets must not
+// accumulate token rows for every quarantined message. sync.Once makes it safe
+// for the ntfy, webhook and channel sends, which run on different goroutines.
+type lazyLinks struct {
+	once  sync.Once
+	mint  func() actionLinks
+	links actionLinks
+}
+
+func (l *lazyLinks) get() actionLinks {
+	l.once.Do(func() { l.links = l.mint() })
+	return l.links
+}
+
 // newSSRFSafeClient returns an HTTP client whose DialContext resolves once,
 // validates that the resolved IP is public (unless the host or IP is on the
 // operator allowlist), and pins the connection to that IP. This closes the
@@ -225,7 +283,7 @@ func (n *Notifier) redact(from, subject string) (string, string) {
 	return from, "[redacted]"
 }
 
-func (n *Notifier) sendWebhook(ctx context.Context, email *pipeline.Email, vd pipeline.VerdictDecision) {
+func (n *Notifier) sendWebhook(ctx context.Context, email *pipeline.Email, vd pipeline.VerdictDecision, links *lazyLinks) {
 	n.webhookMu.RLock()
 	url := n.webhookURL
 	verdicts := n.webhookVerdicts
@@ -254,9 +312,12 @@ func (n *Notifier) sendWebhook(ctx context.Context, email *pipeline.Email, vd pi
 			Account    string    `json:"account"`
 			Confidence float64   `json:"confidence"`
 			Reason     string    `json:"reason"`
+			ReleaseURL string    `json:"release_url,omitempty"`
+			ReportURL  string    `json:"report_url,omitempty"`
 			ReceivedAt time.Time `json:"received_at"`
 		}
 		from, subject := n.redact(email.From, email.Subject)
+		li := links.get()
 		p := payload{
 			Verdict:    vd.Verdict,
 			From:       from,
@@ -264,6 +325,8 @@ func (n *Notifier) sendWebhook(ctx context.Context, email *pipeline.Email, vd pi
 			Account:    email.AccountName,
 			Confidence: vd.Confidence,
 			Reason:     vd.Reason,
+			ReleaseURL: li.Release,
+			ReportURL:  li.Report,
 			ReceivedAt: time.Now(),
 		}
 		data, err := marshalJSON(p)
@@ -290,21 +353,28 @@ func (n *Notifier) sendWebhook(ctx context.Context, email *pipeline.Email, vd pi
 	}()
 }
 
-// Send dispatches a push notification for the given email verdict.
+// Send dispatches a push notification for the given email verdict. scan is the
+// persisted scan row (nil when the caller has none); it is used to mint
+// self-service links for quarantined messages.
 // Returns immediately — the HTTP request runs in a goroutine.
-func (n *Notifier) Send(ctx context.Context, email *pipeline.Email, vd pipeline.VerdictDecision) {
-	if n.cfg.NtfyURL != "" {
+func (n *Notifier) Send(ctx context.Context, scan *db.Scan, email *pipeline.Email, vd pipeline.VerdictDecision) {
+	links := &lazyLinks{mint: func() actionLinks { return n.mintLinks(scan) }}
+	// One immutable snapshot per send: a concurrent reload must not make the
+	// URL and token come from different generations.
+	hot := n.cfg.Hot()
+	if hot.NtfyURL != "" {
 		from, subject := n.redact(email.From, email.Subject)
 		title, priority, tags := notificationParams(vd)
 		body := fmt.Sprintf("Account: %s\nFrom: %s\nSubject: %s\n%s",
 			email.AccountName, from, subject, vd.Reason)
-		go n.post(context.Background(), title, priority, tags, body) // #nosec G118 -- fire-and-forget notification must outlive the request context
+		body = appendLinkLines(body, links.get())
+		go n.post(context.Background(), hot, title, priority, tags, body) // #nosec G118 -- fire-and-forget notification must outlive the request context
 	}
-	n.sendWebhook(ctx, email, vd)
-	n.sendEnterpriseChannels(email, vd)
+	n.sendWebhook(ctx, email, vd, links)
+	n.sendEnterpriseChannels(email, vd, links)
 }
 
-func (n *Notifier) sendEnterpriseChannels(email *pipeline.Email, vd pipeline.VerdictDecision) {
+func (n *Notifier) sendEnterpriseChannels(email *pipeline.Email, vd pipeline.VerdictDecision, links *lazyLinks) {
 	if n.gdb == nil || email.Ref.OrganizationID == 0 {
 		return
 	}
@@ -313,8 +383,17 @@ func (n *Notifier) sendEnterpriseChannels(email *pipeline.Email, vd pipeline.Ver
 		n.log.Warn("notification channel query failed", "err", err)
 		return
 	}
+	if len(channels) == 0 {
+		return
+	}
 	from, subject := n.redact(email.From, email.Subject)
 	payload := map[string]any{"verdict": vd.Verdict, "decision": vd.Decision, "risk_score": vd.RiskScore, "from": from, "subject": subject, "mailbox": email.Ref.MailboxAddress, "provider": email.Ref.Provider, "reason": vd.Reason, "received_at": time.Now().UTC()}
+	if li := links.get(); li.Release != "" {
+		payload["release_url"] = li.Release
+	}
+	if li := links.get(); li.Report != "" {
+		payload["report_url"] = li.Report
+	}
 	for _, channel := range channels {
 		if !channelMatches(channel.Verdicts, vd.Verdict) {
 			continue
@@ -373,11 +452,11 @@ func (n *Notifier) postChannel(channel db.NotificationChannel, payload map[strin
 	var err error
 	switch channel.Kind {
 	case "slack":
-		body, err = json.Marshal(map[string]any{"text": fmt.Sprintf("MailHook %s: %s — %s", payload["verdict"], chatText(payload, "subject"), chatText(payload, "reason"))})
+		body, err = json.Marshal(map[string]any{"text": fmt.Sprintf("MailHook %s: %s — %s%s", payload["verdict"], chatText(payload, "subject"), chatText(payload, "reason"), linkLines(payload))})
 	case "teams":
-		body, err = json.Marshal(map[string]any{"type": "message", "attachments": []any{map[string]any{"contentType": "application/vnd.microsoft.card.adaptive", "content": map[string]any{"type": "AdaptiveCard", "version": "1.4", "body": []any{map[string]any{"type": "TextBlock", "weight": "Bolder", "text": fmt.Sprintf("MailHook %s", payload["verdict"])}, map[string]any{"type": "TextBlock", "wrap": true, "text": fmt.Sprintf("%s — %s", chatText(payload, "subject"), chatText(payload, "reason"))}}}}}})
+		body, err = json.Marshal(map[string]any{"type": "message", "attachments": []any{map[string]any{"contentType": "application/vnd.microsoft.card.adaptive", "content": map[string]any{"type": "AdaptiveCard", "version": "1.4", "body": []any{map[string]any{"type": "TextBlock", "weight": "Bolder", "text": fmt.Sprintf("MailHook %s", payload["verdict"])}, map[string]any{"type": "TextBlock", "wrap": true, "text": fmt.Sprintf("%s — %s%s", chatText(payload, "subject"), chatText(payload, "reason"), linkLines(payload))}}}}}})
 	case "ntfy":
-		body = []byte(fmt.Sprintf("%s\n%s", payload["subject"], payload["reason"]))
+		body = []byte(fmt.Sprintf("%s\n%s%s", payload["subject"], payload["reason"], linkLines(payload)))
 	default:
 		body, err = json.Marshal(payload)
 	}
@@ -433,25 +512,40 @@ func chatText(payload map[string]any, key string) string {
 	).Replace(value)
 }
 
+// linkLines renders the self-service links for chat and ntfy bodies. The URLs
+// are generated by MailHook (never attacker input), so they are appended
+// verbatim.
+func linkLines(payload map[string]any) string {
+	var b strings.Builder
+	if v, _ := payload["release_url"].(string); v != "" {
+		b.WriteString("\nRelease: " + v)
+	}
+	if v, _ := payload["report_url"].(string); v != "" {
+		b.WriteString("\nReport phishing: " + v)
+	}
+	return b.String()
+}
+
 func marshalJSON(v interface{}) ([]byte, error) {
 	return json.Marshal(v)
 }
 
 // SendTest sends a test notification to verify ntfy connectivity.
 func (n *Notifier) SendTest(ctx context.Context) error {
-	if n.cfg.NtfyURL == "" {
+	hot := n.cfg.Hot()
+	if hot.NtfyURL == "" {
 		return fmt.Errorf("ntfy URL not configured")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		n.cfg.NtfyURL, strings.NewReader("MailHook test notification — if you see this, notifications are working."))
+		hot.NtfyURL, strings.NewReader("MailHook test notification — if you see this, notifications are working."))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Title", "MailHook Test")
 	req.Header.Set("Priority", "default")
 	req.Header.Set("Tags", "mailhook,test")
-	if n.cfg.NtfyToken != "" {
-		req.Header.Set("Authorization", "Bearer "+n.cfg.NtfyToken)
+	if hot.NtfyToken != "" {
+		req.Header.Set("Authorization", "Bearer "+hot.NtfyToken)
 	}
 	resp, err := n.client.Do(req)
 	if err != nil {
@@ -466,7 +560,8 @@ func (n *Notifier) SendTest(ctx context.Context) error {
 
 // NotifyEngineDown sends a one-per-hour alert when a scanner becomes unreachable.
 func (n *Notifier) NotifyEngineDown(component string) {
-	if n.cfg.NtfyURL == "" {
+	hot := n.cfg.Hot()
+	if hot.NtfyURL == "" {
 		return
 	}
 	// Debounce: don't send more than once per hour per component
@@ -477,7 +572,7 @@ func (n *Notifier) NotifyEngineDown(component string) {
 	}
 	n.lastEngineDown[component] = time.Now()
 	n.engineDownMu.Unlock()
-	go n.post(context.Background(),
+	go n.post(context.Background(), hot,
 		"MailHook Scanner Unhealthy",
 		"default",
 		"warning,mailhook",
@@ -485,9 +580,12 @@ func (n *Notifier) NotifyEngineDown(component string) {
 	)
 }
 
-func (n *Notifier) post(ctx context.Context, title, priority, tags, body string) {
+func (n *Notifier) post(ctx context.Context, hot *config.Hot, title, priority, tags, body string) {
+	if hot == nil {
+		return
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		n.cfg.NtfyURL, strings.NewReader(body))
+		hot.NtfyURL, strings.NewReader(body))
 	if err != nil {
 		n.log.Warn("ntfy request build failed", "err", err)
 		return
@@ -495,8 +593,8 @@ func (n *Notifier) post(ctx context.Context, title, priority, tags, body string)
 	req.Header.Set("Title", title)
 	req.Header.Set("Priority", priority)
 	req.Header.Set("Tags", tags)
-	if n.cfg.NtfyToken != "" {
-		req.Header.Set("Authorization", "Bearer "+n.cfg.NtfyToken)
+	if hot.NtfyToken != "" {
+		req.Header.Set("Authorization", "Bearer "+hot.NtfyToken)
 	}
 
 	resp, err := n.client.Do(req)
@@ -514,7 +612,8 @@ func (n *Notifier) post(ctx context.Context, title, priority, tags, body string)
 // NotifyRetroClawback sends a push notification when a previously-clean email is
 // retrospectively quarantined after a threat feed update.
 func (n *Notifier) NotifyRetroClawback(ctx context.Context, scan *db.Scan, hits []db.URLHit) {
-	if n.cfg.NtfyURL == "" || len(hits) == 0 {
+	hot := n.cfg.Hot()
+	if hot.NtfyURL == "" || len(hits) == 0 {
 		return
 	}
 	feedNames := make([]string, 0, len(hits))
@@ -524,7 +623,7 @@ func (n *Notifier) NotifyRetroClawback(ctx context.Context, scan *db.Scan, hits 
 	from, subject := n.redact(scan.From, scan.Subject)
 	body := fmt.Sprintf("From: %s\nSubject: %s\nURL: %s\nFeed: %s",
 		from, subject, hits[0].URL, strings.Join(feedNames, ", "))
-	n.post(ctx,
+	n.post(ctx, hot,
 		"⏪ Retro Clawback — Threat Detected",
 		"high",
 		"warning,email,retro",

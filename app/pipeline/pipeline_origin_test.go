@@ -78,7 +78,7 @@ func newOriginTestPipeline(t *testing.T, cfg *config.Config, actions connectors.
 // TestPipelineOriginSurvivesQuarantineAndRelease verifies that the INBOX origin
 // identity is never overwritten when a message is quarantined and released.
 func TestPipelineOriginSurvivesQuarantineAndRelease(t *testing.T) {
-	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, EMLCleanRetain: true}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0, EMLCleanRetain: true})
 	actions := &originTestActions{quarantineUID: 101, inboxUID: 202}
 	p, gdb, _ := newOriginTestPipeline(t, cfg, actions)
 
@@ -196,13 +196,13 @@ func (a *failingActions) BulkDeleteMessages(context.Context, []connectors.Messag
 
 type recordingNotifier struct{ sent int }
 
-func (n *recordingNotifier) Send(context.Context, *Email, VerdictDecision) { n.sent++ }
-func (n *recordingNotifier) NotifyEngineDown(string)                       {}
+func (n *recordingNotifier) Send(context.Context, *db.Scan, *Email, VerdictDecision) { n.sent++ }
+func (n *recordingNotifier) NotifyEngineDown(string)                                 {}
 
 // TestParseFailureQuarantineUsesFreshContext verifies the unparseable-message
 // path does not hand the possibly-expired caller context to the provider action.
 func TestParseFailureQuarantineUsesFreshContext(t *testing.T) {
-	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0})
 	actions := &ctxErrRecordingActions{}
 	p, gdb, _ := newOriginTestPipeline(t, cfg, actions)
 
@@ -225,7 +225,7 @@ func TestParseFailureQuarantineUsesFreshContext(t *testing.T) {
 // TestProviderFailureDoesNotReportVerdict verifies a failed provider action
 // suppresses the notifier and daily stats for the original verdict.
 func TestProviderFailureDoesNotReportVerdict(t *testing.T) {
-	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, TrustedAuthservID: "mx.example.com"}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0}, func(c *config.Config) { c.TrustedAuthservID = "mx.example.com" })
 	actions := &failingActions{}
 	notifier := &recordingNotifier{}
 	p, gdb, _ := newOriginTestPipeline(t, cfg, actions, notifier)
@@ -299,7 +299,7 @@ type recordingSSE struct{ events int }
 func (s *recordingSSE) Broadcast([]byte) { s.events++ }
 
 func TestWhitelistBypassRecordsSourceAndAudit(t *testing.T) {
-	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, TrustedAuthservID: "mx.example.com"}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0}, func(c *config.Config) { c.TrustedAuthservID = "mx.example.com" })
 	p, gdb, _ := newOriginTestPipeline(t, cfg, nil)
 	sse := &recordingSSE{}
 	p.hub = sse
@@ -421,7 +421,7 @@ func TestPipelineCleanEMLRetention(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, EMLCleanRetain: tc.retain}
+			cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0, EMLCleanRetain: tc.retain})
 			p, gdb, store := newOriginTestPipeline(t, cfg, nil)
 			raw := []byte("From: alice@example.com\r\n" +
 				"To: bob@example.com\r\n" +

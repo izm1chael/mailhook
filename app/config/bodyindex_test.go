@@ -16,11 +16,11 @@ func TestLoad_BodyIndexDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if !cfg.BodyIndexEnabled {
+	if !cfg.Hot().BodyIndexEnabled {
 		t.Error("BodyIndexEnabled should default to true")
 	}
-	if cfg.BodyIndexMaxBytes != DefaultBodyIndexMaxBytes {
-		t.Errorf("BodyIndexMaxBytes = %d, want %d", cfg.BodyIndexMaxBytes, DefaultBodyIndexMaxBytes)
+	if cfg.Hot().BodyIndexMaxBytes != DefaultBodyIndexMaxBytes {
+		t.Errorf("BodyIndexMaxBytes = %d, want %d", cfg.Hot().BodyIndexMaxBytes, DefaultBodyIndexMaxBytes)
 	}
 }
 
@@ -35,11 +35,11 @@ func TestLoad_BodyIndexOverridesAndBounds(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.BodyIndexEnabled {
+	if cfg.Hot().BodyIndexEnabled {
 		t.Error("BodyIndexEnabled = true, want false")
 	}
-	if cfg.BodyIndexMaxBytes != 65536 {
-		t.Errorf("BodyIndexMaxBytes = %d, want 65536", cfg.BodyIndexMaxBytes)
+	if cfg.Hot().BodyIndexMaxBytes != 65536 {
+		t.Errorf("BodyIndexMaxBytes = %d, want 65536", cfg.Hot().BodyIndexMaxBytes)
 	}
 
 	for _, bad := range []string{"1024", "2097152"} {

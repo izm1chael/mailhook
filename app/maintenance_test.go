@@ -39,12 +39,7 @@ func newMaintenanceFixture(t *testing.T) (*config.Config, *db.DB, *storage.Store
 	if err != nil {
 		t.Fatalf("storage.New: %v", err)
 	}
-	cfg := &config.Config{
-		DataDir:                    dir,
-		EMLCleanRetain:             true,
-		RetentionDays:              30,
-		EMLQuarantineRetentionDays: 90,
-	}
+	cfg := hotConfig(config.Hot{EMLCleanRetain: true, RetentionDays: 30, EMLQuarantineRetentionDays: 90}, func(c *config.Config) { c.DataDir = dir })
 	return cfg, gdb, store, dir
 }
 

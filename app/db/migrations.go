@@ -46,6 +46,7 @@ var migrations = []versionedMigration{
 	{25, "add body-content search over extracted scan bodies", migrateV25BodyIndex},
 	{26, "add SCIM provisioning tokens, groups and user identity indexes", migrateV26SCIM},
 	{27, "add users.locale for per-user UI language preference", nil},
+	{28, "add end-user self-service action tokens and release requests", nil},
 }
 
 // migrateV10EnterpriseSuite revokes pre-enterprise sessions. AutoMigrate runs
@@ -457,6 +458,8 @@ func (d *DB) Migrate() error {
 		&SCIMToken{},
 		&SCIMGroup{},
 		&SCIMGroupMember{},
+		&UserActionToken{},
+		&ReleaseRequest{},
 	}
 	for _, m := range models {
 		if err := d.AutoMigrate(m); err != nil {

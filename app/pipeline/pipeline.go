@@ -92,7 +92,7 @@ type Scanner interface {
 
 // Notifier sends push notifications.
 type Notifier interface {
-	Send(ctx context.Context, email *Email, vd VerdictDecision)
+	Send(ctx context.Context, scan *db.Scan, email *Email, vd VerdictDecision)
 	NotifyEngineDown(component string)
 }
 
@@ -189,6 +189,9 @@ func (p *Pipeline) ProcessMessageBackfill(ctx context.Context, message connector
 }
 
 func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessage, source string) {
+	// One immutable snapshot per message: every policy read below sees the
+	// same generation even if a reload lands mid-flight.
+	hot := p.cfg.Hot()
 	ref := message.Ref
 	raw := message.Raw
 	accountName := ref.AccountName
@@ -383,7 +386,7 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 		if wl.BypassScan && senderAuthAligned(email) {
 			vd := decided("pass", "CLEAN", "whitelisted (bypass): "+wl.Entry, 1.0, nil)
 			emlPath, _ := p.store.WriteKey(accountName, email.MessageID, ref.DedupKey(), raw)
-			if !p.cfg.EMLCleanRetain && emlPath != "" {
+			if !hot.EMLCleanRetain && emlPath != "" {
 				p.store.Delete(emlPath) //nolint:errcheck
 				emlPath = ""
 			}
@@ -441,7 +444,7 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 
 	// Thread relationship signals are derived before the fan-out so every
 	// scanner reads them without writing to the shared Email.
-	applyThreadContext(p.gdb, email, p.cfg.BECEnabled && p.cfg.BECThreadLookup)
+	applyThreadContext(p.gdb, email, hot.BECEnabled && hot.BECThreadLookup)
 
 	// Fan-out: run all scanners concurrently, each under its own stage timeout.
 	// The stage ctx is derived from the parent so shutdown cancels all scanners.
@@ -489,8 +492,8 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 	}
 
 	thresholds := Thresholds{
-		SpamScore:   p.cfg.GetSpamScore(),
-		RejectScore: p.cfg.GetRejectScore(),
+		SpamScore:   hot.SpamScore,
+		RejectScore: hot.RejectScore,
 	}
 	vd := Decide(thresholds, email, results)
 	findings := make([]enterprisePolicy.Finding, 0, len(results))
@@ -538,7 +541,7 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 	}
 
 	// EML clean-retain: delete EML for CLEAN mail if not configured to keep it
-	if !p.cfg.EMLCleanRetain && vd.Verdict == db.VerdictClean && emlPath != "" {
+	if !hot.EMLCleanRetain && vd.Verdict == db.VerdictClean && emlPath != "" {
 		if err := p.store.Delete(emlPath); err == nil {
 			emlPath = ""
 		}
@@ -614,10 +617,10 @@ func (p *Pipeline) process(ctx context.Context, message connectors.InboundMessag
 				if vd.Verdict != db.VerdictClean {
 					backfillVD := vd
 					backfillVD.Reason = "[Historical scan] " + vd.Reason
-					p.notifier.Send(ctx, email, backfillVD)
+					p.notifier.Send(ctx, scanRecord, email, backfillVD)
 				}
 			} else if vd.Decision != "pass" {
-				p.notifier.Send(ctx, email, vd)
+				p.notifier.Send(ctx, scanRecord, email, vd)
 			}
 		}
 	}
@@ -1327,7 +1330,8 @@ func RunScan(ctx context.Context, sc []Scanner, cfg *config.Config, raw []byte) 
 	for r := range resultCh {
 		results = append(results, r)
 	}
-	th := Thresholds{SpamScore: cfg.GetSpamScore(), RejectScore: cfg.GetRejectScore()}
+	hot := cfg.Hot()
+	th := Thresholds{SpamScore: hot.SpamScore, RejectScore: hot.RejectScore}
 	return Decide(th, email, results), results, time.Since(start), nil
 }
 

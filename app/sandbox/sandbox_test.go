@@ -162,7 +162,7 @@ type recordingNotifier struct {
 	verdicts []pipeline.VerdictDecision
 }
 
-func (n *recordingNotifier) Send(_ context.Context, email *pipeline.Email, vd pipeline.VerdictDecision) {
+func (n *recordingNotifier) Send(_ context.Context, _ *db.Scan, email *pipeline.Email, vd pipeline.VerdictDecision) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.emails = append(n.emails, email)

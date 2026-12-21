@@ -60,7 +60,7 @@ func TestPurgeBodyIndexFollowsEMLRetention(t *testing.T) {
 	oldQuarantined := mk(db.StatusQuarantined, 120*24*time.Hour)
 	freshQuarantined := mk(db.StatusQuarantined, 60*24*time.Hour)
 
-	cfg := &config.Config{RetentionDays: 30, EMLQuarantineRetentionDays: 90}
+	cfg := hotConfig(config.Hot{RetentionDays: 30, EMLQuarantineRetentionDays: 90})
 	purgeBodyIndex(cfg, gdb, slog.New(slog.NewTextHandler(io.Discard, nil)))
 
 	exists := func(scanID uint) bool {
@@ -82,4 +82,22 @@ func TestPurgeBodyIndexFollowsEMLRetention(t *testing.T) {
 			t.Errorf("%s body exists = %v, want %v", tc.name, got, tc.exists)
 		}
 	}
+}
+
+// hotConfig returns a Config carrying the given hot snapshot. Restart-only
+// fields can be adjusted through mutate.
+func hotConfig(h config.Hot, mutate ...func(*config.Config)) *config.Config {
+	cfg := &config.Config{}
+	cfg.Publish(&h)
+	for _, m := range mutate {
+		m(cfg)
+	}
+	return cfg
+}
+
+// setHot replaces the snapshot with a mutated clone.
+func setHot(cfg *config.Config, mutate func(*config.Hot)) {
+	h := cfg.Hot().Clone()
+	mutate(h)
+	cfg.Publish(h)
 }

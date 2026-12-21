@@ -1,0 +1,113 @@
+{{define "release_requests.html"}}<!DOCTYPE html>
+<html lang="{{.Lang}}" dir="{{.Dir}}">
+<head>{{template "head" .}}</head>
+<body class="bg-gray-100 text-gray-900 min-h-screen dark:bg-gray-900 dark:text-gray-100" x-data="releaseRequestsPage">
+{{template "nav" .}}
+<main class="max-w-7xl mx-auto px-4 py-6">
+
+  <div class="flex items-center justify-between mb-5">
+    <h1 class="text-xl font-semibold text-gray-900 dark:text-gray-100">
+      {{t "selfservice.title"}}
+      <span class="text-gray-400 font-normal text-base">({{.Total}})</span>
+    </h1>
+    <a href="/api/release-requests" class="text-sm bg-gray-100 hover:bg-gray-200 dark:bg-gray-700 dark:hover:bg-gray-600 text-gray-700 dark:text-gray-300 px-3 py-2 rounded-lg transition-colors">{{t "selfservice.jsonApi"}}</a>
+  </div>
+
+  <p class="text-sm text-gray-500 dark:text-gray-400 mb-5">{{t "selfservice.subtitle"}}</p>
+
+  <form method="GET" class="flex flex-wrap gap-2 mb-4 items-end">
+    <select name="status" class="text-sm border border-gray-200 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 dark:border-gray-600">
+      <option value="" {{if eq (index .Filters "status") ""}}selected{{end}}>{{t "selfservice.allStatuses"}}</option>
+      {{range .StatusOptions}}<option value="{{.}}" {{if eq (index $.Filters "status") .}}selected{{end}}>{{.}}</option>{{end}}
+    </select>
+    <button type="submit" class="text-sm bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg transition-colors">{{t "common.filter"}}</button>
+    <a href="/release-requests" class="text-sm text-gray-500 hover:text-gray-700 dark:hover:text-gray-300 px-3 py-2">{{t "common.clear"}}</a>
+  </form>
+
+  <div class="bg-white dark:bg-gray-800 rounded-xl shadow-sm overflow-hidden">
+    <div class="overflow-x-auto">
+      <table class="min-w-full text-sm">
+        <thead class="bg-gray-50 dark:bg-gray-700 text-xs text-gray-500 dark:text-gray-400 uppercase tracking-wide">
+          <tr>
+            <th class="px-4 py-3 text-left">{{t "selfservice.thRequested"}}</th>
+            <th class="px-4 py-3 text-left">{{t "selfservice.thRecipient"}}</th>
+            <th class="px-4 py-3 text-left">{{t "selfservice.thMessage"}}</th>
+            <th class="px-4 py-3 text-left">{{t "selfservice.thVerdict"}}</th>
+            <th class="px-4 py-3 text-left">{{t "selfservice.thStatus"}}</th>
+            <th class="px-4 py-3 text-right">{{t "selfservice.thActions"}}</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-gray-50 dark:divide-gray-700">
+          {{range .Requests}}
+          <tr class="hover:bg-gray-50 dark:hover:bg-gray-700">
+            <td class="px-4 py-3 text-xs text-gray-500 dark:text-gray-400 whitespace-nowrap">{{.CreatedAt.Format "Jan 02 15:04"}}</td>
+            <td class="px-4 py-3 text-xs font-mono text-gray-600 dark:text-gray-300 break-all">{{if .RequestedBy}}{{.RequestedBy}}{{else}}<span class="text-gray-400">—</span>{{end}}</td>
+            <td class="px-4 py-3 max-w-sm">
+              <div class="truncate text-gray-700 dark:text-gray-300">{{if .ScanSubject}}{{.ScanSubject}}{{else}}<span class="text-gray-400">#{{.ScanID}}</span>{{end}}</div>
+              <div class="truncate text-xs text-gray-400">{{.ScanFrom}}</div>
+            </td>
+            <td class="px-4 py-3 text-xs">
+              <span class="inline-flex items-center px-2 py-0.5 rounded font-medium
+                {{if eq .ScanVerdict "MALWARE"}}bg-red-100 text-red-700
+                {{else if eq .ScanVerdict "PHISH"}}bg-orange-100 text-orange-700
+                {{else if eq .ScanVerdict "SPAM"}}bg-yellow-100 text-yellow-700
+                {{else if eq .ScanVerdict "SUSPICIOUS"}}bg-amber-100 text-amber-700
+                {{else}}bg-gray-100 text-gray-600{{end}}">{{if .ScanVerdict}}{{.ScanVerdict}}{{else}}—{{end}}</span>
+              <div class="mt-1 text-gray-400">{{.ScanStatus}}</div>
+            </td>
+            <td class="px-4 py-3 text-xs">
+              <span class="inline-flex items-center px-2 py-0.5 rounded font-medium
+                {{if eq .Status "pending"}}bg-blue-100 text-blue-800
+                {{else if eq .Status "approved"}}bg-green-100 text-green-800
+                {{else}}bg-gray-100 text-gray-600{{end}}">{{.Status}}</span>
+              {{if .DecidedBy}}<div class="mt-1 text-gray-400">{{.DecidedBy}}</div>{{end}}
+            </td>
+            <td class="px-4 py-3 text-right whitespace-nowrap">
+              {{if eq .Status "pending"}}
+              <button type="button" @click="decide({{.ID}}, 'approve')" :disabled="busy === {{.ID}}"
+                class="text-xs bg-green-600 hover:bg-green-700 disabled:opacity-50 text-white px-2 py-1 rounded transition-colors">{{t "selfservice.approve"}}</button>
+              <button type="button" @click="decide({{.ID}}, 'deny')" :disabled="busy === {{.ID}}"
+                class="text-xs bg-gray-500 hover:bg-gray-600 disabled:opacity-50 text-white px-2 py-1 rounded transition-colors">{{t "selfservice.deny"}}</button>
+              {{else}}
+              <span class="text-xs text-gray-400">{{t "selfservice.decided"}}</span>
+              {{end}}
+            </td>
+          </tr>
+          {{else}}
+          <tr><td colspan="6" class="px-4 py-8 text-center text-gray-400">{{t "selfservice.none"}}</td></tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{if gt .Pages 1}}
+    <div class="flex items-center justify-between px-4 py-3 border-t border-gray-100 dark:border-gray-700 text-sm">
+      <span class="text-gray-500 dark:text-gray-400">{{t "common.page" .Page .Pages}}</span>
+      <div class="flex gap-2">
+        {{if .PrevURL}}<a href="{{.PrevURL}}" class="px-3 py-1 rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-700">{{t "common.prev"}}</a>{{end}}
+        {{if .NextURL}}<a href="{{.NextURL}}" class="px-3 py-1 rounded border border-gray-300 dark:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-700">{{t "common.next"}}</a>{{end}}
+      </div>
+    </div>
+    {{end}}
+  </div>
+</main>
+{{template "scripts" .}}
+<script nonce="{{.Nonce}}">
+document.addEventListener('alpine:init', () => {
+  Alpine.data('releaseRequestsPage', () => ({
+    busy: 0,
+    async decide(id, action) {
+      if (this.busy) return;
+      this.busy = id;
+      try {
+        await apiPost('/api/release-requests/' + id + '/' + action);
+        location.reload();
+      } catch (e) {
+        alert(t('selfservice.actionFailed') + ' ' + e.message);
+        this.busy = 0;
+      }
+    },
+  }))
+})
+</script>
+</body>
+</html>{{end}}

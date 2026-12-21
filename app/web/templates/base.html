@@ -35,6 +35,7 @@ window.t = function (key) {
   <a href="/campaigns" class="text-sm hover:text-white {{if eq .Nav "campaigns"}}text-white font-semibold{{else}}text-gray-400{{end}}">{{t "nav.campaigns"}}</a>
   {{if .CanAudit}}<a href="/cases" class="text-sm hover:text-white {{if eq .Nav "cases"}}text-white font-semibold{{else}}text-gray-400{{end}}">{{t "nav.cases"}}</a>{{end}}
   {{if .CanAudit}}<a href="/reports" class="text-sm hover:text-white {{if eq .Nav "reports"}}text-white font-semibold{{else}}text-gray-400{{end}}">{{t "nav.reports"}}</a>{{end}}
+  {{if .CanAction}}<a href="/release-requests" class="text-sm hover:text-white {{if eq .Nav "release-requests"}}text-white font-semibold{{else}}text-gray-400{{end}}">{{t "selfservice.nav"}}</a>{{end}}
   <a href="/mail" class="text-sm hover:text-white {{if eq .Nav "mail"}}text-white font-semibold{{else}}text-gray-400{{end}}">{{t "nav.mail"}}</a>
   <a href="/backfill" class="text-sm hover:text-white {{if eq .Nav "backfill"}}text-white font-semibold{{else}}text-gray-400{{end}}">{{t "nav.backfill"}}</a>
   <a href="/stats" class="text-sm hover:text-white {{if eq .Nav "stats"}}text-white font-semibold{{else}}text-gray-400{{end}}">{{t "nav.stats"}}</a>

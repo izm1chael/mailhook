@@ -17,10 +17,10 @@ func TestLoad_MISPFeedConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if cfg.MISPFeeds != spec {
-		t.Errorf("MISPFeeds = %q, want %q", cfg.MISPFeeds, spec)
+	if cfg.Hot().MISPFeeds != spec {
+		t.Errorf("MISPFeeds = %q, want %q", cfg.Hot().MISPFeeds, spec)
 	}
-	if cfg.MISPAPIKey != "misp-secret" {
-		t.Errorf("MISPAPIKey = %q, want misp-secret", cfg.MISPAPIKey)
+	if cfg.Hot().MISPAPIKey != "misp-secret" {
+		t.Errorf("MISPAPIKey = %q, want misp-secret", cfg.Hot().MISPAPIKey)
 	}
 }

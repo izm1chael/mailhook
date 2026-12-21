@@ -57,7 +57,7 @@ func TestAllowlistMatchingIsOrganizationScoped(t *testing.T) {
 // organizations: the blocklisted one is quarantined, the other is not, and each
 // organization gets its own daily stat row.
 func TestPipelineDailyStatIsOrganizationScoped(t *testing.T) {
-	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0})
 	actions := &originTestActions{quarantineUID: 101}
 	p, gdb, _ := newOriginTestPipeline(t, cfg, actions)
 	if err := gdb.Create(&db.Blocklist{

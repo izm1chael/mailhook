@@ -18,6 +18,8 @@ const (
 	ReportSourceAPI          = "api"
 	ReportSourceAddin        = "addin"
 	ReportSourceAbuseMailbox = "abuse_mailbox"
+	// ReportSourceEndUser is a report confirmed through a self-service link.
+	ReportSourceEndUser = "end_user"
 )
 
 // Report lifecycle. A report is claimed by a CAS on Status before any provider
@@ -55,7 +57,7 @@ var (
 
 // ReportSources lists every accepted report source.
 func ReportSources() []string {
-	return []string{ReportSourceAPI, ReportSourceAddin, ReportSourceAbuseMailbox}
+	return []string{ReportSourceAPI, ReportSourceAddin, ReportSourceAbuseMailbox, ReportSourceEndUser}
 }
 
 // ReportStatuses lists every accepted report status.
@@ -66,7 +68,7 @@ func ReportStatuses() []string {
 // ValidReportSource reports whether s is a known source.
 func ValidReportSource(s string) bool {
 	switch s {
-	case ReportSourceAPI, ReportSourceAddin, ReportSourceAbuseMailbox:
+	case ReportSourceAPI, ReportSourceAddin, ReportSourceAbuseMailbox, ReportSourceEndUser:
 		return true
 	default:
 		return false

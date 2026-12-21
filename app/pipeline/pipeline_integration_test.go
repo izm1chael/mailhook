@@ -262,11 +262,7 @@ func TestPipelineFullScanEICAR(t *testing.T) {
 	ipRep := scanners.NewIPReputation("", gdb, log)
 	vt := scanners.NewVirusTotal("", gdb, log, 24*time.Hour, 4*time.Hour)
 
-	cfg := &config.Config{
-		SpamScore:   5.0,
-		RejectScore: 15.0,
-		DataDir:     dir,
-	}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0}, func(c *config.Config) { c.DataDir = dir })
 
 	hub := web.NewSSEHub()
 	notifier := notify.New(cfg, log)
@@ -345,7 +341,7 @@ func TestPipelineCleanEmail(t *testing.T) {
 
 	clamdAddr := startMockClamd(t)
 
-	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, DataDir: dir, TrustedAuthservID: "mx.example.com"}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0}, func(c *config.Config) { c.DataDir = dir; c.TrustedAuthservID = "mx.example.com" })
 	hub := web.NewSSEHub()
 	notifier := notify.New(cfg, log)
 	if err := web.InitTemplates(); err != nil {
@@ -419,7 +415,7 @@ func TestPipelineRescanUpsert(t *testing.T) {
 	t.Cleanup(rspamdSrv.Close)
 	clamdAddr := startMockClamd(t)
 
-	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, DataDir: dir, TrustedAuthservID: "mx.example.com"}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0}, func(c *config.Config) { c.DataDir = dir; c.TrustedAuthservID = "mx.example.com" })
 	hub := web.NewSSEHub()
 	notifier := notify.New(cfg, log)
 	if err := web.InitTemplates(); err != nil {
@@ -586,7 +582,7 @@ func TestPipelineScannerResultsPersisted(t *testing.T) {
 	maliciousDomain := "urlhit.example"
 	feed := &seedFeed{domains: []string{maliciousDomain}}
 
-	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, DataDir: dir}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0}, func(c *config.Config) { c.DataDir = dir })
 	hub := web.NewSSEHub()
 	notifier := notify.New(cfg, log)
 	if err := web.InitTemplates(); err != nil {
@@ -668,7 +664,7 @@ func TestPipelineThreatFoxURLHit(t *testing.T) {
 	feed := &seedFeed{domains: []string{tfDomain}, feedName: "threatfox"}
 	urlCheck := scanners.NewURLCheck(feed, log)
 
-	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, DataDir: dir}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0}, func(c *config.Config) { c.DataDir = dir })
 	hub := web.NewSSEHub()
 	notifier := notify.New(cfg, log)
 	if err := web.InitTemplates(); err != nil {
@@ -768,7 +764,7 @@ func TestPipelineMalwareBazaarHashHit(t *testing.T) {
 	t.Cleanup(rspamdSrv.Close)
 	clamdAddr := startMockClamd(t)
 
-	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, DataDir: dir}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0}, func(c *config.Config) { c.DataDir = dir })
 	hub := web.NewSSEHub()
 	notifier := notify.New(cfg, log)
 	if err := web.InitTemplates(); err != nil {
@@ -917,16 +913,14 @@ func newFixturePipeline(t *testing.T) (p *pipeline.Pipeline, gdb *db.DB) {
 	t.Cleanup(rspamdSrv.Close)
 	clamdAddr := startMockClamd(t)
 
-	cfg := &config.Config{
-		SpamScore:            5.0,
-		RejectScore:          15.0,
-		DataDir:              dir,
-		HTMLSmugglingEnabled: true,
-		HiddenTextEnabled:    true,
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0}, func(c *config.Config) {
+		c.DataDir = dir
+		c.HTMLSmugglingEnabled = true
+		c.HiddenTextEnabled = true
 		// The fixtures carry Authentication-Results from mx.mailhook.test;
 		// without this the headers are (correctly) untrusted.
-		TrustedAuthservID: "mx.mailhook.test",
-	}
+		c.TrustedAuthservID = "mx.mailhook.test"
+	})
 
 	yaraScanner, err := scanners.NewYARA(t.TempDir(), log)
 	if err != nil {
@@ -1094,7 +1088,7 @@ func TestPipelineProcessPanicRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("storage.New: %v", err)
 	}
-	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, DataDir: dir}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0}, func(c *config.Config) { c.DataDir = dir })
 
 	// Include the panicScanner; all other scanners are absent.
 	allScanners := []pipeline.Scanner{panicScanner{}}
@@ -1122,7 +1116,7 @@ func TestPipelineProcessPanicRecovery(t *testing.T) {
 // TestRunScanScannerPanicRecovered verifies the side-effect-free bench path
 // recovers a scanner panic like Process does, instead of crashing the caller.
 func TestRunScanScannerPanicRecovered(t *testing.T) {
-	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, ScanTimeout: time.Second}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0}, func(c *config.Config) { c.ScanTimeout = time.Second })
 	raw := []byte("From: a@example.com\r\nTo: b@example.com\r\nSubject: panic\r\n\r\nhello\r\n")
 
 	_, results, _, err := pipeline.RunScan(context.Background(), []pipeline.Scanner{panicScanner{}}, cfg, raw)
@@ -1153,7 +1147,7 @@ func TestPipelineProcessEmptyBody(t *testing.T) {
 	if err != nil {
 		t.Fatalf("storage.New: %v", err)
 	}
-	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, DataDir: dir}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0}, func(c *config.Config) { c.DataDir = dir })
 	p := pipeline.New(nil, store, gdb, &stubActions{}, web.NewSSEHub(), notify.New(cfg, log), cfg, log, nil)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1181,4 +1175,22 @@ func startMockRspamdWithSymbols(t *testing.T) *httptest.Server {
 		}
 		http.NotFound(w, r)
 	}))
+}
+
+// hotConfig returns a Config carrying the given hot snapshot. Restart-only
+// fields can be adjusted through mutate.
+func hotConfig(h config.Hot, mutate ...func(*config.Config)) *config.Config {
+	cfg := &config.Config{}
+	cfg.Publish(&h)
+	for _, m := range mutate {
+		m(cfg)
+	}
+	return cfg
+}
+
+// setHot replaces the snapshot with a mutated clone.
+func setHot(cfg *config.Config, mutate func(*config.Hot)) {
+	h := cfg.Hot().Clone()
+	mutate(h)
+	cfg.Publish(h)
 }

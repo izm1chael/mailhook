@@ -698,13 +698,39 @@
   <div class="bg-white rounded-xl shadow-sm p-5">
     <h2 class="font-semibold text-gray-800 mb-1">{{t "settings.maintenance"}}</h2>
     <p class="text-sm text-gray-500 mb-4">{{t "settings.maintenanceHelp"}}</p>
-    <div x-data="maintenancePanel" class="flex items-center gap-3">
-      <button @click="refresh" :disabled="loading"
-        class="px-4 py-2 border border-gray-300 text-gray-700 text-sm rounded-lg hover:bg-gray-50 disabled:opacity-50">
-        <span x-text="refreshLabel"></span>
-      </button>
-      <span x-show="flash" x-text="flash" class="text-sm text-green-600" x-cloak></span>
-      <span x-show="err" x-text="err" class="text-sm text-red-600" x-cloak></span>
+    <div x-data="maintenancePanel" data-generation="{{.ConfigGeneration}}" class="space-y-3">
+      <div class="flex items-center gap-3">
+        <button @click="refresh" :disabled="loading"
+          class="px-4 py-2 border border-gray-300 text-gray-700 text-sm rounded-lg hover:bg-gray-50 disabled:opacity-50">
+          <span x-text="refreshLabel"></span>
+        </button>
+        <span x-show="flash" x-text="flash" class="text-sm text-green-600" x-cloak></span>
+        <span x-show="err" x-text="err" class="text-sm text-red-600" x-cloak></span>
+      </div>
+      <div class="flex flex-wrap items-center gap-3">
+        <button @click="reload" :disabled="reloading"
+          class="px-4 py-2 bg-gray-900 text-white text-sm rounded-lg hover:bg-gray-700 disabled:opacity-50">
+          <span x-text="reloadLabel"></span>
+        </button>
+        <span class="text-xs text-gray-500" x-text="statusText"></span>
+      </div>
+      <div x-show="restartRequired.length > 0" x-cloak
+        class="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-800">
+        <p class="font-medium">{{t "settings.reload.restartRequired"}}</p>
+        <ul class="list-disc ml-5 mt-1">
+          <template x-for="key in restartRequired" :key="key"><li x-text="key"></li></template>
+        </ul>
+      </div>
+      <div class="pt-3 border-t border-gray-200 dark:border-gray-700 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <p class="text-sm font-medium text-gray-800 dark:text-gray-200">{{t "backup.title"}}</p>
+          <p class="text-xs text-gray-500 dark:text-gray-400">{{t "backup.help"}}</p>
+        </div>
+        <a href="/backups"
+          class="px-3 py-1.5 border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-200 text-sm rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700">
+          {{t "backup.manage"}}
+        </a>
+      </div>
     </div>
   </div>
 
@@ -1211,7 +1237,39 @@ Alpine.data('scimTokens', () => ({
 
 Alpine.data('maintenancePanel', () => ({
   loading: false, flash: '', err: '',
+  reloading: false, generation: 0, applied: [], restartRequired: [],
+  init() {
+    this.generation = Number(this.$el.dataset.generation) || 0;
+    this.loadStatus();
+  },
   get refreshLabel() { return this.loading ? t('js.triggering') : t('settings.refreshFeeds'); },
+  get reloadLabel() { return this.reloading ? t('js.reloading') : t('settings.reload.button'); },
+  get statusText() { return t('settings.reload.generation', String(this.generation)); },
+  async loadStatus() {
+    try {
+      const r = await fetch('/api/settings/config-status', {headers: {'Accept':'application/json'}});
+      if (!r.ok) return;
+      const d = await r.json();
+      this.generation = d.generation || 0;
+      this.applied = d.applied || [];
+      this.restartRequired = d.restart_required || [];
+    } catch (_) { /* status is advisory */ }
+  },
+  async reload() {
+    this.reloading = true; this.flash = ''; this.err = '';
+    try {
+      const r = await fetch('/api/settings/reload', {
+        method: 'POST', headers: {'X-CSRF-Token':csrf()}
+      });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(d.error || t('js.reloadFailed'));
+      this.generation = d.generation || this.generation;
+      this.applied = d.applied || [];
+      this.restartRequired = d.restart_required || [];
+      this.flash = t('settings.reload.applied', String(this.applied.length));
+      setTimeout(() => this.flash = '', 3000);
+    } catch(e) { this.err = e.message; } finally { this.reloading = false; }
+  },
   async refresh() {
     this.loading = true; this.flash = ''; this.err = '';
     try {

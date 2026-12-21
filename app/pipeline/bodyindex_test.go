@@ -39,7 +39,7 @@ func newBodyTestEnv(t *testing.T) (*db.DB, *storage.Store, *config.Config) {
 	if err != nil {
 		t.Fatalf("storage: %v", err)
 	}
-	cfg := &config.Config{BodyIndexEnabled: true, BodyIndexMaxBytes: config.DefaultBodyIndexMaxBytes}
+	cfg := hotConfig(config.Hot{BodyIndexEnabled: true, BodyIndexMaxBytes: config.DefaultBodyIndexMaxBytes})
 	return gdb, store, cfg
 }
 
@@ -141,7 +141,7 @@ func TestIndexScanBodyHookEnabledAndDisabled(t *testing.T) {
 	}
 
 	// Disabled config: no row for a new scan.
-	cfg.BodyIndexEnabled = false
+	setHot(cfg, func(h *config.Hot) { h.BodyIndexEnabled = false })
 	other := seedScanRow(t, gdb, "emls/y.eml", 10)
 	p.indexScanBody(other, email, log)
 	var n int64
@@ -151,7 +151,7 @@ func TestIndexScanBodyHookEnabledAndDisabled(t *testing.T) {
 	}
 
 	// No retained EML: no row (the body index follows the EML lifetime).
-	cfg.BodyIndexEnabled = true
+	setHot(cfg, func(h *config.Hot) { h.BodyIndexEnabled = true })
 	noEML := seedScanRow(t, gdb, "", 10)
 	p.indexScanBody(noEML, email, log)
 	gdb.Model(&db.ScanBody{}).Where("scan_id = ?", noEML.ID).Count(&n)
@@ -270,4 +270,21 @@ func TestBodyIndexerAdvisoryLock(t *testing.T) {
 	if _, err := indexer.Start(context.Background()); !errors.Is(err, ErrBodyIndexLocked) {
 		t.Errorf("start error = %v, want %v", err, ErrBodyIndexLocked)
 	}
+}
+
+// hotConfig returns a Config carrying the given hot snapshot.
+func hotConfig(h config.Hot, mutate ...func(*config.Config)) *config.Config {
+	cfg := &config.Config{}
+	cfg.Publish(&h)
+	for _, m := range mutate {
+		m(cfg)
+	}
+	return cfg
+}
+
+// setHot replaces the snapshot with a mutated clone.
+func setHot(cfg *config.Config, mutate func(*config.Hot)) {
+	h := cfg.Hot().Clone()
+	mutate(h)
+	cfg.Publish(h)
 }

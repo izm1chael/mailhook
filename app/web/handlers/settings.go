@@ -75,6 +75,13 @@ type SessionInvalidator interface {
 	DeleteAll()
 }
 
+// ConfigReloader reloads the runtime configuration from the environment,
+// YAML file and persisted settings. It is implemented by *config.Reloader.
+type ConfigReloader interface {
+	Reload(reason string) (*config.ReloadResult, error)
+	Status() config.ReloadStatus
+}
+
 // SettingsHandler serves the settings page and settings mutation API.
 type SettingsHandler struct {
 	gdb        *db.DB
@@ -93,6 +100,7 @@ type SettingsHandler struct {
 	registry   *AccountRegistry
 	sessions   SessionInvalidator
 	middleware *auth.Middleware
+	reloader   ConfigReloader
 	log        *slog.Logger
 }
 
@@ -128,6 +136,20 @@ func NewSettingsHandler(
 	}
 }
 
+// SetReloader wires the configuration reloader. Without one, settings
+// mutations still persist to the database but do not take effect until the
+// next process start (used by unit tests that only exercise persistence).
+func (h *SettingsHandler) SetReloader(r ConfigReloader) { h.reloader = r }
+
+// reload applies persisted settings through the single reload path. It
+// returns nil when no reloader is wired.
+func (h *SettingsHandler) reload(reason string) (*config.ReloadResult, error) {
+	if h.reloader == nil {
+		return nil, nil
+	}
+	return h.reloader.Reload(reason)
+}
+
 type scannerState struct {
 	Name    string
 	Enabled bool
@@ -154,25 +176,62 @@ func (h *SettingsHandler) GetSettings(w http.ResponseWriter, r *http.Request) {
 			localePref = user.Locale
 		}
 	}
+	hot := h.cfg.Hot()
 	web.Render(w, r, "settings.html", map[string]interface{}{
 		"CSRFToken":           csrfToken,
-		"SpamScore":           h.cfg.SpamScore,
-		"RejectScore":         h.cfg.RejectScore,
-		"NtfyURL":             h.cfg.NtfyURL,
-		"NtfyTopic":           h.cfg.NtfyTopic,
-		"VTConfigured":        h.cfg.VTAPIKey != "",
-		"IPRepConfigured":     h.cfg.AbuseIPDBKey != "",
-		"PhishTankConfigured": h.cfg.PhishTankKey != "",
-		"RspamdURL":           h.cfg.RspamdURL,
-		"ClamAVAddr":          h.cfg.ClamAVAddr,
-		"YARARulesDir":        h.cfg.YARARulesDir,
+		"SpamScore":           hot.SpamScore,
+		"RejectScore":         hot.RejectScore,
+		"NtfyURL":             hot.NtfyURL,
+		"NtfyTopic":           hot.NtfyTopic,
+		"VTConfigured":        hot.VTAPIKey != "",
+		"IPRepConfigured":     hot.AbuseIPDBKey != "",
+		"PhishTankConfigured": hot.PhishTankKey != "",
+		"RspamdURL":           hot.RspamdURL,
+		"ClamAVAddr":          hot.ClamAVAddr,
+		"YARARulesDir":        hot.YARARulesDir,
 		"DataDir":             h.cfg.DataDir,
+		"ConfigGeneration":    h.cfg.Generation(),
+		"ConfigStatus":        h.configStatus(),
 		"Nav":                 "settings",
 		"Scanners":            scannerStates,
 		"AssignableRoles":     assignableRoles,
 		"DefaultTokenRole":    defaultTokenRole,
 		"LocalePref":          localePref,
 	})
+}
+
+// configStatus merges the reloader's last outcome with the live generation.
+func (h *SettingsHandler) configStatus() config.ReloadStatus {
+	status := config.ReloadStatus{}
+	if h.reloader != nil {
+		status = h.reloader.Status()
+	}
+	status.Generation = h.cfg.Generation()
+	return status
+}
+
+// ReloadConfig handles POST /api/settings/reload (admin + CSRF). It re-reads
+// the environment, YAML file and persisted settings and applies every hot
+// value; restart-only changes are reported, never applied.
+func (h *SettingsHandler) ReloadConfig(w http.ResponseWriter, r *http.Request) {
+	if h.reloader == nil {
+		respondJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "configuration reload is unavailable"})
+		return
+	}
+	result, err := h.reloader.Reload("settings")
+	if err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]interface{}{
+			"error":      err.Error(),
+			"generation": h.cfg.Generation(),
+		})
+		return
+	}
+	respondJSON(w, http.StatusOK, result)
+}
+
+// GetConfigStatus handles GET /api/settings/config-status (admin).
+func (h *SettingsHandler) GetConfigStatus(w http.ResponseWriter, r *http.Request) {
+	respondJSON(w, http.StatusOK, h.configStatus())
 }
 
 // UpdateLocale handles POST /api/settings/locale. It changes only the
@@ -213,8 +272,9 @@ func (h *SettingsHandler) UpdateLocale(w http.ResponseWriter, r *http.Request) {
 	respondJSON(w, http.StatusOK, map[string]string{"locale": locale})
 }
 
-// UpdateThresholds handles POST /api/settings/thresholds
-// Updates spam/reject score thresholds in memory for the current process lifetime.
+// UpdateThresholds handles POST /api/settings/thresholds. It persists the
+// verdict thresholds and applies them through the reload pipeline, so the
+// settings handlers never mutate the live config directly.
 func (h *SettingsHandler) UpdateThresholds(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		SpamScore   float64 `json:"spam_score"`
@@ -229,21 +289,29 @@ func (h *SettingsHandler) UpdateThresholds(w http.ResponseWriter, r *http.Reques
 		})
 		return
 	}
-	h.cfg.SetSpamScore(req.SpamScore)
-	h.cfg.SetRejectScore(req.RejectScore)
 
 	actor := actorFromRequest(r)
 	now := time.Now()
-	h.gdb.Write(func(tx *gorm.DB) error { //nolint:errcheck
-		tx.Save(&db.AppSetting{Key: "spam_score", Value: fmt.Sprintf("%.4f", req.SpamScore), UpdatedAt: now, UpdatedBy: actor})
-		tx.Save(&db.AppSetting{Key: "reject_score", Value: fmt.Sprintf("%.4f", req.RejectScore), UpdatedAt: now, UpdatedBy: actor})
-		return nil
-	})
+	if err := h.gdb.Write(func(tx *gorm.DB) error {
+		if err := tx.Save(&db.AppSetting{Key: "spam_score", Value: fmt.Sprintf("%.4f", req.SpamScore), UpdatedAt: now, UpdatedBy: actor}).Error; err != nil {
+			return err
+		}
+		return tx.Save(&db.AppSetting{Key: "reject_score", Value: fmt.Sprintf("%.4f", req.RejectScore), UpdatedAt: now, UpdatedBy: actor}).Error
+	}); err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "db write failed"})
+		return
+	}
+	if _, err := h.reload("settings"); err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 
 	h.log.Info("thresholds updated", "spam", req.SpamScore, "reject", req.RejectScore, "by", actor)
+	hot := h.cfg.Hot()
 	respondJSON(w, http.StatusOK, map[string]interface{}{
-		"spam_score":   h.cfg.GetSpamScore(),
-		"reject_score": h.cfg.GetRejectScore(),
+		"spam_score":   hot.SpamScore,
+		"reject_score": hot.RejectScore,
+		"generation":   h.cfg.Generation(),
 	})
 }
 
@@ -262,7 +330,8 @@ func encryptSetting(plaintext string) string {
 }
 
 // UpdateAPIKeys handles POST /api/settings/api-keys
-// Persists VirusTotal, AbuseIPDB, and PhishTank keys to DB and applies them immediately.
+// Persists VirusTotal, AbuseIPDB, and PhishTank keys to DB and applies them
+// through the reload pipeline.
 func (h *SettingsHandler) UpdateAPIKeys(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		VTAPIKey     string `json:"vt_api_key"`
@@ -286,28 +355,22 @@ func (h *SettingsHandler) UpdateAPIKeys(w http.ResponseWriter, r *http.Request) 
 		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "db write failed"})
 		return
 	}
-	h.cfg.VTAPIKey = req.VTAPIKey
-	h.cfg.AbuseIPDBKey = req.AbuseIPDBKey
-	h.cfg.PhishTankKey = req.PhishTankKey
-	if h.vt != nil {
-		h.vt.SetAPIKey(req.VTAPIKey)
-	}
-	if h.ipRep != nil {
-		h.ipRep.SetAPIKey(req.AbuseIPDBKey)
-	}
-	if h.phishTank != nil {
-		h.phishTank.SetPhishTankKey(req.PhishTankKey)
+	if _, err := h.reload("settings"); err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
 	}
 	h.log.Info("api keys updated", "by", actor)
+	hot := h.cfg.Hot()
 	respondJSON(w, http.StatusOK, map[string]interface{}{
-		"vt_configured":        h.cfg.VTAPIKey != "",
-		"ipRep_configured":     h.cfg.AbuseIPDBKey != "",
-		"phishTank_configured": h.cfg.PhishTankKey != "",
+		"vt_configured":        hot.VTAPIKey != "",
+		"ipRep_configured":     hot.AbuseIPDBKey != "",
+		"phishTank_configured": hot.PhishTankKey != "",
+		"generation":           h.cfg.Generation(),
 	})
 }
 
 // UpdateNotifications handles POST /api/settings/notifications
-// Persists ntfy configuration to DB and applies it immediately (Notifier reads cfg).
+// Persists ntfy configuration to DB and applies it through the reload pipeline.
 func (h *SettingsHandler) UpdateNotifications(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		NtfyURL   string `json:"ntfy_url"`
@@ -331,21 +394,24 @@ func (h *SettingsHandler) UpdateNotifications(w http.ResponseWriter, r *http.Req
 		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "db write failed"})
 		return
 	}
-	h.cfg.NtfyURL = req.NtfyURL
-	h.cfg.NtfyTopic = req.NtfyTopic
-	h.cfg.NtfyToken = req.NtfyToken
+	if _, err := h.reload("settings"); err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	h.log.Info("notifications updated", "by", actor)
+	hot := h.cfg.Hot()
 	respondJSON(w, http.StatusOK, map[string]interface{}{
-		"ntfy_url":   h.cfg.NtfyURL,
-		"ntfy_topic": h.cfg.NtfyTopic,
-		"enabled":    h.cfg.NtfyURL != "",
+		"ntfy_url":   hot.NtfyURL,
+		"ntfy_topic": hot.NtfyTopic,
+		"enabled":    hot.NtfyURL != "",
+		"generation": h.cfg.Generation(),
 	})
 }
 
 // NotifyTest handles POST /api/settings/notify-test
 // Sends a test notification to confirm ntfy is reachable.
 func (h *SettingsHandler) NotifyTest(w http.ResponseWriter, r *http.Request) {
-	if h.notifier == nil || h.cfg.NtfyURL == "" {
+	if h.notifier == nil || h.cfg.Hot().NtfyURL == "" {
 		respondJSON(w, http.StatusBadRequest, map[string]string{"error": "notifications not configured"})
 		return
 	}
@@ -408,7 +474,8 @@ func (h *SettingsHandler) UpdateScanners(w http.ResponseWriter, r *http.Request)
 }
 
 // UpdateEndpoints handles POST /api/settings/endpoints
-// Updates rspamd URL, ClamAV address, and YARA rules directory at runtime.
+// Updates rspamd URL, ClamAV address, and YARA rules directory through the
+// reload pipeline so every reader sees one consistent snapshot.
 func (h *SettingsHandler) UpdateEndpoints(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		RspamdURL    string `json:"rspamd_url"`
@@ -432,31 +499,16 @@ func (h *SettingsHandler) UpdateEndpoints(w http.ResponseWriter, r *http.Request
 		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": "db write failed"})
 		return
 	}
-	if req.RspamdURL != "" {
-		h.cfg.RspamdURL = req.RspamdURL
-		if h.rspamd != nil {
-			h.rspamd.SetURL(req.RspamdURL)
-		}
-	}
-	if req.ClamAVAddr != "" {
-		h.cfg.ClamAVAddr = req.ClamAVAddr
-		if h.clamav != nil {
-			h.clamav.SetAddr(req.ClamAVAddr)
-		}
-	}
-	if req.YARARulesDir != "" {
-		h.cfg.YARARulesDir = req.YARARulesDir
-		if h.yara != nil {
-			if err := h.yara.SetRulesDir(req.YARARulesDir); err != nil {
-				h.log.Warn("YARA reload after dir change failed", "err", err)
-			}
-		}
+	if _, err := h.reload("settings"); err != nil {
+		respondJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
 	}
 	h.log.Info("endpoints updated", "by", actor)
+	hot := h.cfg.Hot()
 	respondJSON(w, http.StatusOK, map[string]string{
-		"rspamd_url":     h.cfg.RspamdURL,
-		"clamav_addr":    h.cfg.ClamAVAddr,
-		"yara_rules_dir": h.cfg.YARARulesDir,
+		"rspamd_url":     hot.RspamdURL,
+		"clamav_addr":    hot.ClamAVAddr,
+		"yara_rules_dir": hot.YARARulesDir,
 	})
 }
 

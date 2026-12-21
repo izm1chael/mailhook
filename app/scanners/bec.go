@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"math"
 	"regexp"
 	"sort"
 	"strings"
@@ -19,8 +20,10 @@ import (
 // small, explainable weighted model (no external ML): concept phrase matching
 // feeds context rules, and each rule emits a structured signal token.
 type BEC struct {
-	enabled   atomic.Bool
-	threshold float64
+	enabled atomic.Bool
+	// threshold holds math.Float64bits so a hot reload can update it while
+	// scans read it.
+	threshold atomic.Uint64
 }
 
 // BECSignal is one structured indicator stored in ScanResult.Matches.
@@ -37,14 +40,16 @@ const (
 
 // NewBEC creates the scanner. A nil config enables it with default settings.
 func NewBEC(cfg *config.Config) *BEC {
-	s := &BEC{threshold: becDefaultThreshold}
+	s := &BEC{}
+	s.threshold.Store(math.Float64bits(becDefaultThreshold))
 	if cfg == nil {
 		s.enabled.Store(true)
 		return s
 	}
-	s.enabled.Store(cfg.BECEnabled)
-	if cfg.BECScoreThreshold > 0 {
-		s.threshold = cfg.BECScoreThreshold
+	hot := cfg.Hot()
+	s.enabled.Store(hot.BECEnabled)
+	if hot.BECScoreThreshold > 0 {
+		s.threshold.Store(math.Float64bits(hot.BECScoreThreshold))
 	}
 	return s
 }
@@ -52,6 +57,14 @@ func NewBEC(cfg *config.Config) *BEC {
 func (s *BEC) Name() string      { return "bec" }
 func (s *BEC) IsEnabled() bool   { return s.enabled.Load() }
 func (s *BEC) SetEnabled(v bool) { s.enabled.Store(v) }
+
+// SetThreshold updates the body/thread score at which the scanner reports
+// suspicious. It is safe to call while scans are running.
+func (s *BEC) SetThreshold(v float64) {
+	if v > 0 {
+		s.threshold.Store(math.Float64bits(v))
+	}
+}
 
 func (s *BEC) Scan(_ context.Context, email *pipeline.Email) pipeline.ScanResult {
 	if !s.enabled.Load() {
@@ -66,7 +79,7 @@ func (s *BEC) Scan(_ context.Context, email *pipeline.Email) pipeline.ScanResult
 	// One weak indicator stays clean. Two indicators surface the message once
 	// their combined weight clears a low floor, so pressure+authority prose in
 	// a newsletter (score 8) does not read like impersonation.
-	if float64(score) < s.threshold && !(len(signals) >= 2 && score >= 15) {
+	if float64(score) < math.Float64frombits(s.threshold.Load()) && !(len(signals) >= 2 && score >= 15) {
 		return pipeline.ScanResult{Scanner: s.Name(), Verdict: "clean", Detail: "low-confidence BEC indicators"}
 	}
 	matches, _ := json.Marshal(signals)

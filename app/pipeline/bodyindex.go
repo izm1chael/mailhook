@@ -100,7 +100,7 @@ func (b *BodyIndexer) maxContentBytes() int {
 	if b.cfg == nil {
 		return config.DefaultBodyIndexMaxBytes
 	}
-	return b.cfg.BodyIndexMaxBytes
+	return b.cfg.Hot().BodyIndexMaxBytes
 }
 
 // Start launches the backfill in the background. It returns the initial
@@ -373,7 +373,11 @@ func readBodies(r io.Reader) (text, html string, hadErr bool) {
 // its body text and upsert db.ScanBody. Best-effort by contract: a failure is
 // logged and never changes the verdict, provider action or message flow.
 func (p *Pipeline) indexScanBody(scan *db.Scan, email *Email, log *slog.Logger) {
-	if p == nil || p.gdb == nil || p.cfg == nil || !p.cfg.BodyIndexEnabled || scan == nil || scan.ID == 0 || email == nil {
+	if p == nil || p.gdb == nil || p.cfg == nil || scan == nil || scan.ID == 0 || email == nil {
+		return
+	}
+	hot := p.cfg.Hot()
+	if !hot.BodyIndexEnabled {
 		return
 	}
 	// The body index follows the EML lifetime: when the raw message was not
@@ -382,7 +386,7 @@ func (p *Pipeline) indexScanBody(scan *db.Scan, email *Email, log *slog.Logger) 
 	if scan.EMLPath == "" {
 		return
 	}
-	content, truncated, hasHTML := util.ExtractBodyText(email.TextBody, email.HTMLBody, p.cfg.BodyIndexMaxBytes)
+	content, truncated, hasHTML := util.ExtractBodyText(email.TextBody, email.HTMLBody, hot.BodyIndexMaxBytes)
 	body := &db.ScanBody{
 		ScanID:         scan.ID,
 		OrganizationID: scan.OrganizationID,

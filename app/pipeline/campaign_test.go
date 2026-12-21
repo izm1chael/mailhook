@@ -361,7 +361,7 @@ func (campaignHookScanner) Scan(context.Context, *Email) ScanResult {
 }
 
 func TestProcessClustersPersistedScan(t *testing.T) {
-	cfg := &config.Config{SpamScore: 5.0, RejectScore: 15.0, MaxEmailSizeMB: 1}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0}, func(c *config.Config) { c.MaxEmailSizeMB = 1 })
 	p, gdb, _ := newOriginTestPipeline(t, cfg, nil)
 	p.scanners = []Scanner{campaignHookScanner{}}
 

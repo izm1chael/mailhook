@@ -29,7 +29,7 @@ func TestLoad_AccountModesDefaultToImplicitTLSAndPassword(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	a := cfg.Accounts[0]
+	a := cfg.Hot().Accounts[0]
 	if got := a.EffectiveTLSMode(); got != TLSModeImplicit {
 		t.Errorf("EffectiveTLSMode = %q, want %q", got, TLSModeImplicit)
 	}
@@ -43,7 +43,7 @@ func TestLoad_StartTLSAccountDefaultsToPort143(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	a := cfg.Accounts[0]
+	a := cfg.Hot().Accounts[0]
 	if a.Port != 143 {
 		t.Errorf("Port = %d, want 143 for STARTTLS", a.Port)
 	}
@@ -67,7 +67,7 @@ accounts:
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	a := cfg.Accounts[0]
+	a := cfg.Hot().Accounts[0]
 	if a.EffectiveAuth() != AuthXOAuth2 {
 		t.Errorf("EffectiveAuth = %q, want %q", a.EffectiveAuth(), AuthXOAuth2)
 	}

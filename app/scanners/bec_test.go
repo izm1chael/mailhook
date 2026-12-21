@@ -11,7 +11,7 @@ import (
 )
 
 func newTestBEC() *BEC {
-	return NewBEC(&config.Config{BECEnabled: true, BECScoreThreshold: 20})
+	return NewBEC(hotConfig(config.Hot{BECEnabled: true, BECScoreThreshold: 20}))
 }
 
 func becTokens(t *testing.T, r pipeline.ScanResult) []string {
@@ -203,7 +203,7 @@ func TestBECBodyCases(t *testing.T) {
 }
 
 func TestBECDisabled(t *testing.T) {
-	s := NewBEC(&config.Config{BECEnabled: false})
+	s := NewBEC(hotConfig(config.Hot{BECEnabled: false}))
 	r := s.Scan(context.Background(), &pipeline.Email{TextBody: "urgent wire transfer bank account"})
 	if r.Verdict != "skip" {
 		t.Fatalf("disabled scanner verdict = %q, want skip", r.Verdict)
@@ -233,4 +233,14 @@ func BenchmarkBEC20MB(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		s.Scan(context.Background(), email)
 	}
+}
+
+// hotConfig returns a Config carrying the given hot snapshot.
+func hotConfig(h config.Hot, mutate ...func(*config.Config)) *config.Config {
+	cfg := &config.Config{}
+	cfg.Publish(&h)
+	for _, m := range mutate {
+		m(cfg)
+	}
+	return cfg
 }

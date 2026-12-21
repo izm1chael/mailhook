@@ -1,4 +1,4 @@
-package main_test
+package main
 
 import (
 	"bytes"
@@ -185,14 +185,12 @@ func newTestEnv(t *testing.T) *testEnv {
 		t.Fatalf("ensure bootstrap admin: %v", err)
 	}
 
-	cfg := &config.Config{
-		AdminUser:           "admin",
-		AdminPasswordBcrypt: string(hash),
-		SpamScore:           5.0,
-		RejectScore:         15.0,
-		DataDir:             dir,
-		MetricsAllowedCIDRs: []string{"127.0.0.1/32", "::1/128"},
-	}
+	cfg := hotConfig(config.Hot{SpamScore: 5.0, RejectScore: 15.0}, func(c *config.Config) {
+		c.AdminUser = "admin"
+		c.AdminPasswordBcrypt = string(hash)
+		c.DataDir = dir
+		c.MetricsAllowedCIDRs = []string{"127.0.0.1/32", "::1/128"}
+	})
 
 	if err := web.InitTemplates(); err != nil {
 		t.Fatalf("web.InitTemplates: %v", err)
@@ -231,6 +229,30 @@ func newTestEnv(t *testing.T) *testEnv {
 	actionsHandler := handlers.NewActionsHandler(gdb, store, testRegistry, mRspamd, log)
 	allowlistsHandler := handlers.NewAllowlistsHandler(gdb, authMiddleware, log)
 	settingsHandler := handlers.NewSettingsHandler(gdb, cfg, mFeeds, nil, mYARA, notifier, nil, nil, nil, nil, nil, nil, nil, testRegistry, sessions, authMiddleware, log)
+	// Exercise the production reload path with a fake loader: the e2e env has
+	// no MAILHOOK_CONFIG, and the persisted settings are the values under test.
+	settingsHandler.SetReloader(config.NewReloader(cfg, config.ReloaderOptions{
+		Load: func() (*config.Config, error) {
+			loaded := &config.Config{
+				AdminUser:           cfg.AdminUser,
+				AdminPasswordBcrypt: cfg.AdminPasswordBcrypt,
+				DataDir:             cfg.DataDir,
+				MetricsAllowedCIDRs: cfg.MetricsAllowedCIDRs,
+			}
+			loaded.Publish(&config.Hot{
+				SpamScore:                  5.0,
+				RejectScore:                15.0,
+				MaxConcurrentNotifications: 8,
+				BodyIndexMaxBytes:          config.DefaultBodyIndexMaxBytes,
+				BECScoreThreshold:          20,
+				FeedMaxStaleness:           24 * time.Hour,
+			})
+			return loaded, nil
+		},
+		ApplyPersisted: func(h *config.Hot) error { loadPersistedHotSettings(gdb, h, log); return nil },
+		Audit:          func(string, []string, error) {},
+		Log:            log,
+	}))
 	sseHandler := handlers.NewSSEHandler(hub)
 	csrf := authMiddleware.CSRF
 
@@ -276,6 +298,8 @@ func newTestEnv(t *testing.T) *testEnv {
 	mux.HandleFunc("POST /api/settings/notifications", authMiddleware.Require(csrf(settingsHandler.UpdateNotifications)))
 	mux.HandleFunc("POST /api/settings/scanners", authMiddleware.Require(csrf(settingsHandler.UpdateScanners)))
 	mux.HandleFunc("POST /api/settings/endpoints", authMiddleware.Require(csrf(settingsHandler.UpdateEndpoints)))
+	mux.HandleFunc("POST /api/settings/reload", authMiddleware.RequireRole(db.RoleAdmin)(csrf(settingsHandler.ReloadConfig)))
+	mux.HandleFunc("GET /api/settings/config-status", authMiddleware.RequireRole(db.RoleAdmin)(settingsHandler.GetConfigStatus))
 	mux.HandleFunc("GET /api/settings/accounts", authMiddleware.Require(settingsHandler.GetAccounts))
 	mux.HandleFunc("POST /api/settings/accounts/test", authMiddleware.Require(csrf(settingsHandler.TestAccount)))
 	mux.HandleFunc("POST /api/settings/accounts", authMiddleware.Require(csrf(settingsHandler.CreateAccount)))
@@ -982,8 +1006,8 @@ func TestE2E_Settings_UpdateThresholds(t *testing.T) {
 	if result["reject_score"] != 20.0 {
 		t.Errorf("reject_score: got %v, want 20.0", result["reject_score"])
 	}
-	if e.cfg.SpamScore != 6.5 {
-		t.Errorf("cfg.SpamScore not updated: got %v", e.cfg.SpamScore)
+	if e.cfg.Hot().SpamScore != 6.5 {
+		t.Errorf("cfg.SpamScore not updated: got %v", e.cfg.Hot().SpamScore)
 	}
 }
 
@@ -998,6 +1022,61 @@ func TestE2E_Settings_UpdateThresholds_Invalid(t *testing.T) {
 	})
 	defer resp.Body.Close()
 	assertStatus(t, resp, http.StatusBadRequest)
+}
+
+// TestE2E_Settings_ReloadConfig verifies the reload endpoint requires CSRF and
+// reports the generation through both the reload and status responses.
+func TestE2E_Settings_ReloadConfig(t *testing.T) {
+	e := newTestEnv(t)
+	e.mustLogin(t)
+
+	// Missing CSRF token: the middleware must reject the mutation.
+	req, err := http.NewRequest(http.MethodPost, e.baseURL+"/api/settings/reload", nil)
+	if err != nil {
+		t.Fatalf("build request: %v", err)
+	}
+	resp, err := e.client.Do(req)
+	if err != nil {
+		t.Fatalf("POST without CSRF: %v", err)
+	}
+	assertStatus(t, resp, http.StatusForbidden)
+	resp.Body.Close()
+
+	resp = e.apiPost(t, "/api/settings/reload", nil)
+	assertStatus(t, resp, http.StatusOK)
+	var result map[string]interface{}
+	decodeJSON(t, resp, &result)
+	if _, ok := result["generation"]; !ok {
+		t.Errorf("reload response has no generation: %v", result)
+	}
+
+	statusResp, err := e.client.Get(e.baseURL + "/api/settings/config-status")
+	if err != nil {
+		t.Fatalf("GET config-status: %v", err)
+	}
+	assertStatus(t, statusResp, http.StatusOK)
+	var status map[string]interface{}
+	decodeJSON(t, statusResp, &status)
+	if status["generation"] != result["generation"] {
+		t.Errorf("status generation %v != reload generation %v", status["generation"], result["generation"])
+	}
+}
+
+// TestE2E_SettingsPageRenders verifies the settings template renders the
+// maintenance reload panel with the published generation.
+func TestE2E_SettingsPageRenders(t *testing.T) {
+	e := newTestEnv(t)
+	e.mustLogin(t)
+
+	resp, err := e.client.Get(e.baseURL + "/settings")
+	if err != nil {
+		t.Fatalf("GET /settings: %v", err)
+	}
+	assertStatus(t, resp, http.StatusOK)
+	body := readBody(resp)
+	if !strings.Contains(body, "data-generation=") || !strings.Contains(body, "maintenancePanel") {
+		t.Errorf("settings page is missing the reload panel")
+	}
 }
 
 func TestE2E_Settings_FeedsRefresh(t *testing.T) {
@@ -1165,8 +1244,8 @@ func TestE2E_Settings_UpdateAPIKeys(t *testing.T) {
 		t.Errorf("ipRep_configured: got %v, want true", result["ipRep_configured"])
 	}
 	// Verify persistence in config
-	if e.cfg.VTAPIKey != "test-vt-key-12345" {
-		t.Errorf("cfg.VTAPIKey not updated: got %q", e.cfg.VTAPIKey)
+	if e.cfg.Hot().VTAPIKey != "test-vt-key-12345" {
+		t.Errorf("cfg.VTAPIKey not updated: got %q", e.cfg.Hot().VTAPIKey)
 	}
 }
 
@@ -1188,8 +1267,8 @@ func TestE2E_Settings_UpdateNotifications(t *testing.T) {
 	if result["enabled"] != true {
 		t.Errorf("enabled: got %v, want true", result["enabled"])
 	}
-	if e.cfg.NtfyURL != "https://ntfy.example.com" {
-		t.Errorf("cfg.NtfyURL not updated: got %q", e.cfg.NtfyURL)
+	if e.cfg.Hot().NtfyURL != "https://ntfy.example.com" {
+		t.Errorf("cfg.NtfyURL not updated: got %q", e.cfg.Hot().NtfyURL)
 	}
 }
 
