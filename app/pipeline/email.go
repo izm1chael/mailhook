@@ -2,8 +2,11 @@ package pipeline
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	"image"
+	"image/color"
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
@@ -26,7 +29,8 @@ import (
 	"github.com/izm1chael/mailhook/util"
 	"github.com/makiuchi-d/gozxing"
 	"github.com/makiuchi-d/gozxing/qrcode"
-	_ "golang.org/x/image/bmp"  // register BMP decoding for QR image attachments
+	_ "golang.org/x/image/bmp" // register BMP decoding for QR image attachments
+	"golang.org/x/image/draw"
 	_ "golang.org/x/image/tiff" // register TIFF decoding for QR image attachments
 	_ "golang.org/x/image/webp" // register WebP decoding for QR image attachments
 )
@@ -148,7 +152,8 @@ type Email struct {
 	TextBody    string
 	HTMLBody    string
 	URLs        []string // deduplicated, normalized
-	QRURLs      []string // URLs decoded specifically from image attachments
+	QRURLs      []string // URLs decoded from QR images (attachments, inline parts, data URIs)
+	QRSignals   []string // QR signal vocabulary (qr_inline_image, qr_data_uri, qr_inverted_decoded)
 	Attachments []Attachment
 	SenderIPs   []net.IP // public IP from the newest trustworthy Received boundary
 
@@ -258,6 +263,8 @@ func ParseMessage(raw []byte, ref connectors.MessageRef, maxAttachmentBytes int6
 	const maxTotalBodyBytes = 20 * 1024 * 1024 // 20 MB aggregate inline body cap
 	var totalAttachmentBytes int64
 	var totalBodyBytes int64
+	var inlineImages []inlineImage
+	var inlineImageBytes int64
 	for {
 		part, err := mr.NextPart()
 		if err == io.EOF {
@@ -285,13 +292,34 @@ func ParseMessage(raw []byte, ref connectors.MessageRef, maxAttachmentBytes int6
 				slog.Debug("inline body aggregate cap reached, skipping part", "message", ref.SafeLogID())
 				continue
 			}
-			body, _ := io.ReadAll(io.LimitReader(part.Body, min(10*1024*1024, remaining)))
+			mimeType := normalizeMIME(ct)
+			isImage := qrImageMIMEs[mimeType]
+			readLimit := min(10*1024*1024, remaining)
+			if isImage {
+				// Inline images are retained for QR decoding, so each one is
+				// additionally bounded by the QR image cap.
+				readLimit = min(readLimit, qrMaxImageBytes+1)
+			}
+			body, _ := io.ReadAll(io.LimitReader(part.Body, readLimit))
 			totalBodyBytes += int64(len(body))
 			switch {
 			case strings.HasPrefix(ct, "text/plain"):
 				email.TextBody += string(body)
 			case strings.HasPrefix(ct, "text/html"):
 				email.HTMLBody += string(body)
+			case isImage:
+				// Inline images are decoded for QR codes after the whole
+				// message has been read. Decoding never affects the text
+				// bodies above: a failure only drops this image.
+				if len(body) <= qrMaxImageBytes &&
+					len(inlineImages) < qrMaxInlineImages &&
+					inlineImageBytes+int64(len(body)) <= qrMaxInlineTotal {
+					inlineImages = append(inlineImages, inlineImage{
+						contentID: normalizeContentID(ph.Get("Content-ID")),
+						raw:       body,
+					})
+					inlineImageBytes += int64(len(body))
+				}
 			}
 
 		case *mail.AttachmentHeader:
@@ -314,23 +342,37 @@ func ParseMessage(raw []byte, ref connectors.MessageRef, maxAttachmentBytes int6
 				if att.IsDangerous {
 					email.HasExecutable = true
 				}
+				// A cid-referenced image is often delivered as an attachment
+				// part (no "inline" disposition). Keep it as a QR candidate
+				// without copying the bytes: the slice is shared with the
+				// attachment above.
+				if contentID := normalizeContentID(ph.Get("Content-ID")); contentID != "" &&
+					qrImageMIMEs[normalizeMIME(att.ContentType)] &&
+					len(att.Raw) > 0 && len(att.Raw) <= qrMaxImageBytes &&
+					len(inlineImages) < qrMaxInlineImages &&
+					inlineImageBytes+int64(len(att.Raw)) <= qrMaxInlineTotal {
+					inlineImages = append(inlineImages, inlineImage{contentID: contentID, raw: att.Raw})
+					inlineImageBytes += int64(len(att.Raw))
+				}
 			}
 		}
 	}
 
 	email.URLs = extractURLs(email.TextBody, email.HTMLBody)
-	if qrURLs := extractQRURLs(email.Attachments); len(qrURLs) > 0 {
-		email.QRURLs = append(email.QRURLs, qrURLs...)
-		seen := make(map[string]bool, len(email.URLs))
+	qrHits := extractQRHits(email.Attachments, inlineImages, email.HTMLBody)
+	if len(qrHits) > 0 {
+		seen := make(map[string]bool, len(email.URLs)+len(qrHits))
 		for _, u := range email.URLs {
 			seen[u] = true
 		}
-		for _, u := range qrURLs {
-			if !seen[u] {
-				seen[u] = true
-				email.URLs = append(email.URLs, u)
+		for _, hit := range qrHits {
+			email.QRURLs = append(email.QRURLs, hit.URL)
+			if !seen[hit.URL] {
+				seen[hit.URL] = true
+				email.URLs = append(email.URLs, hit.URL)
 			}
 		}
+		email.QRSignals = qrSignalTokens(qrHits)
 	}
 	return email, nil
 }
@@ -723,7 +765,50 @@ func addCSSURLs(css string, add func(string) bool) bool {
 	return ok
 }
 
-const qrMaxImageBytes = 2 * 1024 * 1024 // 2 MB
+// Bounds for QR decoding. One bounded decoder serves attachment images,
+// inline MIME images and HTML data: URIs, so every source is held to the same
+// per-image cap and to its own count/total cap.
+const (
+	qrMaxImageBytes     = 2 * 1024 * 1024 // per image, claimed or decoded
+	qrMaxImageDimension = 4096            // max width or height before decode
+	qrMaxVariants       = 4               // decode attempts per image
+	qrUpscaleMaxDim     = 512             // images this small get a 2x retry
+	qrVariantMaxPixels  = 4 << 20         // skip rotations above this pixel count
+	qrMaxHits           = 32              // decoded QR URLs per message
+	qrMaxInlineImages   = 8               // inline MIME image parts retained
+	qrMaxInlineTotal    = 8 * 1024 * 1024 // retained inline image bytes
+	qrMaxDataURIImages  = 8               // data: URI images decoded
+	qrMaxDataURITotal   = 8 * 1024 * 1024 // decoded data: URI image bytes
+)
+
+// QRMaxVariants is the bounded number of decode attempts made for one image:
+// the original, inverted colours, rotations, and a 2x upscale for small
+// images. It is exported for the scanners package, which shares the decoder.
+const QRMaxVariants = qrMaxVariants
+
+// QR signal vocabulary. The tokens describe how a QR code reached the message
+// so policy can distinguish an inline part from a data URI or a decode that
+// needed inverted colours. They are ordinary policy signal types
+// (see policy.CanonicalSignalType), not URLs.
+const (
+	QRSignalInlineImage     = "qr_inline_image"
+	QRSignalDataURI         = "qr_data_uri"
+	QRSignalInvertedDecoded = "qr_inverted_decoded"
+)
+
+// QRHit is one QR payload decoded to a URL.
+type QRHit struct {
+	URL     string
+	Signal  string // QRSignalInlineImage or QRSignalDataURI; empty for attachments
+	Variant string // "" for a plain decode, else inverted/rotated_N/upscaled
+}
+
+// inlineImage is one image/* MIME part carried inline in the body. ContentID
+// is the bare, normalized Content-ID used to resolve cid: references.
+type inlineImage struct {
+	contentID string
+	raw       []byte
+}
 
 var qrImageMIMEs = map[string]bool{
 	"image/png":  true,
@@ -735,65 +820,448 @@ var qrImageMIMEs = map[string]bool{
 	"image/bmp":  true,
 }
 
+// extractQRURLs decodes QR URLs from attachment images. It is the historical
+// entry point; the full message path uses extractQRHits.
 func extractQRURLs(atts []Attachment) []string {
-	reader := qrcode.NewQRCodeReader()
-	var results []string
+	hits := extractQRHits(atts, nil, "")
+	if len(hits) == 0 {
+		return nil
+	}
+	urls := make([]string, len(hits))
+	for i, hit := range hits {
+		urls[i] = hit.URL
+	}
+	return urls
+}
+
+// extractQRHits decodes QR URLs from attachment images, inline MIME images
+// (cid-referenced parts first) and base64 data: URI images in the HTML body.
+// Every source is bounded; a decode failure drops only that image and never
+// affects the message's text.
+func extractQRHits(atts []Attachment, inline []inlineImage, htmlBody string) []QRHit {
+	var hits []QRHit
+	index := make(map[string]int)
+	add := func(hit QRHit, ok bool) {
+		if !ok || len(hits) >= qrMaxHits {
+			return
+		}
+		if i, dup := index[hit.URL]; dup {
+			// Keep the delivery evidence even when the URL was already seen
+			// through another source (for example an attachment and a data URI).
+			if hits[i].Signal == "" {
+				hits[i].Signal = hit.Signal
+			}
+			if hits[i].Variant == "" {
+				hits[i].Variant = hit.Variant
+			}
+			return
+		}
+		index[hit.URL] = len(hits)
+		hits = append(hits, hit)
+	}
+
+	// cid: references in the HTML body are resolved against Content-ID and
+	// decoded first; unreferenced inline images and attachments follow.
+	byCID := make(map[string]inlineImage, len(inline))
+	for _, part := range inline {
+		if part.contentID != "" {
+			if _, exists := byCID[part.contentID]; !exists {
+				byCID[part.contentID] = part
+			}
+		}
+	}
+	referenced := make(map[string]bool, len(inline))
+	for _, ref := range cidReferences(htmlBody) {
+		if len(hits) >= qrMaxHits {
+			break
+		}
+		part, ok := byCID[ref]
+		if !ok {
+			continue
+		}
+		referenced[ref] = true
+		if img, ok := qrDecodeImage(part.raw); ok {
+			add(qrHitFromImage(img, QRSignalInlineImage))
+		}
+	}
 
 	for _, att := range atts {
+		if len(hits) >= qrMaxHits {
+			break
+		}
 		// The claimed type and the sniffed type are both considered: a QR is
 		// worth decoding whatever the attachment says it is, and the sniffed
 		// type catches images with a lying extension or Content-Type.
 		if !qrImageMIMEs[normalizeMIME(att.ContentType)] && !qrImageMIMEs[normalizeMIME(att.DetectedType)] {
 			continue
 		}
-		if att.SizeBytes > qrMaxImageBytes {
+		if att.SizeBytes > qrMaxImageBytes || len(att.Raw) == 0 {
 			continue
 		}
-		if len(att.Raw) == 0 {
+		img, ok := qrDecodeImage(att.Raw)
+		if !ok {
 			continue
 		}
+		add(qrHitFromImage(img, ""))
+	}
 
-		// Reject oversized images before allocating the full bitmap (decompression-bomb protection).
-		cfg, _, err := image.DecodeConfig(bytes.NewReader(att.Raw))
-		if err != nil {
+	for _, part := range inline {
+		if len(hits) >= qrMaxHits {
+			break
+		}
+		if referenced[part.contentID] {
 			continue
 		}
-		const maxImageDimension = 4096
-		if cfg.Width > maxImageDimension || cfg.Height > maxImageDimension {
-			slog.Debug("QR image too large, skipping", "width", cfg.Width, "height", cfg.Height)
-			continue
-		}
-
-		img, _, err := image.Decode(bytes.NewReader(att.Raw))
-		if err != nil {
-			continue
-		}
-
-		bmp, err := gozxing.NewBinaryBitmapFromImage(img)
-		if err != nil {
-			continue
-		}
-
-		result, err := reader.Decode(bmp, nil)
-		if err != nil {
-			continue
-		}
-
-		text := strings.TrimSpace(result.GetText())
-		if text == "" {
-			continue
-		}
-
-		if !strings.HasPrefix(text, "http://") && !strings.HasPrefix(text, "https://") {
-			continue
-		}
-
-		if norm := normalizeURL(text); norm != "" {
-			results = append(results, norm)
+		if img, ok := qrDecodeImage(part.raw); ok {
+			add(qrHitFromImage(img, QRSignalInlineImage))
 		}
 	}
 
-	return results
+	for _, data := range dataURIImages(htmlBody) {
+		if len(hits) >= qrMaxHits {
+			break
+		}
+		if img, ok := qrDecodeImage(data); ok {
+			add(qrHitFromImage(img, QRSignalDataURI))
+		}
+	}
+	return hits
+}
+
+// qrDecodeImage bounds an encoded image by its header before allocating the
+// full bitmap (decompression-bomb protection) and decodes it with the image
+// decoders registered in this package.
+func qrDecodeImage(raw []byte) (image.Image, bool) {
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, false
+	}
+	if cfg.Width > qrMaxImageDimension || cfg.Height > qrMaxImageDimension {
+		slog.Debug("QR image too large, skipping", "width", cfg.Width, "height", cfg.Height)
+		return nil, false
+	}
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil, false
+	}
+	return img, true
+}
+
+// QRURLsFromImage decodes QR URL payloads from one encoded image, for example
+// a headless screenshot PNG. It is bounded by the shared image limits and
+// never returns an error: undecodable bytes yield nil.
+func QRURLsFromImage(raw []byte) []string {
+	img, ok := qrDecodeImage(raw)
+	if !ok {
+		return nil
+	}
+	hit, ok := qrHitFromImage(img, "")
+	if !ok {
+		return nil
+	}
+	return []string{hit.URL}
+}
+
+// qrHitFromImage decodes one image and keeps only absolute http(s) URL
+// payloads. The URL is normalized but never fetched here.
+func qrHitFromImage(img image.Image, signal string) (QRHit, bool) {
+	text, variant := DecodeQRImage(img, qrMaxVariants)
+	if text == "" {
+		return QRHit{}, false
+	}
+	u, ok := qrURLPayload(text)
+	if !ok {
+		return QRHit{}, false
+	}
+	return QRHit{URL: u, Signal: signal, Variant: variant}, true
+}
+
+// qrURLPayload normalizes a decoded QR payload when it is an absolute http(s)
+// URL.
+func qrURLPayload(text string) (string, bool) {
+	text = strings.TrimSpace(text)
+	lower := strings.ToLower(text)
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		return "", false
+	}
+	norm := normalizeURL(text)
+	return norm, norm != ""
+}
+
+// qrSignalTokens returns the distinct policy tokens for decoded QR hits.
+func qrSignalTokens(hits []QRHit) []string {
+	seen := make(map[string]bool, len(hits))
+	var tokens []string
+	add := func(token string) {
+		if token == "" || seen[token] {
+			return
+		}
+		seen[token] = true
+		tokens = append(tokens, token)
+	}
+	for _, hit := range hits {
+		add(hit.Signal)
+		if hit.Variant == "inverted" {
+			add(QRSignalInvertedDecoded)
+		}
+	}
+	return tokens
+}
+
+// DecodeQRImage decodes the first QR code found in img, retrying a bounded set
+// of real-world variants on failure: inverted colours, quarter rotations, and
+// a 2x upscale for small images. It returns the payload and the variant that
+// decoded it ("" for the unmodified image).
+func DecodeQRImage(img image.Image, maxVariants int) (text, variant string) {
+	if img == nil {
+		return "", ""
+	}
+	reader := qrcode.NewQRCodeReader()
+	hints := map[gozxing.DecodeHintType]interface{}{
+		gozxing.DecodeHintType_TRY_HARDER: true,
+	}
+	decode := func(candidate image.Image) string {
+		bmp, err := gozxing.NewBinaryBitmapFromImage(candidate)
+		if err != nil {
+			return ""
+		}
+		result, err := reader.Decode(bmp, hints)
+		if err != nil || result == nil {
+			return ""
+		}
+		return strings.TrimSpace(result.GetText())
+	}
+
+	if text = decode(img); text != "" {
+		return text, ""
+	}
+	if maxVariants <= 1 {
+		return "", ""
+	}
+
+	type retry struct {
+		name string
+		make func() image.Image
+	}
+	bounds := img.Bounds()
+	small := bounds.Dx() <= qrUpscaleMaxDim && bounds.Dy() <= qrUpscaleMaxDim
+	retries := []retry{{"inverted", func() image.Image { return qrInvert(img) }}}
+	if small {
+		retries = append(retries, retry{"upscaled", func() image.Image { return qrScale2x(img) }})
+	}
+	// Rotating a huge bitmap costs more than it can plausibly recover: QR
+	// detection is orientation-tolerant, so rotations are only tried on
+	// images whose pixel count stays cheap to copy.
+	if bounds.Dx()*bounds.Dy() <= qrVariantMaxPixels {
+		retries = append(retries,
+			retry{"rotated_90", func() image.Image { return qrRotate(img, 90) }},
+			retry{"rotated_180", func() image.Image { return qrRotate(img, 180) }},
+			retry{"rotated_270", func() image.Image { return qrRotate(img, 270) }},
+		)
+	}
+	attempts := 1
+	for _, candidate := range retries {
+		if attempts >= maxVariants {
+			break
+		}
+		attempts++
+		if text = decode(candidate.make()); text != "" {
+			return text, candidate.name
+		}
+	}
+	return "", ""
+}
+
+// qrInvert converts img to grayscale and inverts it: light-on-dark QR codes
+// are common in screenshots and phishing images.
+func qrInvert(img image.Image) image.Image {
+	b := img.Bounds()
+	out := image.NewGray(image.Rect(0, 0, b.Dx(), b.Dy()))
+	for y := 0; y < b.Dy(); y++ {
+		for x := 0; x < b.Dx(); x++ {
+			r, g, bl, _ := img.At(b.Min.X+x, b.Min.Y+y).RGBA()
+			lum := (299*r + 587*g + 114*bl) / 1000
+			out.SetGray(x, y, color.Gray{Y: 255 - uint8(lum>>8)})
+		}
+	}
+	return out
+}
+
+// qrScale2x doubles a small image so its QR modules are large enough for the
+// detector. Nearest-neighbour keeps module edges sharp.
+func qrScale2x(img image.Image) image.Image {
+	b := img.Bounds()
+	w, h := b.Dx()*2, b.Dy()*2
+	if w <= 0 || h <= 0 || w > qrMaxImageDimension || h > qrMaxImageDimension {
+		return img
+	}
+	out := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.NearestNeighbor.Scale(out, out.Bounds(), img, b, draw.Src, nil)
+	return out
+}
+
+// qrRotate rotates img clockwise by 90, 180 or 270 degrees.
+func qrRotate(img image.Image, deg int) image.Image {
+	src := qrRGBA(img)
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	var out *image.RGBA
+	switch deg {
+	case 90, 270:
+		out = image.NewRGBA(image.Rect(0, 0, h, w))
+	case 180:
+		out = image.NewRGBA(image.Rect(0, 0, w, h))
+	default:
+		return img
+	}
+	ow, oh := out.Bounds().Dx(), out.Bounds().Dy()
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			var dx, dy int
+			switch deg {
+			case 90:
+				dx, dy = h-1-y, x
+			case 180:
+				dx, dy = w-1-x, h-1-y
+			case 270:
+				dx, dy = y, w-1-x
+			}
+			if dx < 0 || dy < 0 || dx >= ow || dy >= oh {
+				continue
+			}
+			si := src.PixOffset(x, y)
+			di := out.PixOffset(dx, dy)
+			copy(out.Pix[di:di+4], src.Pix[si:si+4])
+		}
+	}
+	return out
+}
+
+// qrRGBA returns img as an RGBA with a zero origin, without copying when it
+// already is one.
+func qrRGBA(img image.Image) *image.RGBA {
+	b := img.Bounds()
+	if rgba, ok := img.(*image.RGBA); ok && rgba.Bounds().Min == (image.Point{}) {
+		return rgba
+	}
+	out := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	draw.Draw(out, out.Bounds(), img, b.Min, draw.Src)
+	return out
+}
+
+// cidRefRegex matches cid: references in HTML attributes.
+var cidRefRegex = regexp.MustCompile(`(?i)cid:[^"'\s<>()]+`)
+
+// cidReferences returns the distinct, normalized Content-IDs referenced by
+// cid: URLs in html, bounded to qrMaxInlineImages.
+func cidReferences(html string) []string {
+	var refs []string
+	seen := make(map[string]bool)
+	eachRegexMatch(cidRefRegex, html, func(match string) bool {
+		id := normalizeContentID(match[len("cid:"):])
+		if strings.Contains(id, "%") {
+			if decoded, err := url.PathUnescape(id); err == nil {
+				id = normalizeContentID(decoded)
+			}
+		}
+		if id != "" && !seen[id] {
+			seen[id] = true
+			refs = append(refs, id)
+		}
+		return len(refs) < qrMaxInlineImages
+	})
+	return refs
+}
+
+// normalizeContentID strips angle brackets and whitespace from a Content-ID
+// and lowercases it for cid: matching.
+func normalizeContentID(v string) string {
+	v = strings.TrimSpace(v)
+	v = strings.Trim(v, "<>")
+	return strings.ToLower(strings.TrimSpace(v))
+}
+
+// dataURIImagePrefix matches an image data URI up to its base64 marker. The
+// payload is consumed separately so it can be bounded.
+var dataURIImagePrefix = regexp.MustCompile(`(?i)data:image/([a-z0-9.+-]+)(?:;[a-z0-9=._+-]+)*;base64,`)
+
+// dataURIImages decodes at most qrMaxDataURIImages unique base64 image
+// payloads from html, bounded per image and in total. Malformed or oversized
+// payloads are skipped, never surfaced as an error.
+func dataURIImages(html string) [][]byte {
+	var out [][]byte
+	seen := make(map[[sha256.Size]byte]bool)
+	total := 0
+	rest := html
+	maxEncoded := (qrMaxImageBytes + 2) / 3 * 4
+	for len(out) < qrMaxDataURIImages && total < qrMaxDataURITotal {
+		loc := dataURIImagePrefix.FindStringSubmatchIndex(rest)
+		if loc == nil {
+			break
+		}
+		mimeType := "image/" + strings.ToLower(rest[loc[2]:loc[3]])
+		rest = rest[loc[1]:]
+		payload, remaining, tooLong := takeBase64Run(rest, maxEncoded)
+		rest = remaining
+		if !qrImageMIMEs[mimeType] || tooLong || payload == "" {
+			continue
+		}
+		data, err := decodeBase64Loose(payload)
+		if err != nil || len(data) == 0 || len(data) > qrMaxImageBytes {
+			continue
+		}
+		sum := sha256.Sum256(data)
+		if seen[sum] {
+			continue
+		}
+		if total+len(data) > qrMaxDataURITotal {
+			break
+		}
+		seen[sum] = true
+		total += len(data)
+		out = append(out, data)
+	}
+	return out
+}
+
+// takeBase64Run consumes one base64 run from s, tolerating folded whitespace,
+// and returns it with the unconsumed remainder. At most max bytes of encoded
+// payload are returned; tooLong reports that the run continued past the cap.
+func takeBase64Run(s string, max int) (payload, rest string, tooLong bool) {
+	var b strings.Builder
+	i := 0
+	for i < len(s) {
+		c := s[i]
+		switch {
+		case isBase64Byte(c):
+			if b.Len() >= max {
+				return b.String(), s[i:], true
+			}
+			b.WriteByte(c)
+		case c == '\r' || c == '\n' || c == ' ' || c == '\t':
+			// Folded data URI payload.
+		default:
+			return b.String(), s[i:], false
+		}
+		i++
+	}
+	return b.String(), "", false
+}
+
+// isBase64Byte reports whether c belongs to the standard base64 alphabet
+// (padding included).
+func isBase64Byte(c byte) bool {
+	return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '/' || c == '='
+}
+
+// decodeBase64Loose decodes standard base64 that may lack padding.
+func decodeBase64Loose(s string) ([]byte, error) {
+	if rem := len(s) % 4; rem != 0 {
+		s += strings.Repeat("=", 4-rem)
+	}
+	if data, err := base64.StdEncoding.DecodeString(s); err == nil {
+		return data, nil
+	}
+	return base64.RawStdEncoding.DecodeString(strings.TrimRight(s, "="))
 }
 
 func normalizeURL(rawURL string) string {

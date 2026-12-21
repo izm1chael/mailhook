@@ -420,10 +420,14 @@ func main() {
 	// queue drained by a background worker. With no MAILHOOK_SANDBOX_URL the
 	// provider is disabled; no job is enqueued and the worker exits at once.
 	sandboxProvider := scanners.NewHTTPSandbox(scanners.SandboxConfig{
+		Provider:          cfg.SandboxProvider,
 		BaseURL:           cfg.SandboxURL,
 		APIKey:            cfg.SandboxAPIKey,
 		APIKeyHeader:      cfg.SandboxAPIKeyHeader,
 		APIKeyPrefix:      cfg.SandboxAPIKeyPrefix,
+		SubmitPath:        cfg.SandboxSubmitPath,
+		StatusPath:        cfg.SandboxStatusPath,
+		ReportPath:        cfg.SandboxReportPath,
 		PollInterval:      cfg.SandboxPollInterval,
 		Timeout:           cfg.SandboxTimeout,
 		RateLimit:         cfg.SandboxRateLimit,

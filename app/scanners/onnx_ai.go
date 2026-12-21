@@ -5,7 +5,9 @@ package scanners
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"embed"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -14,6 +16,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	tokenizerpkg "github.com/sugarme/tokenizer"
 	"github.com/sugarme/tokenizer/pretrained"
@@ -21,6 +24,7 @@ import (
 	"golang.org/x/net/publicsuffix"
 
 	"github.com/izm1chael/mailhook/config"
+	"github.com/izm1chael/mailhook/metrics"
 	"github.com/izm1chael/mailhook/pipeline"
 )
 
@@ -50,7 +54,8 @@ var (
 // ONNXScanner runs DistilBERT (phishing URL classification) and a DGA CNN (domain analysis).
 // Models are embedded in the binary at build time via //go:embed — no separate
 // model directory is required at runtime. Each model is independently optional;
-// a missing model is logged and that sub-scanner is skipped.
+// a missing model is logged and that sub-scanner is skipped, unless the scanner
+// was built with RequireModels, in which case NewONNXScannerWithOptions fails.
 type ONNXScanner struct {
 	mu sync.RWMutex
 
@@ -63,9 +68,28 @@ type ONNXScanner struct {
 	dgaThreshold float32
 	dgaClasses   int // output class count read from the model metadata
 
-	// calibration rescales raw model probabilities before thresholding.
-	// The zero value is the identity; see PlattCalibration.
-	calibration PlattCalibration
+	// Calibration rescales raw model probabilities before thresholding. The
+	// two sub-scanners are calibrated independently because they are distinct
+	// models with distinct score distributions; the zero value is the
+	// identity. See PlattCalibration.
+	urlCalibration PlattCalibration
+	dgaCalibration PlattCalibration
+
+	// requireModels makes a missing or unusable model a construction error
+	// instead of a warning-disabled tier (fail closed).
+	requireModels bool
+
+	// Counters exposed through Stats and the mailhook_ai_* metrics.
+	truncatedURLs   int64
+	idnURLs         int64
+	greylisted      int64
+	inferenceErrors int64
+
+	// SHA-256 of the loaded model files, used by the lock file and golden
+	// report headers. Empty when the file was not loaded.
+	urlModelSHA     string
+	urlTokenizerSHA string
+	dgaModelSHA     string
 
 	tranco  map[string]struct{}
 	enabled bool
@@ -73,17 +97,51 @@ type ONNXScanner struct {
 	log *slog.Logger
 }
 
+// ONNXStats is a snapshot of the scanner's operational counters.
+type ONNXStats struct {
+	TruncatedURLs   int64 `json:"truncated_urls"`
+	IDNURLs         int64 `json:"idn_urls"`
+	Greylisted      int64 `json:"greylisted"`
+	InferenceErrors int64 `json:"inference_errors"`
+}
+
+// ONNXOption configures NewONNXScannerWithOptions.
+type ONNXOption func(*onnxOptions)
+
+type onnxOptions struct {
+	requireModels bool
+}
+
+// WithRequireModels makes missing or unusable ONNX models a constructor error
+// (fail closed) instead of a warning-disabled sub-scanner. Wire it from
+// MAILHOOK_AI_REQUIRE_MODELS in config/main.
+func WithRequireModels(require bool) ONNXOption {
+	return func(o *onnxOptions) { o.requireModels = require }
+}
+
 // NewONNXScanner initialises ONNX Runtime and loads embedded models.
 // Model load failures are non-fatal — each sub-scanner logs a warning and
 // returns skip results. ONNX Runtime init failure is fatal.
 func NewONNXScanner(cfg *config.Config, log *slog.Logger) (*ONNXScanner, error) {
+	return NewONNXScannerWithOptions(cfg, log)
+}
+
+// NewONNXScannerWithOptions is NewONNXScanner with explicit options, such as
+// WithRequireModels for a fail-closed AI tier.
+func NewONNXScannerWithOptions(cfg *config.Config, log *slog.Logger, opts ...ONNXOption) (*ONNXScanner, error) {
+	var options onnxOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
 	s := &ONNXScanner{
-		log:           log,
-		bertThreshold: float32(cfg.ONNXBERTThreshold),
-		dgaThreshold:  float32(cfg.ONNXDGAThreshold),
-		calibration:   IdentityCalibration,
-		tranco:        make(map[string]struct{}),
-		enabled:       true,
+		log:            log,
+		bertThreshold:  float32(cfg.ONNXBERTThreshold),
+		dgaThreshold:   float32(cfg.ONNXDGAThreshold),
+		urlCalibration: IdentityCalibration,
+		dgaCalibration: IdentityCalibration,
+		requireModels:  options.requireModels,
+		tranco:         make(map[string]struct{}),
+		enabled:        true,
 	}
 	if s.bertThreshold == 0 {
 		s.bertThreshold = defaultBERTThreshold
@@ -107,7 +165,11 @@ func NewONNXScanner(cfg *config.Config, log *slog.Logger) (*ONNXScanner, error) 
 	}
 	onnxInitMu.Unlock()
 
+	var modelErrs []error
+
 	// Tranco greylist — embedded; fall back to cfg.ONNXModelsDir if absent.
+	// It is data, not a model: a missing list widens DGA scanning but does not
+	// disable a tier, so it never fails the RequireModels check.
 	if err := s.loadTrancoEmbedded(); err != nil {
 		if cfg.ONNXModelsDir != "" {
 			if err2 := s.loadTrancoFile(cfg.ONNXModelsDir + "/tranco-top10k.txt"); err2 != nil {
@@ -123,9 +185,11 @@ func NewONNXScanner(cfg *config.Config, log *slog.Logger) (*ONNXScanner, error) 
 		if cfg.ONNXModelsDir != "" {
 			if err2 := s.loadBERTDir(cfg.ONNXModelsDir + "/distilbert-phishing"); err2 != nil {
 				log.Warn("onnx: distilbert load failed — BEC detection disabled", "err", err2)
+				modelErrs = append(modelErrs, fmt.Errorf("distilbert-phishing: %w", err2))
 			}
 		} else {
 			log.Warn("onnx: distilbert not embedded — BEC detection disabled", "err", err)
+			modelErrs = append(modelErrs, fmt.Errorf("distilbert-phishing: %w", err))
 		}
 	}
 
@@ -134,12 +198,18 @@ func NewONNXScanner(cfg *config.Config, log *slog.Logger) (*ONNXScanner, error) 
 		if cfg.ONNXModelsDir != "" {
 			if err2 := s.loadDGAFile(cfg.ONNXModelsDir + "/dga-cnn/model.onnx"); err2 != nil {
 				log.Warn("onnx: dga-cnn load failed — DGA detection disabled", "err", err2)
+				modelErrs = append(modelErrs, fmt.Errorf("dga-cnn: %w", err2))
 			}
 		} else {
 			log.Warn("onnx: dga-cnn not embedded — DGA detection disabled", "err", err)
+			modelErrs = append(modelErrs, fmt.Errorf("dga-cnn: %w", err))
 		}
 	}
 
+	if s.requireModels && len(modelErrs) > 0 {
+		s.Close()
+		return nil, fmt.Errorf("required ONNX models unavailable: %w", errors.Join(modelErrs...))
+	}
 	return s, nil
 }
 
@@ -157,18 +227,22 @@ func (o *ONNXScanner) IsEnabled() bool {
 	return o.enabled
 }
 
-// SetThresholds overrides the phishing-URL and DGA decision thresholds.
-// Values outside (0,1) are ignored, so passing 0 keeps the current threshold.
-// It is safe to call while scans are running; Scan snapshots the values.
-func (o *ONNXScanner) SetThresholds(bert, dga float64) {
+// SetThresholds overrides the phishing-URL and DGA decision thresholds. Both
+// values must be in (0,1); an out-of-range value is an error and leaves the
+// current thresholds unchanged. It is safe to call while scans are running;
+// Scan snapshots the values.
+func (o *ONNXScanner) SetThresholds(bert, dga float64) error {
+	if err := validateThreshold("url", bert); err != nil {
+		return err
+	}
+	if err := validateThreshold("dga", dga); err != nil {
+		return err
+	}
 	o.mu.Lock()
-	defer o.mu.Unlock()
-	if bert > 0 && bert < 1 {
-		o.bertThreshold = float32(bert)
-	}
-	if dga > 0 && dga < 1 {
-		o.dgaThreshold = float32(dga)
-	}
+	o.bertThreshold = float32(bert)
+	o.dgaThreshold = float32(dga)
+	o.mu.Unlock()
+	return nil
 }
 
 // Thresholds returns the active phishing-URL and DGA decision thresholds.
@@ -178,19 +252,113 @@ func (o *ONNXScanner) Thresholds() (bert, dga float64) {
 	return float64(o.bertThreshold), float64(o.dgaThreshold)
 }
 
-// SetCalibration sets the Platt calibration applied to raw model scores
-// before thresholding. The zero value is the identity.
+// SetCalibration sets the Platt calibration for both sub-scanners (the
+// both-scanners default). An invalid calibration is logged and ignored; use
+// SetCalibrationFor to receive the error. The zero value is the identity.
 func (o *ONNXScanner) SetCalibration(c PlattCalibration) {
+	if err := ValidateCalibration(c); err != nil {
+		if o.log != nil {
+			o.log.Warn("onnx: ignoring invalid calibration", "err", err)
+		}
+		return
+	}
 	o.mu.Lock()
-	o.calibration = c
+	o.urlCalibration = c
+	o.dgaCalibration = c
 	o.mu.Unlock()
 }
 
-// Calibration returns the active Platt calibration.
+// SetCalibrationFor sets the Platt calibration of one sub-scanner: "url"
+// (aliases "bert") or "dga" (alias "domain"). It rejects unknown scanner names
+// and invalid calibrations (A <= 0 or non-finite parameters).
+//
+// Per-scanner config keys to wire in config.go/main.go (not part of this
+// change): MAILHOOK_ONNX_PLATT_A_URL / MAILHOOK_ONNX_PLATT_B_URL and
+// MAILHOOK_ONNX_PLATT_A_DGA / MAILHOOK_ONNX_PLATT_B_DGA. MAILHOOK_AI_REQUIRE_MODELS
+// enables WithRequireModels.
+func (o *ONNXScanner) SetCalibrationFor(scanner string, c PlattCalibration) error {
+	key, ok := normalizeAIScannerName(scanner)
+	if !ok {
+		return fmt.Errorf("unknown AI sub-scanner %q (want url or dga)", scanner)
+	}
+	if err := ValidateCalibration(c); err != nil {
+		return err
+	}
+	o.mu.Lock()
+	if key == "url" {
+		o.urlCalibration = c
+	} else {
+		o.dgaCalibration = c
+	}
+	o.mu.Unlock()
+	return nil
+}
+
+// Calibration returns the URL sub-scanner's calibration. It is kept for
+// backwards compatibility; use CalibrationFor for explicit access.
 func (o *ONNXScanner) Calibration() PlattCalibration {
+	c, _ := o.CalibrationFor("url")
+	return c
+}
+
+// CalibrationFor returns the calibration of one sub-scanner ("url" or "dga").
+func (o *ONNXScanner) CalibrationFor(scanner string) (PlattCalibration, error) {
+	key, ok := normalizeAIScannerName(scanner)
+	if !ok {
+		return PlattCalibration{}, fmt.Errorf("unknown AI sub-scanner %q (want url or dga)", scanner)
+	}
 	o.mu.RLock()
 	defer o.mu.RUnlock()
-	return o.calibration
+	if key == "url" {
+		return o.urlCalibration, nil
+	}
+	return o.dgaCalibration, nil
+}
+
+// SetRequireModels toggles fail-closed model loading for future reloads. The
+// constructor option WithRequireModels is the usual way to set it.
+func (o *ONNXScanner) SetRequireModels(require bool) {
+	o.mu.Lock()
+	o.requireModels = require
+	o.mu.Unlock()
+}
+
+// RequireModels reports whether missing models are treated as an error.
+func (o *ONNXScanner) RequireModels() bool {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return o.requireModels
+}
+
+// Stats returns a snapshot of the scanner's operational counters.
+func (o *ONNXScanner) Stats() ONNXStats {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return ONNXStats{
+		TruncatedURLs:   o.truncatedURLs,
+		IDNURLs:         o.idnURLs,
+		Greylisted:      o.greylisted,
+		InferenceErrors: o.inferenceErrors,
+	}
+}
+
+// ModelChecksums returns the SHA-256 hex digests of the loaded model files,
+// keyed by role (url_model, url_tokenizer, dga_model). Missing models are
+// omitted. The lock file and golden report headers use the same keys.
+func (o *ONNXScanner) ModelChecksums() map[string]string {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	out := make(map[string]string, 3)
+	for k, v := range map[string]string{
+		"url_model":     o.urlModelSHA,
+		"url_tokenizer": o.urlTokenizerSHA,
+		"dga_model":     o.dgaModelSHA,
+	} {
+		if v != "" {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 // HasURLModel reports whether the DistilBERT phishing-URL model is loaded.
@@ -242,6 +410,14 @@ func (o *ONNXScanner) Close() {
 	}
 }
 
+// Reasons attached to mailhook_ai_skipped_total{scanner,reason}. Keep this set
+// small: metric label values must stay bounded.
+const (
+	aiSkipDisabled         = "disabled"
+	aiSkipNoModel          = "no_model"
+	aiSkipContextCancelled = "context_cancelled"
+)
+
 // Scan runs both models and returns the highest-priority result.
 func (o *ONNXScanner) Scan(ctx context.Context, email *pipeline.Email) pipeline.ScanResult {
 	o.mu.RLock()
@@ -250,16 +426,23 @@ func (o *ONNXScanner) Scan(ctx context.Context, email *pipeline.Email) pipeline.
 	dgaOK := o.dgaSession != nil
 	bertThreshold := o.bertThreshold
 	dgaThreshold := o.dgaThreshold
-	calibration := o.calibration
+	urlCalibration := o.urlCalibration
+	dgaCalibration := o.dgaCalibration
 	o.mu.RUnlock()
 
 	if !enabled {
+		metrics.AISkippedTotal.WithLabelValues("url", aiSkipDisabled).Inc()
+		metrics.AISkippedTotal.WithLabelValues("dga", aiSkipDisabled).Inc()
 		return pipeline.ScanResult{Scanner: o.Name(), Verdict: "skip", Detail: "disabled"}
 	}
 	if !bertOK && !dgaOK {
+		metrics.AISkippedTotal.WithLabelValues("url", aiSkipNoModel).Inc()
+		metrics.AISkippedTotal.WithLabelValues("dga", aiSkipNoModel).Inc()
 		return pipeline.ScanResult{Scanner: o.Name(), Verdict: "skip", Detail: "no models loaded"}
 	}
 	if ctx.Err() != nil {
+		metrics.AISkippedTotal.WithLabelValues("url", aiSkipContextCancelled).Inc()
+		metrics.AISkippedTotal.WithLabelValues("dga", aiSkipContextCancelled).Inc()
 		return pipeline.ScanResult{Scanner: o.Name(), Verdict: "skip", Detail: "context cancelled"}
 	}
 
@@ -277,21 +460,27 @@ func (o *ONNXScanner) Scan(ctx context.Context, email *pipeline.Email) pipeline.
 			if ctx.Err() != nil {
 				break
 			}
+			o.countIDN(rawURL)
 			if domain := extractDomain(rawURL); o.isTrancoGreylisted(domain) {
+				o.countGreylisted()
 				continue
 			}
+			start := time.Now()
 			score, err := o.ScoreURL(rawURL)
+			metrics.AIInferenceSeconds.WithLabelValues("url").Observe(time.Since(start).Seconds())
 			if err != nil {
+				o.countInferenceError("url")
 				o.log.Debug("onnx bert inference error", "url", rawURL, "err", err)
 				continue
 			}
-			calibrated := float32(calibration.Apply(float64(score)))
+			calibrated := float32(urlCalibration.Apply(float64(score)))
 			o.log.Debug("onnx bert score", "url", rawURL, "raw", score, "score", calibrated, "threshold", bertThreshold)
 			if calibrated > bertScore {
 				bertScore = calibrated
 				bertDetail = fmt.Sprintf("bert_phish=%.3f url=%s", calibrated, rawURL)
 			}
 		}
+		metrics.AIScore.WithLabelValues("url").Set(float64(bertScore))
 	}
 
 	// ── DGA CNN: algorithmically generated domains ────────────────────────────
@@ -301,19 +490,24 @@ func (o *ONNXScanner) Scan(ctx context.Context, email *pipeline.Email) pipeline.
 				break
 			}
 			if o.isTrancoGreylisted(domain) {
+				o.countGreylisted()
 				continue
 			}
+			start := time.Now()
 			score, err := o.ScoreDomain(domain)
+			metrics.AIInferenceSeconds.WithLabelValues("dga").Observe(time.Since(start).Seconds())
 			if err != nil {
+				o.countInferenceError("dga")
 				o.log.Debug("onnx dga inference error", "domain", domain, "err", err)
 				continue
 			}
-			calibrated := float32(calibration.Apply(float64(score)))
+			calibrated := float32(dgaCalibration.Apply(float64(score)))
 			if calibrated > dgaScore {
 				dgaScore = calibrated
 				dgaDetail = fmt.Sprintf("dga_score=%.3f domain=%s", calibrated, domain)
 			}
 		}
+		metrics.AIScore.WithLabelValues("dga").Set(float64(dgaScore))
 	}
 
 	// ── Verdict ───────────────────────────────────────────────────────────────
@@ -401,10 +595,16 @@ func (o *ONNXScanner) initBERT(modelData, tokData []byte) error {
 	}
 
 	classes := outputClassCount(modelData, 4)
+	if classes < 2 {
+		session.Destroy() //nolint:errcheck
+		return fmt.Errorf("bert model has %d output classes, want at least 2", classes)
+	}
 	o.mu.Lock()
 	o.bertSession = session
 	o.bertTokenizer = tk
 	o.bertClasses = classes
+	o.urlModelSHA = sha256Hex(modelData)
+	o.urlTokenizerSHA = sha256Hex(tokData)
 	o.mu.Unlock()
 	return nil
 }
@@ -447,6 +647,13 @@ func (o *ONNXScanner) runBERT(text string) (float32, error) {
 	encoding, err := tk.EncodeSingle(text, true)
 	if err != nil {
 		return 0, fmt.Errorf("tokenize: %w", err)
+	}
+	if len(encoding.Ids) > bertMaxTokens {
+		o.countTruncatedURL()
+		if o.log != nil {
+			o.log.Debug("onnx: url truncated to the model maximum",
+				"tokens", len(encoding.Ids), "max", bertMaxTokens)
+		}
 	}
 
 	inputIDs, attMask := bertInputs(encoding.Ids, encoding.AttentionMask)
@@ -526,9 +733,14 @@ func (o *ONNXScanner) initDGA(data []byte) error {
 		return fmt.Errorf("dga session: %w", err)
 	}
 	classes := outputClassCount(data, 2)
+	if classes < 2 {
+		session.Destroy() //nolint:errcheck
+		return fmt.Errorf("dga model has %d output classes, want at least 2", classes)
+	}
 	o.mu.Lock()
 	o.dgaSession = session
 	o.dgaClasses = classes
+	o.dgaModelSHA = sha256Hex(data)
 	o.mu.Unlock()
 	return nil
 }
@@ -657,6 +869,68 @@ func normalizeHost(host string) string {
 }
 
 // ── Utilities ─────────────────────────────────────────────────────────────────
+
+// countTruncatedURL records a URL whose token sequence exceeded the model
+// maximum. The input was still scored (first 511 tokens + final [SEP]).
+func (o *ONNXScanner) countTruncatedURL() {
+	o.mu.Lock()
+	o.truncatedURLs++
+	o.mu.Unlock()
+	metrics.AITruncatedURLsTotal.Inc()
+}
+
+// countIDN records an IDN or punycode URL host.
+func (o *ONNXScanner) countIDN(rawURL string) {
+	if !isIDNURL(rawURL) {
+		return
+	}
+	o.mu.Lock()
+	o.idnURLs++
+	o.mu.Unlock()
+	metrics.AIIDNURLsTotal.Inc()
+}
+
+// countGreylisted records a URL/domain skipped via the Tranco list.
+func (o *ONNXScanner) countGreylisted() {
+	o.mu.Lock()
+	o.greylisted++
+	o.mu.Unlock()
+	metrics.AIGreylistedTotal.Inc()
+}
+
+// countInferenceError records a failed inference for scanner ("url"/"dga").
+func (o *ONNXScanner) countInferenceError(scanner string) {
+	o.mu.Lock()
+	o.inferenceErrors++
+	o.mu.Unlock()
+	metrics.AIInferenceErrorsTotal.WithLabelValues(scanner).Inc()
+}
+
+// isIDNURL reports whether the URL host is an internationalised domain name,
+// either Unicode ("日本語.jp") or already punycoded ("xn--...").
+func isIDNURL(rawURL string) bool {
+	host := extractDomain(rawURL)
+	if host == "" {
+		return false
+	}
+	for _, r := range host {
+		if r > 127 {
+			return true
+		}
+	}
+	for _, label := range strings.Split(host, ".") {
+		if strings.HasPrefix(label, "xn--") {
+			return true
+		}
+	}
+	return false
+}
+
+// sha256Hex returns the lowercase hex SHA-256 of data.
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return fmt.Sprintf("%x", sum)
+}
 
 // encodeDomainChars maps domain characters to integer indices for the DGA CNN.
 // Matches CHARS/CHAR2IDX in Reynier/dga-cnn model.py:

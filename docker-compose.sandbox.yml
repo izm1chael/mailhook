@@ -2,33 +2,57 @@
 #
 #   docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d
 #
-# It adds mocksandbox, a deterministic CAPE-like API double, on the private
-# backend network and points MailHook at it. The mock NEVER executes a sample:
-# it derives a score and signatures from simple content cues (EICAR string,
-# suspicious PE imports, PDF JavaScript). It exists to prove the submit/poll/
-# report wiring end to end - not to analyse real malware.
+# By default it adds mocksandbox, a deterministic CAPE-like API double, on the
+# private backend network and points MailHook at it. The mock NEVER executes a
+# sample: it derives a score and signatures from simple content cues (EICAR
+# string, suspicious PE imports, PDF JavaScript). It exists to prove the
+# submit/poll/report wiring end to end - not to analyse real malware.
 #
-# For real detonation do NOT run this file. Point MAILHOOK_SANDBOX_URL at a
-# CAPEv2 instance on its own KVM host (never MailHook's host) or at a
-# commercial API, and start only the base stack. See docs/SANDBOX.md.
+# The msbsandbox service is the real thing: it detonates artifacts in
+# microsandbox microVMs and is opt-in through a compose profile. It needs
+# /dev/kvm, the microsandbox runtime on the host
+# (curl -fsSL https://install.microsandbox.dev | sh) and a KVM-capable host:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.sandbox.yml \
+#     --profile msbsandbox up -d
+#   # then point MailHook at it and restart:
+#   MAILHOOK_SANDBOX_URL=http://msbsandbox:8091 \
+#     docker compose ... up -d mailhook
+#
+# Never detonate real malware in a container that shares the MailHook host
+# without treating that host as compromised: a microVM has its own kernel, but
+# KVM and the container host are still the security boundary. See
+# docs/SANDBOX.md.
 #
 # The mock assumes MailHook's default auth shape (Authorization: Bearer <key>).
 # Values can be overridden in .env:
+#   MAILHOOK_SANDBOX_URL                 # default http://mocksandbox:8090
 #   MAILHOOK_SANDBOX_API_KEY              # optional shared key
 #   MAILHOOK_SANDBOX_POLL_INTERVAL        # default 2s here
 #   MAILHOOK_SANDBOX_TIMEOUT             # default 30s here
 #   MAILHOOK_SANDBOX_MOCK_PENDING_POLLS  # default 1
 #   MAILHOOK_SANDBOX_MOCK_SCORE_DELAY    # default 0s
+#   MAILHOOK_SANDBOX_MSB_IMAGE           # default alpine:3.20
+#   MAILHOOK_SANDBOX_MSB_EXEC_TIMEOUT    # default 60s
+#   MAILHOOK_SANDBOX_MSB_MEMORY_MB       # default 512
+#   MAILHOOK_SANDBOX_MSB_CPUS            # default 1
+#   MAILHOOK_SANDBOX_MSB_NETWORK         # default none (or allowlist)
+#   MAILHOOK_SANDBOX_MSB_ALLOW_HOSTS     # allowlist entries
+#   MAILHOOK_SANDBOX_MSB_ANALYSIS_COMMAND
+#   MSB_HOME                            # host runtime dir, default $HOME/.microsandbox
+#   MSB_UID / MSB_GID                   # host user owning MSB_HOME, default 1000
+#   KVM_GID                             # host kvm group id, default 993
 
 services:
   mailhook:
     environment:
-      MAILHOOK_SANDBOX_URL: http://mocksandbox:8090
-      # The mock is on the private Docker network, so its hostname must be
-      # exempt from the SSRF guard. Only allowlist hosts you control.
-      MAILHOOK_SANDBOX_ALLOW_PRIVATE_HOSTS: mocksandbox
-      # Keep the client and the mock in sync: the mock only understands the
-      # default Authorization/Bearer scheme.
+      MAILHOOK_SANDBOX_URL: ${MAILHOOK_SANDBOX_URL:-http://mocksandbox:8090}
+      # The sandbox hostname is on the private Docker network, so it must be
+      # exempt from the SSRF guard. Both names are compose-controlled; only
+      # allowlist hosts you control.
+      MAILHOOK_SANDBOX_ALLOW_PRIVATE_HOSTS: ${MAILHOOK_SANDBOX_ALLOW_PRIVATE_HOSTS:-mocksandbox,msbsandbox}
+      # Keep the client and the sandbox in sync: both services only understand
+      # the default Authorization/Bearer scheme.
       MAILHOOK_SANDBOX_API_KEY_HEADER: Authorization
       MAILHOOK_SANDBOX_API_KEY_PREFIX: "Bearer "
       MAILHOOK_SANDBOX_API_KEY: ${MAILHOOK_SANDBOX_API_KEY:-}
@@ -67,6 +91,80 @@ services:
           cpus: "0.5"
           # The sample store is capped at 128 MiB of retained artifacts.
           memory: 512m
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Real detonation in a microVM, opt-in with --profile msbsandbox. Each
+  # submitted artifact boots an ephemeral microsandbox guest (own Linux kernel
+  # via libkrun), runs there under a hard timeout, and is destroyed.
+  msbsandbox:
+    profiles: ["msbsandbox"]
+    build:
+      context: ./app
+      dockerfile: Dockerfile.sandbox
+      target: msbsandbox
+    container_name: mailhook-msbsandbox
+    restart: unless-stopped
+    # Must own the mounted runtime (~/.microsandbox is 0700). Override when the
+    # host user is not 1000.
+    user: "${MSB_UID:-1000}:${MSB_GID:-1000}"
+    command:
+      - "-addr"
+      - ":8091"
+      - "-api-key"
+      - "${MAILHOOK_SANDBOX_API_KEY:-}"
+      - "-image"
+      - "${MAILHOOK_SANDBOX_MSB_IMAGE:-alpine:3.20}"
+      - "-timeout"
+      - "${MAILHOOK_SANDBOX_MSB_EXEC_TIMEOUT:-60s}"
+      - "-memory-mb"
+      - "${MAILHOOK_SANDBOX_MSB_MEMORY_MB:-512}"
+      - "-cpus"
+      - "${MAILHOOK_SANDBOX_MSB_CPUS:-1}"
+      - "-network"
+      - "${MAILHOOK_SANDBOX_MSB_NETWORK:-none}"
+      - "-allow-host"
+      - "${MAILHOOK_SANDBOX_MSB_ALLOW_HOSTS:-}"
+      - "-analysis-command"
+      - "${MAILHOOK_SANDBOX_MSB_ANALYSIS_COMMAND:-}"
+    devices:
+      # The guest kernel runs on KVM: without /dev/kvm there is no microVM.
+      - "/dev/kvm:/dev/kvm"
+    group_add:
+      # Host kvm group (getent group kvm); override KVM_GID when it differs.
+      - "${KVM_GID:-993}"
+    environment:
+      # Reuse the runtime installed on the host and keep its generated state
+      # in the container's tmpfs (the mount below is read-only).
+      MSB_PATH: /opt/msb-runtime/bin/msb
+      MSB_LIBKRUNFW_PATH: /opt/msb-runtime/lib/libkrunfw.so.5
+      MSB_HOME: /tmp/msb-home
+    volumes:
+      - "${MSB_HOME:-${HOME}/.microsandbox}:/opt/msb-runtime:ro"
+    tmpfs:
+      # MSB_HOME lives here: the SDK extracts and dlopens its FFI library, and
+      # msb caches OCI images here, so /tmp must be writable and exec-able.
+      - /tmp:rw,exec,size=2g
+    # Loopback-only port for manual curl; drop it if the host port is taken.
+    ports:
+      - "127.0.0.1:8091:8091"
+    networks:
+      - backend
+    security_opt:
+      - no-new-privileges:true
+    # KVM access is a device permission, not a capability. An allowlist
+    # network policy may additionally need /dev/net/tun and NET_ADMIN.
+    cap_drop:
+      - ALL
+    deploy:
+      resources:
+        limits:
+          # Each detonation is one microVM (512 MiB default) plus msb.
+          cpus: "4"
+          memory: 6g
     logging:
       driver: "json-file"
       options:

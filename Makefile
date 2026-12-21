@@ -217,3 +217,21 @@ setup-password:
 	else \
 	  echo "error: need htpasswd (apache2-utils), python3-bcrypt, or docker" >&2; exit 1; \
 	fi
+
+# ─── AI model lock ──────────────────────────────────────────────────────────
+# Pin the model files, upstream revisions, runtime contract and evaluation
+# digests. Regenerate after changing models or preprocessing; CI runs
+# models-verify. See docs/AI-TIER.md.
+.PHONY: models-lock models-verify
+
+models-lock:
+	cd $(APP_DIR) && go run ./cmd/modelock -gen \
+	  -models-dir scanners/models \
+	  -corpus scanners/testdata/ai_eval_samples.csv \
+	  -lock models.lock.json
+
+models-verify:
+	cd $(APP_DIR) && go run ./cmd/modelock -verify \
+	  -models-dir scanners/models \
+	  -corpus scanners/testdata/ai_eval_samples.csv \
+	  -lock models.lock.json

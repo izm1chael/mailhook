@@ -37,9 +37,13 @@ email URLs ─► up to 3 http(s) URLs, deduplicated
                 │
                 ▼
    annotate forms/iframes, snapshot DOM, screenshot
-                │
-                ▼
+                │                         │
+                │                         ▼ (when OCR is enabled)
+                │              OCR sidecar: POST /ocr ─► Tesseract
+                │                         │
+                ▼                         ▼
    analyzePageDOM (shared with pageanalysis) + headless-only checks
+   + analyzeOCRText (URLs, login lexicon, brand text)
 ```
 
 ## SSRF guarantees
@@ -103,6 +107,8 @@ Per rendered URL (stored in `scans.headless_results`):
 | blocked hosts | 10 |
 | visible password inputs, resolved form actions, iframe sources | forms/iframes 32 |
 | dialogs dismissed, DOM mutations, navigation redirect count | counters |
+| OCR text | 64 KiB, analysis only (not persisted) |
+| OCR metadata | `ocr_bytes` size, `ocr_failed` flag |
 
 ## Signal tokens
 
@@ -118,6 +124,10 @@ Per rendered URL (stored in `scans.headless_results`):
 | `headless_many_resource_domains` | 15 | ≥12 registrable resource domains |
 | `headless_login_form_http` | 25 | visible password form over plaintext HTTP |
 | `headless_dialog_flood` | 10 | five or more dialogs dismissed |
+| `headless_ocr_url` | 20 | OCR text contains an http(s) URL |
+| `headless_ocr_credential_terms` | 15 | OCR text contains a login/credential term |
+| `headless_ocr_brand_text` | 20 | OCR text names a protected brand off-brand (raw or confusable skeleton) |
+| `headless_ocr_failed` | 1 | the OCR request failed; informational only |
 
 Classification shares `classifyPageSignals` with `pageanalysis`: a single weak
 signal stays clean, two strong signals or a high combined score is suspicious,
@@ -132,7 +142,86 @@ Disabled, no URLs, cancelled context, missing browser, failed start, no tab, or
 every page failing all produce a **skip** with a clear detail. Never an error:
 the pipeline treats scanner errors as engine failures, and a browser is
 optional enrichment. Partial success still analyses the rendered pages and
-reports the rendered count. A screenshot failure never fails a scan.
+reports the rendered count. A screenshot failure never fails a scan, and an
+OCR failure only adds the informational `headless_ocr_failed` token.
+
+## OCR
+
+When `MAILHOOK_OCR_ENABLED=true`, every screenshot headless captured (at most
+one per rendered URL, so at most `MAILHOOK_HEADLESS_MAX_URLS` per message) is
+POSTed to an OCR sidecar and the extracted text goes through the same text
+helpers as the DOM pass: http(s) URL extraction, the login lexicon and the
+protected-brand checks (raw label and Unicode confusable skeleton). It catches
+text painted as pixels (canvas, images, custom fonts) and on-screen credential
+cues the DOM hides.
+
+### Privacy
+
+The screenshot leaves the MailHook process but not the deployment: it is sent
+to `MAILHOOK_OCR_ENDPOINT` over the private backend network, with a 10 s
+timeout and a 2 MiB cap. The extracted text is analysed in memory and is
+**not** stored in `scans.headless_results` (only its byte count and a failure
+flag are); the PNG stays under `<data>/headless` as before. OCR never contacts
+an external service.
+
+MailHook settings (all process-lifetime, like the headless settings):
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `MAILHOOK_OCR_ENABLED` | `false` | needs headless rendering and an endpoint |
+| `MAILHOOK_OCR_ENDPOINT` | empty | sidecar base URL, e.g. `http://ocr:8080`; required when enabled |
+| `MAILHOOK_OCR_TIMEOUT` | `10s` | per screenshot |
+| `MAILHOOK_OCR_MAX_BYTES` | `2097152` | hard cap 2 MiB |
+| `MAILHOOK_OCR_LANGUAGES` | `eng` | comma-separated Tesseract codes sent to the sidecar |
+
+### Sidecar
+
+`app/cmd/ocrsidecar` is a small Go HTTP server around Tesseract. It accepts
+only PNG/JPEG/TIFF/WebP (checked by magic bytes, not the Content-Type header),
+enforces the size cap, writes a 0600 temp file, runs
+`tesseract <file> stdout -l <lang>` with a context timeout (argument list,
+never a shell) and removes the file.
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `-addr` | `:8080` | listen address |
+| `-lang` | `eng` | default Tesseract language(s), `eng+deu` |
+| `-max-bytes` | `2097152` | maximum image size |
+| `-tesseract` | `tesseract` | binary path or PATH name |
+| `-timeout` | `10s` | per-image OCR timeout |
+| `-healthcheck` | `false` | probe `/healthz` and exit |
+
+API:
+
+- `POST /ocr` with the raw image body. Optional `?lang=eng+deu` overrides the
+  server language. Success: `200 {"text": "...", "language": "eng"}`.
+  Failures: `{"error": "..."}` with `400`, `413`, `415`, `429`, `502` or `504`.
+- `GET /healthz`: `200 {"status": "ok"}`.
+
+Run it locally with `go run ./cmd/ocrsidecar -addr :8080 -lang eng` (Tesseract
+must be installed), or use the overlay:
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.ocr.yml up -d
+```
+
+`app/Dockerfile.ocr` is Debian slim plus `tesseract-ocr` and the language
+packs; it runs as a non-root user with no capabilities and is read-only
+friendly (only `/tmp` is writable).
+
+### Accuracy
+
+Tesseract is decent on clean, high-contrast text and weak on the typical
+phishing screenshot: low contrast, gradients, small text and stylised logos
+often produce garbage. OCR tokens are therefore corroborating, not decisive,
+and a failed OCR is informational. PP-OCRv5 (ONNX) is the planned accuracy
+upgrade; the MailHook side only speaks HTTP, so the sidecar can be replaced
+without touching the gateway.
+
+### QR codes
+
+QR codes in screenshots are not OCR'd: `barcode` and `pdfqr` already decode QR
+with gozxing, and running OCR over a QR image only produces noise.
 
 ## Configuration
 
@@ -150,10 +239,10 @@ reports the rendered count. A screenshot failure never fails a scan.
 | `MAILHOOK_HEADLESS_NO_SANDBOX` | `false` | needed in some containers |
 | `MAILHOOK_HEADLESS_PROFILE_ROOT` | `$HOME/.cache/mailhook/headless` | never `/tmp` with the snap |
 | `MAILHOOK_HEADLESS_BRAND_ICONS` | empty | favicon URL substrings |
-| `MAILHOOK_HEADLESS_OCR` | `false` | reserved; OCR is not implemented |
 
 All headless settings are process-lifetime: changing them reports a
-restart-required key on config reload.
+restart-required key on config reload. The OCR settings are separate and
+documented in the OCR section above.
 
 ## Health
 
@@ -167,7 +256,11 @@ Hermetic proxy and analyser tests always run:
 
 ```sh
 go test ./scanners/ -race -count=1
+go test ./cmd/ocrsidecar/ -race -count=1
 ```
+
+The OCR tests use a fake OCR client in the scanner tests and a fake
+`tesseract` shell script in the sidecar tests, so they never need Tesseract.
 
 Browser integration tests need a Chromium:
 
@@ -184,8 +277,9 @@ removed, no child process left).
 
 ## Limitations
 
-- OCR of rendered pixels is not implemented (`MAILHOOK_HEADLESS_OCR` is
-  reserved and must stay false).
+- OCR accuracy is Tesseract's: weak on low-contrast screenshots, and text
+  inside images/logos is often unreadable. OCR tokens are corroborating only.
+- QR codes are decoded by `barcode`/`pdfqr`, never by OCR.
 - Only the first five dialogs are tolerated; a sixth stops that page.
 - The rendered DOM is not persisted, only its size and the derived signals.
 - The browser context is disposed after each page; there is no cookie or

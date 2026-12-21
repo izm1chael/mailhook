@@ -1,6 +1,10 @@
 package scanners
 
-import "math"
+import (
+	"fmt"
+	"math"
+	"strings"
+)
 
 // PlattCalibration rescales a raw model probability so that it behaves like a
 // calibrated probability. It is the classic two-parameter Platt scaling:
@@ -22,6 +26,58 @@ var IdentityCalibration = PlattCalibration{A: 1}
 // IsIdentity reports whether the calibration is a no-op.
 func (c PlattCalibration) IsIdentity() bool {
 	return c.A == 0 || (c.A == 1 && c.B == 0)
+}
+
+// Validate reports whether the calibration can be applied safely. The zero
+// value ({}) is the identity and is valid. A non-zero calibration needs a
+// finite, strictly positive A: a negative A inverts the score ranking, so
+// benign URLs would be flagged and malicious ones cleared, and A == 0 with a
+// non-zero B maps every score to the same constant.
+func (c PlattCalibration) Validate() error {
+	return ValidateCalibration(c)
+}
+
+// ValidateCalibration validates a Platt calibration. See
+// PlattCalibration.Validate.
+func ValidateCalibration(c PlattCalibration) error {
+	if math.IsNaN(c.A) || math.IsInf(c.A, 0) || math.IsNaN(c.B) || math.IsInf(c.B, 0) {
+		return fmt.Errorf("calibration A=%v B=%v: parameters must be finite", c.A, c.B)
+	}
+	if c.A == 0 && c.B == 0 {
+		return nil // zero value: identity
+	}
+	if c.A <= 0 {
+		return fmt.Errorf("calibration A=%v: A must be > 0 (a non-positive A inverts or flattens the ranking)", c.A)
+	}
+	return nil
+}
+
+// normalizeAIScannerName maps the accepted sub-scanner names onto "url"/"dga".
+// It is shared by the ai scanner and the non-ai stub so both builds accept the
+// same names.
+func normalizeAIScannerName(name string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "url", "bert":
+		return "url", true
+	case "dga", "domain":
+		return "dga", true
+	default:
+		return "", false
+	}
+}
+
+// validateThreshold validates one decision threshold. It is shared by the ai
+// scanner and the non-ai stub.
+func validateThreshold(name string, v float64) error {
+	if !(v > 0 && v < 1) {
+		return fmt.Errorf("%s threshold must be in (0,1), got %g", name, v)
+	}
+	// The scanner stores float32: a value that rounds to 0 or 1 would disable
+	// (or always fire) the detector even though the float64 input looked valid.
+	if f := float32(v); f <= 0 || f >= 1 {
+		return fmt.Errorf("%s threshold %g is not representable in (0,1)", name, v)
+	}
+	return nil
 }
 
 // Apply maps a raw probability through the calibration. Values outside [0,1]

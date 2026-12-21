@@ -1,0 +1,64 @@
+# Opt-in OCR overlay for headless screenshot analysis. Use it together with
+# the base compose file:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.ocr.yml up -d
+#
+# It adds an `ocr` sidecar (Tesseract behind a tiny HTTP server) on the private
+# backend network and points MailHook at it. Screenshots are POSTed there and
+# never leave the deployment. MailHook still needs MAILHOOK_HEADLESS_ENABLED=true:
+# OCR text is only produced from headless screenshots.
+#
+# MAILHOOK_OCR_LANGUAGES is used both for the installed Tesseract packs (plus
+# osd) and for the sidecar's default language; comma or plus separated lists
+# work ("eng,deu" is sent to Tesseract as "eng+deu").
+
+services:
+  mailhook:
+    environment:
+      MAILHOOK_OCR_ENABLED: "true"
+      MAILHOOK_OCR_ENDPOINT: http://ocr:8080
+      MAILHOOK_OCR_TIMEOUT: ${MAILHOOK_OCR_TIMEOUT:-10s}
+      MAILHOOK_OCR_MAX_BYTES: ${MAILHOOK_OCR_MAX_BYTES:-2097152}
+      MAILHOOK_OCR_LANGUAGES: ${MAILHOOK_OCR_LANGUAGES:-eng}
+
+  ocr:
+    build:
+      context: ./app
+      dockerfile: Dockerfile.ocr
+      args:
+        # osd is the orientation/script detector, always useful.
+        TESSERACT_LANGS: ${MAILHOOK_OCR_LANGUAGES:-eng} osd
+    container_name: mailhook-ocr
+    restart: unless-stopped
+    command:
+      - "-addr"
+      - ":8080"
+      - "-lang"
+      - "${MAILHOOK_OCR_LANGUAGES:-eng}"
+      - "-max-bytes"
+      - "${MAILHOOK_OCR_MAX_BYTES:-2097152}"
+    networks:
+      - backend
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ocrsidecar", "-healthcheck", "-addr", "127.0.0.1:8080"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512m
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -32,6 +32,7 @@ require (
 	github.com/richardlehane/mscfb v1.0.10
 	github.com/rivo/uniseg v0.4.7
 	github.com/sugarme/tokenizer v0.3.0
+	github.com/superradcompany/microsandbox/sdk/go v0.8.7
 	github.com/yalue/onnxruntime_go v1.30.1
 	golang.org/x/crypto v0.59.0
 	golang.org/x/image v0.49.0
@@ -117,6 +118,7 @@ require (
 	github.com/spf13/afero v1.15.0 // indirect
 	github.com/ssor/bom v0.0.0-20170718123548-6386211fdfcf // indirect
 	github.com/sugarme/regexpset v0.0.0-20200920021344-4d4ec8eaf93c // indirect
+	github.com/superradcompany/microsandbox/sdk/go/core v0.8.7 // indirect
 	github.com/tinylib/msgp v1.6.4 // indirect
 	github.com/ulikunitz/xz v0.5.15 // indirect
 	github.com/x448/float16 v0.8.4 // indirect

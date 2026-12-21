@@ -747,26 +747,328 @@ func ECE(samples []ScoredSample, bins int) float64 {
 	return ece
 }
 
+// AdaptiveReliabilityBins bins samples into equal-mass (equal-count) bins:
+// every bin holds about len(samples)/bins samples, ordered by score. Unlike
+// equal-width bins this keeps bins populated when scores cluster near 0 or 1,
+// at the cost of making the bin edges data-dependent. Ties may be split across
+// neighbouring bins; the order is deterministic (stable sort by score).
+func AdaptiveReliabilityBins(samples []ScoredSample, bins int) []CalibrationBin {
+	if bins <= 0 {
+		bins = DefaultECEBins
+	}
+	if len(samples) == 0 {
+		return nil
+	}
+	ordered := append([]ScoredSample(nil), samples...)
+	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].Score < ordered[j].Score })
+
+	n := len(ordered)
+	out := make([]CalibrationBin, 0, bins)
+	for i := 0; i < bins; i++ {
+		lo := i * n / bins
+		hi := (i + 1) * n / bins
+		if lo >= hi {
+			continue
+		}
+		chunk := ordered[lo:hi]
+		var conf, hit float64
+		for _, s := range chunk {
+			conf += s.Score
+			if s.Label {
+				hit++
+			}
+		}
+		out = append(out, CalibrationBin{
+			Low:        chunk[0].Score,
+			High:       chunk[len(chunk)-1].Score,
+			Count:      len(chunk),
+			Confidence: conf / float64(len(chunk)),
+			Accuracy:   hit / float64(len(chunk)),
+		})
+	}
+	return out
+}
+
+// AdaptiveECE is the expected calibration error over equal-mass bins. It is
+// less sensitive than ECE to a skewed score distribution and is the preferred
+// calibration summary for a rare-positive security corpus.
+func AdaptiveECE(samples []ScoredSample, bins int) float64 {
+	if len(samples) == 0 {
+		return 0
+	}
+	var ece float64
+	for _, b := range AdaptiveReliabilityBins(samples, bins) {
+		ece += float64(b.Count) / float64(len(samples)) * math.Abs(b.Confidence-b.Accuracy)
+	}
+	return ece
+}
+
+// CalibrationInTheLarge is the mean predicted score minus the observed
+// prevalence (calibration slope fixed at 1). Positive means the model is
+// over-confident on average, negative under-confident. It is 0 for an empty
+// set.
+func CalibrationInTheLarge(samples []ScoredSample) float64 {
+	if len(samples) == 0 {
+		return 0
+	}
+	var sum float64
+	var positives int
+	for _, s := range samples {
+		sum += s.Score
+		if s.Label {
+			positives++
+		}
+	}
+	n := float64(len(samples))
+	return sum/n - float64(positives)/n
+}
+
+// ── Conformal threshold ────────────────────────────────────────────────────
+
+// ConformalResult is the split-conformal operating point at a target false
+// positive rate alpha, with the achieved recall and the empirical FPR plus
+// its 95% Wilson and Clopper-Pearson intervals.
+type ConformalResult struct {
+	Alpha             float64            `json:"alpha"`
+	N                 int                `json:"n"`    // benign calibration samples
+	Rank              int                `json:"rank"` // ceil((n+1)(1-alpha))
+	Threshold         float64            `json:"threshold"`
+	Recall            float64            `json:"recall"`
+	FPR               float64            `json:"fpr"`
+	FPRWilson         ConfidenceInterval `json:"fpr_wilson"`
+	FPRClopperPearson ConfidenceInterval `json:"fpr_clopper_pearson"`
+}
+
+// ConformalThreshold picks the decision threshold as the
+// ceil((n+1)(1-alpha))-th smallest benign score, the split-conformal quantile
+// that keeps the false-positive rate at or below alpha with probability
+// 1-alpha on exchangeable data. Samples are predicted positive when their
+// score is strictly greater than the threshold, matching ONNXScanner.Scan.
+// The interval fields describe the measured FPR on the same benign scores.
+func ConformalThreshold(samples []ScoredSample, alpha float64) (ConformalResult, error) {
+	if !(alpha > 0 && alpha < 1) {
+		return ConformalResult{}, fmt.Errorf("conformal alpha must be in (0,1), got %g", alpha)
+	}
+	var benign []float64
+	maxScore := math.Inf(-1)
+	for _, s := range samples {
+		if s.Score > maxScore {
+			maxScore = s.Score
+		}
+		if !s.Label {
+			benign = append(benign, s.Score)
+		}
+	}
+	n := len(benign)
+	if n == 0 {
+		return ConformalResult{}, fmt.Errorf("conformal threshold needs at least one benign sample")
+	}
+	sort.Float64s(benign)
+	rank := int(math.Ceil(float64(n+1) * (1 - alpha)))
+	res := ConformalResult{Alpha: alpha, N: n, Rank: rank}
+	if rank > n {
+		// Too few benign samples to certify alpha: nothing may be flagged.
+		res.Threshold = math.Nextafter(maxScore, math.Inf(1))
+	} else {
+		res.Threshold = benign[rank-1]
+	}
+
+	var tp, positives, falsePositives int
+	for _, s := range samples {
+		if s.Score <= res.Threshold {
+			continue
+		}
+		if s.Label {
+			tp++
+		} else {
+			falsePositives++
+		}
+	}
+	for _, s := range samples {
+		if s.Label {
+			positives++
+		}
+	}
+	if positives > 0 {
+		res.Recall = float64(tp) / float64(positives)
+	}
+	res.FPR = float64(falsePositives) / float64(n)
+	res.FPRWilson = WilsonInterval(falsePositives, n, 0.95)
+	res.FPRClopperPearson = ClopperPearsonInterval(falsePositives, n, 0.95)
+	return res, nil
+}
+
+// ── Binomial proportion intervals ──────────────────────────────────────────
+
+// WilsonInterval is the Wilson score interval for a binomial proportion at the
+// given confidence (for example 0.95). It is well behaved for small n and
+// proportions near 0 or 1, where the normal approximation is not.
+func WilsonInterval(successes, n int, confidence float64) ConfidenceInterval {
+	if n <= 0 {
+		return ConfidenceInterval{}
+	}
+	z := normalQuantile((1 + confidence) / 2)
+	p := float64(successes) / float64(n)
+	nf := float64(n)
+	denom := 1 + z*z/nf
+	center := (p + z*z/(2*nf)) / denom
+	half := z / denom * math.Sqrt(p*(1-p)/nf+z*z/(4*nf*nf))
+	low, high := center-half, center+half
+	// The exact endpoints are 0 and 1; the formula leaves rounding noise.
+	if successes <= 0 {
+		low = 0
+	}
+	if successes >= n {
+		high = 1
+	}
+	return ConfidenceInterval{Low: clamp01(low), High: clamp01(high)}
+}
+
+// ClopperPearsonInterval is the exact (Beta-based) interval for a binomial
+// proportion at the given confidence. It is conservative: the coverage is at
+// least the requested confidence.
+func ClopperPearsonInterval(successes, n int, confidence float64) ConfidenceInterval {
+	if n <= 0 {
+		return ConfidenceInterval{}
+	}
+	if successes < 0 {
+		successes = 0
+	}
+	if successes > n {
+		successes = n
+	}
+	alpha := 1 - confidence
+	k, nf := float64(successes), float64(n)
+	lo, hi := 0.0, 1.0
+	if successes > 0 {
+		lo = betaQuantile(alpha/2, k, nf-k+1)
+	}
+	if successes < n {
+		hi = betaQuantile(1-alpha/2, k+1, nf-k)
+	}
+	return ConfidenceInterval{Low: clamp01(lo), High: clamp01(hi)}
+}
+
+func clamp01(v float64) float64 {
+	switch {
+	case v < 0:
+		return 0
+	case v > 1:
+		return 1
+	default:
+		return v
+	}
+}
+
+// normalQuantile is the inverse standard normal CDF.
+func normalQuantile(p float64) float64 {
+	return math.Sqrt2 * math.Erfinv(2*p-1)
+}
+
+// betaQuantile inverts the regularized incomplete beta function by bisection.
+func betaQuantile(p, a, b float64) float64 {
+	lo, hi := 0.0, 1.0
+	for i := 0; i < 200; i++ {
+		mid := (lo + hi) / 2
+		if regularizedIncompleteBeta(mid, a, b) < p {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return (lo + hi) / 2
+}
+
+// regularizedIncompleteBeta is I_x(a,b), evaluated with the continued-fraction
+// expansion (Numerical Recipes, betacf).
+func regularizedIncompleteBeta(x, a, b float64) float64 {
+	if x <= 0 {
+		return 0
+	}
+	if x >= 1 {
+		return 1
+	}
+	lg, _ := math.Lgamma(a + b)
+	lgA, _ := math.Lgamma(a)
+	lgB, _ := math.Lgamma(b)
+	front := math.Exp(lg - lgA - lgB + a*math.Log(x) + b*math.Log1p(-x))
+	if x < (a+1)/(a+b+2) {
+		return front * betaContinuedFraction(a, b, x) / a
+	}
+	return 1 - front*betaContinuedFraction(b, a, 1-x)/b
+}
+
+func betaContinuedFraction(a, b, x float64) float64 {
+	const (
+		maxIter = 200
+		eps     = 1e-14
+		fpMin   = 1e-300
+	)
+	qab, qap, qam := a+b, a+1, a-1
+	c := 1.0
+	d := 1 - qab*x/qap
+	if math.Abs(d) < fpMin {
+		d = fpMin
+	}
+	d = 1 / d
+	h := d
+	for m := 1; m <= maxIter; m++ {
+		mf := float64(m)
+		m2 := 2 * mf
+		aa := mf * (b - mf) * x / ((qam + m2) * (a + m2))
+		d = 1 + aa*d
+		if math.Abs(d) < fpMin {
+			d = fpMin
+		}
+		c = 1 + aa/c
+		if math.Abs(c) < fpMin {
+			c = fpMin
+		}
+		d = 1 / d
+		h *= d * c
+		aa = -(a + mf) * (qab + mf) * x / ((a + m2) * (qap + m2))
+		d = 1 + aa*d
+		if math.Abs(d) < fpMin {
+			d = fpMin
+		}
+		c = 1 + aa/c
+		if math.Abs(c) < fpMin {
+			c = fpMin
+		}
+		d = 1 / d
+		delta := d * c
+		h *= delta
+		if math.Abs(delta-1) < eps {
+			break
+		}
+	}
+	return h
+}
+
 // SummaryMetrics collects threshold-independent metrics for one scored set.
 // Recall fields are 0 when the metric is not measurable (for example no
 // negatives).
 type SummaryMetrics struct {
-	AP                  float64 `json:"ap"`
-	ROCAUC              float64 `json:"roc_auc"`
-	Brier               float64 `json:"brier"`
-	ECE                 float64 `json:"ece"`
-	RecallAtFPR0001     float64 `json:"recall_at_fpr_0_001"`
-	RecallAtFPR001      float64 `json:"recall_at_fpr_0_01"`
-	PrecisionAtRecall09 float64 `json:"precision_at_recall_0_9"`
+	AP                    float64 `json:"ap"`
+	ROCAUC                float64 `json:"roc_auc"`
+	Brier                 float64 `json:"brier"`
+	ECE                   float64 `json:"ece"`
+	AdaptiveECE           float64 `json:"adaptive_ece"`
+	CalibrationInTheLarge float64 `json:"calibration_in_the_large"`
+	RecallAtFPR0001       float64 `json:"recall_at_fpr_0_001"`
+	RecallAtFPR001        float64 `json:"recall_at_fpr_0_01"`
+	PrecisionAtRecall09   float64 `json:"precision_at_recall_0_9"`
 }
 
 // ComputeSummary computes the threshold-independent metrics used in reports.
 func ComputeSummary(samples []ScoredSample) SummaryMetrics {
 	s := SummaryMetrics{
-		AP:     AveragePrecision(samples),
-		ROCAUC: ROCAUC(samples),
-		Brier:  BrierScore(samples),
-		ECE:    ECE(samples, DefaultECEBins),
+		AP:                    AveragePrecision(samples),
+		ROCAUC:                ROCAUC(samples),
+		Brier:                 BrierScore(samples),
+		ECE:                   ECE(samples, DefaultECEBins),
+		AdaptiveECE:           AdaptiveECE(samples, DefaultECEBins),
+		CalibrationInTheLarge: CalibrationInTheLarge(samples),
 	}
 	if r, _, ok := RecallAtFPR(samples, 0.001); ok {
 		s.RecallAtFPR0001 = r

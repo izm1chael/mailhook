@@ -127,6 +127,65 @@ var (
 		},
 		[]string{"result"},
 	)
+
+	// ── AI (ONNX) scanner ────────────────────────────────────────────────────
+	// Labels are bounded: scanner is "url" or "dga"; skip reasons come from
+	// the fixed set in scanners (disabled, no_model, context_cancelled).
+
+	// mailhook_ai_score — highest calibrated score of the last scan
+	AIScore = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Name: "mailhook_ai_score",
+			Help: "Highest calibrated score produced by the last scan of an AI sub-scanner.",
+		},
+		[]string{"scanner"},
+	)
+
+	// mailhook_ai_skipped_total — sub-scans skipped by reason
+	AISkippedTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "mailhook_ai_skipped_total",
+			Help: "AI sub-scans skipped, by sub-scanner and reason.",
+		},
+		[]string{"scanner", "reason"},
+	)
+
+	// mailhook_ai_inference_errors_total — failed ONNX inferences
+	AIInferenceErrorsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "mailhook_ai_inference_errors_total",
+			Help: "Failed ONNX inference calls, by sub-scanner.",
+		},
+		[]string{"scanner"},
+	)
+
+	// mailhook_ai_inference_seconds — ONNX inference latency
+	AIInferenceSeconds = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:    "mailhook_ai_inference_seconds",
+			Help:    "ONNX inference duration, by sub-scanner.",
+			Buckets: []float64{.001, .005, .01, .025, .05, .1, .25, .5, 1, 2.5},
+		},
+		[]string{"scanner"},
+	)
+
+	// mailhook_ai_truncated_urls_total — URLs cut at the token limit
+	AITruncatedURLsTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "mailhook_ai_truncated_urls_total",
+		Help: "URLs truncated to the model's maximum token length.",
+	})
+
+	// mailhook_ai_idn_urls_total — IDN/punycode URLs scored
+	AIIDNURLsTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "mailhook_ai_idn_urls_total",
+		Help: "URLs with an IDN or punycode host scored by the URL model.",
+	})
+
+	// mailhook_ai_greylisted_total — URLs/domains skipped via Tranco
+	AIGreylistedTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "mailhook_ai_greylisted_total",
+		Help: "URLs or domains skipped because they are on the Tranco greylist.",
+	})
 )
 
 func init() {
@@ -148,5 +207,12 @@ func init() {
 		EMLStoreUp,
 		EMLUploadQueueDepth,
 		EMLUploadsTotal,
+		AIScore,
+		AISkippedTotal,
+		AIInferenceErrorsTotal,
+		AIInferenceSeconds,
+		AITruncatedURLsTotal,
+		AIIDNURLsTotal,
+		AIGreylistedTotal,
 	)
 }

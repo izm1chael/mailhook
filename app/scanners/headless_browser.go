@@ -62,7 +62,7 @@ type headlessOptions struct {
 	timeout            time.Duration
 	maxURLs            int
 	brandIcons         []string
-	ocr                bool
+	ocr                OCRClient // nil disables OCR of captured screenshots
 	log                *slog.Logger
 }
 

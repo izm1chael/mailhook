@@ -86,3 +86,44 @@ func TestFitPlatt_Degenerate(t *testing.T) {
 		t.Errorf("FitPlatt(nil) = %+v, want identity", got)
 	}
 }
+
+func TestValidateThreshold(t *testing.T) {
+	for _, v := range []float64{0.5, 0.92, 0.0001} {
+		if err := validateThreshold("url", v); err != nil {
+			t.Errorf("validateThreshold(%v) = %v, want nil", v, err)
+		}
+	}
+	for _, v := range []float64{0, 1, -0.1, 1.1, math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if err := validateThreshold("url", v); err == nil {
+			t.Errorf("validateThreshold(%v) = nil, want an error", v)
+		}
+	}
+	// float32 rounding must not turn a valid float64 into 1.
+	if err := validateThreshold("url", 0.9999999999); err == nil {
+		t.Errorf("validateThreshold(0.9999999999) = nil, want a representability error")
+	}
+}
+
+func TestValidateCalibration(t *testing.T) {
+	valid := []PlattCalibration{
+		{}, {A: 1}, IdentityCalibration, {A: 2, B: -1}, {A: 0.5, B: 3},
+	}
+	for _, c := range valid {
+		if err := c.Validate(); err != nil {
+			t.Errorf("%+v.Validate() = %v, want nil", c, err)
+		}
+	}
+	invalid := []PlattCalibration{
+		{A: -1},               // inverts the ranking
+		{A: 0, B: 2},          // constant score
+		{A: math.NaN()},       // non-finite
+		{A: 1, B: math.NaN()}, // non-finite
+		{A: math.Inf(1)},
+		{A: 1, B: math.Inf(-1)},
+	}
+	for _, c := range invalid {
+		if err := c.Validate(); err == nil {
+			t.Errorf("%+v.Validate() = nil, want an error", c)
+		}
+	}
+}

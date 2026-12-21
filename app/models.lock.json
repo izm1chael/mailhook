@@ -1,0 +1,71 @@
+{
+  "schema": "mailhook.ai.lock/v1",
+  "harness": {
+    "git_sha": "e461b165a26ed4f1cbb6d7759e8d6fbca260e3e0",
+    "go_version": "go1.27.5"
+  },
+  "runtime": {
+    "name": "onnxruntime",
+    "version": "",
+    "opset": 14,
+    "ir_version": 0
+  },
+  "scanners": {
+    "dga": {
+      "upstream": {
+        "repo": "Reynier/dga-cnn",
+        "revision": "193cedd510dcac8a1af196198d8c89a656b3c79c"
+      },
+      "license": "mit",
+      "files": [],
+      "preprocess": {
+        "max_domain_len": 75,
+        "classes": 2,
+        "class_mapping": {
+          "0": "legitimate",
+          "1": "dga"
+        }
+      },
+      "postprocess": {
+        "score_space": "softmax_probability_dga",
+        "platt_a": 1,
+        "platt_b": 0,
+        "threshold": 0.8
+      }
+    },
+    "url": {
+      "upstream": {
+        "repo": "cybersectony/phishing-email-detection-distilbert_v2.4.1",
+        "revision": "6724dec17360ab1f6450553f1d950404f66a5dde"
+      },
+      "license": "apache-2.0",
+      "files": [],
+      "preprocess": {
+        "max_chars": 4000,
+        "max_tokens": 512,
+        "truncation": "keep_first_511_plus_final_token",
+        "classes": 4,
+        "class_mapping": {
+          "0": "legitimate_email",
+          "1": "phishing_url",
+          "2": "legitimate_url",
+          "3": "phishing_url_alt"
+        }
+      },
+      "postprocess": {
+        "score_space": "probability_phish_sum_classes_1_3",
+        "platt_a": 1,
+        "platt_b": 0,
+        "threshold": 0.92
+      }
+    }
+  },
+  "eval": {
+    "corpus_sha256": "50d84d916924c395f719976123950c8117c383d343322ae833f90395676146f0"
+  },
+  "tranco": {
+    "snapshot": "tranco-top10k",
+    "sha256": "a82dd20c609442833bc18c3f46ac0a15ef97eb2f9189107884b69074f6bda11d"
+  },
+  "learning": {}
+}

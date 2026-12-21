@@ -319,8 +319,7 @@ type Config struct {
 	// BrowserPath is auto-detected when empty; ProfileRoot defaults to
 	// $HOME/.cache/mailhook/headless (never /tmp: the Chromium snap has a
 	// private /tmp); ScreenshotDir defaults to DataDir/headless. BrandIcons is a
-	// comma-separated list of substrings matched against favicon URLs, and OCR
-	// is reserved (off).
+	// comma-separated list of substrings matched against favicon URLs.
 	HeadlessEnabled            bool
 	HeadlessTimeout            time.Duration
 	HeadlessMaxURLs            int
@@ -333,7 +332,16 @@ type Config struct {
 	HeadlessNoSandbox          bool
 	HeadlessProfileRoot        string
 	HeadlessBrandIcons         string
-	HeadlessOCREnabled         bool
+
+	// OCR of headless screenshots. Endpoint is the sidecar base URL (/ocr is
+	// appended); it is required when enabled. Languages are Tesseract codes
+	// installed in the sidecar. Screenshots are POSTed to the sidecar over the
+	// private backend network and never leave the deployment.
+	OCREnabled   bool
+	OCREndpoint  string
+	OCRTimeout   time.Duration
+	OCRMaxBytes  int64
+	OCRLanguages []string
 
 	// NRD Detection
 	NRDEnabled       bool
@@ -482,7 +490,13 @@ type Config struct {
 	// Sandbox detonation (optional dynamic attachment analysis). SandboxURL
 	// empty disables the integration; MailHook only talks to an independently
 	// operated CAPE-like sandbox and never executes samples itself.
+	// SandboxProvider selects the API preset (generic, cape or cuckoo); the
+	// path fields override that preset when set.
 	SandboxURL               string
+	SandboxProvider          string
+	SandboxSubmitPath        string
+	SandboxStatusPath        string
+	SandboxReportPath        string
 	SandboxAPIKey            string
 	SandboxAPIKeyHeader      string
 	SandboxAPIKeyPrefix      string
@@ -951,8 +965,23 @@ func Load() (*Config, error) {
 	}
 	cfg.HeadlessProfileRoot = strings.TrimSpace(getEnv("MAILHOOK_HEADLESS_PROFILE_ROOT", ""))
 	cfg.HeadlessBrandIcons = strings.TrimSpace(getEnv("MAILHOOK_HEADLESS_BRAND_ICONS", ""))
-	if cfg.HeadlessOCREnabled, parseErr = getEnvBool("MAILHOOK_HEADLESS_OCR", false); parseErr != nil {
+
+	// OCR of headless screenshots is off by default and needs a sidecar.
+	if cfg.OCREnabled, parseErr = getEnvBool("MAILHOOK_OCR_ENABLED", false); parseErr != nil {
 		return nil, parseErr
+	}
+	cfg.OCREndpoint = strings.TrimRight(strings.TrimSpace(getEnv("MAILHOOK_OCR_ENDPOINT", "")), "/")
+	if cfg.OCRTimeout, parseErr = getEnvDuration("MAILHOOK_OCR_TIMEOUT", 10*time.Second); parseErr != nil {
+		return nil, parseErr
+	}
+	if cfg.OCRMaxBytes, parseErr = getEnvInt64("MAILHOOK_OCR_MAX_BYTES", 2<<20); parseErr != nil {
+		return nil, parseErr
+	}
+	cfg.OCRLanguages = nil
+	for _, lang := range strings.Split(getEnv("MAILHOOK_OCR_LANGUAGES", "eng"), ",") {
+		if lang = strings.TrimSpace(lang); lang != "" {
+			cfg.OCRLanguages = append(cfg.OCRLanguages, lang)
+		}
 	}
 	if cfg.NRDEnabled, parseErr = getEnvBool("MAILHOOK_NRD_ENABLED", true); parseErr != nil {
 		return nil, parseErr
@@ -1043,11 +1072,18 @@ func Load() (*Config, error) {
 	}
 
 	cfg.SandboxURL = strings.TrimRight(strings.TrimSpace(getEnv("MAILHOOK_SANDBOX_URL", "")), "/")
+	cfg.SandboxProvider = strings.ToLower(strings.TrimSpace(getEnv("MAILHOOK_SANDBOX_PROVIDER", "generic")))
+	cfg.SandboxSubmitPath = strings.TrimSpace(getEnv("MAILHOOK_SANDBOX_SUBMIT_PATH", ""))
+	cfg.SandboxStatusPath = strings.TrimSpace(getEnv("MAILHOOK_SANDBOX_STATUS_PATH", ""))
+	cfg.SandboxReportPath = strings.TrimSpace(getEnv("MAILHOOK_SANDBOX_REPORT_PATH", ""))
 	cfg.SandboxAPIKey = getEnv("MAILHOOK_SANDBOX_API_KEY", "")
 	cfg.SandboxAPIKeyHeader = getEnv("MAILHOOK_SANDBOX_API_KEY_HEADER", "Authorization")
 	// LookupEnv rather than getEnv: an operator using a custom header may
 	// deliberately want an empty prefix (X-API-Key: <key>).
 	cfg.SandboxAPIKeyPrefix = "Bearer "
+	if cfg.SandboxProvider == "cuckoo" {
+		cfg.SandboxAPIKeyPrefix = "Token "
+	}
 	if v, ok := os.LookupEnv("MAILHOOK_SANDBOX_API_KEY_PREFIX"); ok {
 		cfg.SandboxAPIKeyPrefix = v
 	}
@@ -1509,8 +1545,39 @@ func (c *Config) validate() error {
 		return fmt.Errorf("MAILHOOK_HEADLESS_MEMORY_MB must be at least 64")
 	}
 
+	// OCR settings are validated even when disabled so a typo fails at
+	// startup rather than on the first screenshot.
+	if c.OCRTimeout <= 0 {
+		return fmt.Errorf("MAILHOOK_OCR_TIMEOUT must be greater than zero")
+	}
+	if c.OCRMaxBytes <= 0 {
+		return fmt.Errorf("MAILHOOK_OCR_MAX_BYTES must be greater than zero")
+	}
+	if len(c.OCRLanguages) == 0 {
+		return fmt.Errorf("MAILHOOK_OCR_LANGUAGES must list at least one language")
+	}
+	for _, lang := range c.OCRLanguages {
+		if !validOCRLanguage(lang) {
+			return fmt.Errorf("MAILHOOK_OCR_LANGUAGES contains invalid language %q", lang)
+		}
+	}
+	if c.OCREndpoint != "" {
+		u, err := url.Parse(c.OCREndpoint)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return fmt.Errorf("MAILHOOK_OCR_ENDPOINT must be an absolute http(s) URL")
+		}
+	}
+	if c.OCREnabled && c.OCREndpoint == "" {
+		return fmt.Errorf("MAILHOOK_OCR_ENDPOINT is required when MAILHOOK_OCR_ENABLED=true")
+	}
+
 	// Sandbox settings are validated even when disabled so a typo in a
 	// duration or rate fails at startup instead of the first detonation.
+	switch c.SandboxProvider {
+	case "", "generic", "cape", "cuckoo":
+	default:
+		return fmt.Errorf("MAILHOOK_SANDBOX_PROVIDER %q is not supported (want generic, cape or cuckoo)", c.SandboxProvider)
+	}
 	if c.SandboxURL != "" {
 		if _, err := url.ParseRequestURI(c.SandboxURL); err != nil {
 			return fmt.Errorf("MAILHOOK_SANDBOX_URL is not a valid URL: %w", err)
@@ -2029,4 +2096,22 @@ func validAdminPasswordHash(hash string) bool {
 	}
 	_, err := bcrypt.Cost([]byte(hash))
 	return err == nil
+}
+
+// validOCRLanguage accepts a Tesseract language code ("eng", "chi_sim",
+// "srp+hrv") and rejects anything that could confuse the sidecar's argument
+// list.
+func validOCRLanguage(lang string) bool {
+	if lang == "" {
+		return false
+	}
+	for _, r := range lang {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		case r == '_' || r == '+' || r == '-' || r == '.':
+		default:
+			return false
+		}
+	}
+	return true
 }

@@ -347,7 +347,14 @@ var restartOnlyFields = []restartOnlyField{
 			!reflect.DeepEqual(a.HeadlessAllowPrivateHosts, b.HeadlessAllowPrivateHosts) ||
 			a.HeadlessTimeout != b.HeadlessTimeout || a.HeadlessMaxURLs != b.HeadlessMaxURLs ||
 			a.HeadlessMaxScreenshotBytes != b.HeadlessMaxScreenshotBytes ||
-			a.HeadlessBrandIcons != b.HeadlessBrandIcons || a.HeadlessOCREnabled != b.HeadlessOCREnabled
+			a.HeadlessBrandIcons != b.HeadlessBrandIcons
+	}},
+	// The OCR client is built with the headless options and holds its own
+	// timeout and size caps: changing any of them needs a restart.
+	{"ocr", func(a, b *Config) bool {
+		return a.OCREnabled != b.OCREnabled || a.OCREndpoint != b.OCREndpoint ||
+			a.OCRTimeout != b.OCRTimeout || a.OCRMaxBytes != b.OCRMaxBytes ||
+			!reflect.DeepEqual(a.OCRLanguages, b.OCRLanguages)
 	}},
 	{"siem", func(a, b *Config) bool {
 		return a.SIEMEnabled != b.SIEMEnabled || !reflect.DeepEqual(a.SIEMSinks, b.SIEMSinks) ||

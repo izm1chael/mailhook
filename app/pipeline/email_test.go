@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/binary"
+	"fmt"
 	"image"
 	"image/color"
+	"image/png"
 	"net"
 	"os"
 	"strconv"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/izm1chael/mailhook/connectors"
+	enterprisePolicy "github.com/izm1chael/mailhook/policy"
 	"github.com/makiuchi-d/gozxing"
 	"github.com/makiuchi-d/gozxing/qrcode"
 	"golang.org/x/image/bmp"
@@ -816,6 +819,264 @@ func TestExtractQRURLs_DeduplicatedInParse(t *testing.T) {
 	}
 	if count != 1 {
 		t.Errorf("expected exactly 1 occurrence of phishing URL after dedup, got %d", count)
+	}
+}
+
+// qrPNG encodes payload as a PNG QR code.
+func qrPNG(t *testing.T, payload string, size int) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, qrTestImage(t, payload, size)); err != nil {
+		t.Fatalf("encode QR PNG: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// qrDataURI renders payload as a base64 PNG data URI.
+func qrDataURI(t *testing.T, payload string, size int) string {
+	t.Helper()
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(qrPNG(t, payload, size))
+}
+
+// qrHTMLMessage builds a one-part text/html message.
+func qrHTMLMessage(html string) []byte {
+	return []byte("From: sender@example.com\r\nTo: rcpt@example.com\r\nSubject: qr\r\nMIME-Version: 1.0\r\n" +
+		"Content-Type: text/html; charset=utf-8\r\n\r\n" + html)
+}
+
+// inlineTestPart is one image/png part of a multipart/related message.
+type inlineTestPart struct {
+	contentID string
+	inline    bool
+	raw       []byte
+}
+
+// multipartRelatedMessage builds a multipart/related message with one HTML
+// part and the given inline image parts.
+func multipartRelatedMessage(html string, parts []inlineTestPart) []byte {
+	var b strings.Builder
+	b.WriteString("From: sender@example.com\r\nTo: rcpt@example.com\r\nSubject: inline qr\r\nMIME-Version: 1.0\r\n")
+	b.WriteString("Content-Type: multipart/related; boundary=\"b\"\r\n\r\n")
+	b.WriteString("--b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" + html + "\r\n")
+	for _, part := range parts {
+		b.WriteString("--b\r\nContent-Type: image/png\r\n")
+		if part.inline {
+			b.WriteString("Content-Disposition: inline\r\n")
+		}
+		if part.contentID != "" {
+			b.WriteString("Content-ID: <" + part.contentID + ">\r\n")
+		}
+		b.WriteString("Content-Transfer-Encoding: base64\r\n\r\n")
+		enc := base64.StdEncoding.EncodeToString(part.raw)
+		for i := 0; i < len(enc); i += 76 {
+			b.WriteString(enc[i:min(i+76, len(enc))] + "\r\n")
+		}
+	}
+	b.WriteString("--b--\r\n")
+	return []byte(b.String())
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+
+// TestParse_InlineCIDQRDecoded verifies an inline image referenced by cid: is
+// decoded and its URL merged into the URL pipeline.
+func TestParse_InlineCIDQRDecoded(t *testing.T) {
+	const payload = "https://cid.example/qr"
+	raw := multipartRelatedMessage(
+		`<html><body><p>Scan this code</p><img src="cid:qr1@example.com"></body></html>`,
+		[]inlineTestPart{{contentID: "qr1@example.com", raw: qrPNG(t, payload, 256)}},
+	)
+	email, err := parseMessageWithin(t, raw, 5*time.Second)
+	if err != nil {
+		t.Fatalf("ParseMessage failed: %v", err)
+	}
+	if !containsString(email.QRURLs, payload) {
+		t.Fatalf("QRURLs = %v, want %q", email.QRURLs, payload)
+	}
+	if !containsString(email.URLs, payload) {
+		t.Fatalf("URLs = %v, want the QR URL merged", email.URLs)
+	}
+	if !containsString(email.QRSignals, QRSignalInlineImage) {
+		t.Fatalf("QRSignals = %v, want %q", email.QRSignals, QRSignalInlineImage)
+	}
+	if !strings.Contains(email.HTMLBody, "Scan this code") {
+		t.Fatalf("HTML body text was dropped: %q", email.HTMLBody)
+	}
+}
+
+// TestParse_InlineCIDQRDecoded_PercentEncoded verifies a percent-encoded cid:
+// reference resolves against the raw Content-ID.
+func TestParse_InlineCIDQRDecoded_PercentEncoded(t *testing.T) {
+	const payload = "https://cid-encoded.example/qr"
+	raw := multipartRelatedMessage(
+		`<img src="cid:qr%40example.com">`,
+		[]inlineTestPart{{contentID: "qr@example.com", raw: qrPNG(t, payload, 256)}},
+	)
+	email, err := parseMessageWithin(t, raw, 5*time.Second)
+	if err != nil {
+		t.Fatalf("ParseMessage failed: %v", err)
+	}
+	if !containsString(email.QRURLs, payload) {
+		t.Fatalf("QRURLs = %v, want %q", email.QRURLs, payload)
+	}
+}
+
+// TestParse_DataURIQRDecoded verifies a QR embedded as an HTML data: URI is
+// decoded, merged, and tagged with the data URI token.
+func TestParse_DataURIQRDecoded(t *testing.T) {
+	const payload = "https://datauri.example/qr"
+	email, err := parseMessageWithin(t, qrHTMLMessage(`<html><body><img src="`+qrDataURI(t, payload, 256)+`"></body></html>`), 5*time.Second)
+	if err != nil {
+		t.Fatalf("ParseMessage failed: %v", err)
+	}
+	if !containsString(email.QRURLs, payload) || !containsString(email.URLs, payload) {
+		t.Fatalf("QRURLs = %v URLs = %v, want %q", email.QRURLs, email.URLs, payload)
+	}
+	if !containsString(email.QRSignals, QRSignalDataURI) {
+		t.Fatalf("QRSignals = %v, want %q", email.QRSignals, QRSignalDataURI)
+	}
+}
+
+// TestParse_InvertedDataURIQRToken verifies a light-on-dark QR decodes and is
+// tagged so policy can distinguish the retry.
+func TestParse_InvertedDataURIQRToken(t *testing.T) {
+	const payload = "https://inverted-data.example/qr"
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, qrInvert(qrTestImage(t, payload, 256))); err != nil {
+		t.Fatal(err)
+	}
+	uri := "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes())
+	email, err := parseMessageWithin(t, qrHTMLMessage(`<img src="`+uri+`">`), 5*time.Second)
+	if err != nil {
+		t.Fatalf("ParseMessage failed: %v", err)
+	}
+	if !containsString(email.QRURLs, payload) {
+		t.Fatalf("QRURLs = %v, want %q", email.QRURLs, payload)
+	}
+	if !containsString(email.QRSignals, QRSignalInvertedDecoded) {
+		t.Fatalf("QRSignals = %v, want %q", email.QRSignals, QRSignalInvertedDecoded)
+	}
+}
+
+// TestParse_QRDeduplicated verifies the same QR URL from two images is kept
+// once across QRURLs and URLs.
+func TestParse_QRDeduplicated(t *testing.T) {
+	const payload = "https://dup.example/qr"
+	uri := qrDataURI(t, payload, 256)
+	email, err := parseMessageWithin(t, qrHTMLMessage(`<img src="`+uri+`"><img src="`+uri+`">`), 5*time.Second)
+	if err != nil {
+		t.Fatalf("ParseMessage failed: %v", err)
+	}
+	count := 0
+	for _, u := range email.QRURLs {
+		if u == payload {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("QRURLs = %v, want exactly one %q", email.QRURLs, payload)
+	}
+	count = 0
+	for _, u := range email.URLs {
+		if u == payload {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("URLs = %v, want exactly one %q", email.URLs, payload)
+	}
+}
+
+// TestParse_DataURIQROunds verifies the image count and size caps.
+func TestParse_DataURIQROunds(t *testing.T) {
+	var html strings.Builder
+	for i := 0; i < qrMaxDataURIImages+3; i++ {
+		html.WriteString(`<img src="` + qrDataURI(t, fmt.Sprintf("https://many.example/%d", i), 192) + `">`)
+	}
+	// An oversized payload must be rejected before image decoding.
+	html.WriteString(`<img src="data:image/png;base64,` +
+		base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0xab}, qrMaxImageBytes+1)) + `">`)
+	email, err := parseMessageWithin(t, qrHTMLMessage(html.String()), 10*time.Second)
+	if err != nil {
+		t.Fatalf("ParseMessage failed: %v", err)
+	}
+	if len(email.QRURLs) > qrMaxDataURIImages {
+		t.Fatalf("decoded %d data URI QRs, want at most %d", len(email.QRURLs), qrMaxDataURIImages)
+	}
+	if len(email.QRURLs) == 0 {
+		t.Fatal("expected some data URI QRs to decode")
+	}
+}
+
+// TestParse_InlineQRIBounds verifies the inline image count cap.
+func TestParse_InlineQRIBounds(t *testing.T) {
+	parts := make([]inlineTestPart, 0, qrMaxInlineImages+3)
+	for i := 0; i < qrMaxInlineImages+3; i++ {
+		parts = append(parts, inlineTestPart{inline: true, raw: qrPNG(t, fmt.Sprintf("https://inline-many.example/%d", i), 192)})
+	}
+	email, err := parseMessageWithin(t, multipartRelatedMessage(`<p>no refs</p>`, parts), 10*time.Second)
+	if err != nil {
+		t.Fatalf("ParseMessage failed: %v", err)
+	}
+	if len(email.QRURLs) > qrMaxInlineImages {
+		t.Fatalf("decoded %d inline QRs, want at most %d", len(email.QRURLs), qrMaxInlineImages)
+	}
+}
+
+// TestParse_MalformedQRImagesIgnored verifies malformed data URIs, non-QR
+// images and bad inline images never fail parsing or drop text.
+func TestParse_MalformedQRImagesIgnored(t *testing.T) {
+	nonQR := image.NewGray(image.Rect(0, 0, 64, 64))
+	for y := 0; y < 64; y++ {
+		for x := 0; x < 64; x++ {
+			nonQR.SetGray(x, y, color.Gray{Y: uint8((x * 7) % 255)})
+		}
+	}
+	var nonQRBuf bytes.Buffer
+	if err := png.Encode(&nonQRBuf, nonQR); err != nil {
+		t.Fatal(err)
+	}
+	html := `<p>hello text</p>` +
+		`<img src="data:image/png;base64,!!!!">` +
+		`<img src="data:image/png;base64,` + base64.StdEncoding.EncodeToString([]byte("not an image")) + `">` +
+		`<img src="data:image/png;base64,` + base64.StdEncoding.EncodeToString(nonQRBuf.Bytes()) + `">`
+	email, err := parseMessageWithin(t, qrHTMLMessage(html), 5*time.Second)
+	if err != nil {
+		t.Fatalf("ParseMessage failed: %v", err)
+	}
+	if len(email.QRURLs) != 0 {
+		t.Fatalf("QRURLs = %v, want none for malformed/non-QR images", email.QRURLs)
+	}
+	if !strings.Contains(email.HTMLBody, "hello text") {
+		t.Fatalf("HTML text was dropped: %q", email.HTMLBody)
+	}
+}
+
+// TestQRSignalVocabularyPolicy verifies the new tokens are part of the policy
+// signal vocabulary and survive structured parsing.
+func TestQRSignalVocabularyPolicy(t *testing.T) {
+	tokens := []string{QRSignalInlineImage, QRSignalDataURI, QRSignalInvertedDecoded}
+	for _, token := range tokens {
+		if got := enterprisePolicy.CanonicalSignalType(token); got != token {
+			t.Errorf("CanonicalSignalType(%q) = %q, want unchanged", token, got)
+		}
+	}
+	raw := []byte(`[{"type":"qr_inline_image"},{"type":"qr_data_uri"},{"type":"qr_inverted_decoded"}]`)
+	got := enterprisePolicy.ParseSignalTypes(raw)
+	if len(got) != len(tokens) {
+		t.Fatalf("ParseSignalTypes = %v, want %v", got, tokens)
+	}
+	for i, token := range tokens {
+		if got[i] != token {
+			t.Errorf("ParseSignalTypes[%d] = %q, want %q", i, got[i], token)
+		}
 	}
 }
 

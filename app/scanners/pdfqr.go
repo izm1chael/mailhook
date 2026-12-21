@@ -17,9 +17,6 @@ import (
 	_ "golang.org/x/image/tiff" // register TIFF decoding for image XObjects
 	_ "golang.org/x/image/webp" // register WebP decoding for image XObjects
 
-	"github.com/makiuchi-d/gozxing"
-	"github.com/makiuchi-d/gozxing/qrcode"
-
 	"github.com/izm1chael/mailhook/pipeline"
 )
 
@@ -44,6 +41,10 @@ type PDFQR struct{ enabled atomic.Bool }
 type PDFQRHit struct {
 	URL    string `json:"url"`
 	Source string `json:"source"` // image | text
+	// Type is the policy signal token describing how an image decoded, for
+	// example qr_inverted_decoded when inverted colours were needed. Empty
+	// for the text fallback.
+	Type string `json:"type,omitempty"`
 }
 
 // NewPDFQR creates an enabled PDFQR scanner.
@@ -80,20 +81,20 @@ func (s *PDFQR) Scan(ctx context.Context, e *pipeline.Email) pipeline.ScanResult
 			data = data[:pdfScanByteLimit]
 		}
 		found := pdfQRURLsFromImages(ctx, data)
-		source := "image"
 		if len(found) == 0 {
-			found = pdfQRTextFallback(ctx, data)
-			source = "text"
+			for _, u := range pdfQRTextFallback(ctx, data) {
+				found = append(found, PDFQRHit{URL: u, Source: "text"})
+			}
 		}
-		for _, u := range found {
+		for _, hit := range found {
 			if len(hits) >= pdfQRMaxURLs {
 				break
 			}
-			if _, ok := seen[u]; ok {
+			if _, ok := seen[hit.URL]; ok {
 				continue
 			}
-			seen[u] = struct{}{}
-			hits = append(hits, PDFQRHit{URL: u, Source: source})
+			seen[hit.URL] = struct{}{}
+			hits = append(hits, hit)
 		}
 	}
 
@@ -168,11 +169,11 @@ func pdfNextStream(data []byte, pos int) (pdfStream, int, bool) {
 	return pdfStream{}, len(data), false
 }
 
-func pdfQRURLsFromImages(ctx context.Context, data []byte) []string {
-	reader := qrcode.NewQRCodeReader()
-	var urls []string
+func pdfQRURLsFromImages(ctx context.Context, data []byte) []PDFQRHit {
+	var hits []PDFQRHit
+	seen := make(map[string]bool)
 	pos, images := 0, 0
-	for images < pdfQRMaxImages && len(urls) < pdfQRMaxURLs {
+	for images < pdfQRMaxImages && len(hits) < pdfQRMaxURLs {
 		if ctx.Err() != nil {
 			break
 		}
@@ -192,19 +193,16 @@ func pdfQRURLsFromImages(ctx context.Context, data []byte) []string {
 		if img == nil {
 			continue
 		}
-		bmp, err := gozxing.NewBinaryBitmapFromImage(img)
-		if err != nil {
+		text, variant := decodeQRImage(img)
+		if text == "" {
 			continue
 		}
-		res, err := reader.Decode(bmp, nil)
-		if err != nil {
-			continue
-		}
-		if u, ok := pdfNormalizeQRURL(res.GetText()); ok {
-			urls = append(urls, u)
+		if u, ok := pdfNormalizeQRURL(text); ok && !seen[u] {
+			seen[u] = true
+			hits = append(hits, PDFQRHit{URL: u, Source: "image", Type: qrVariantSignal(variant)})
 		}
 	}
-	return urls
+	return hits
 }
 
 func pdfDictIsImage(dict []byte) bool {

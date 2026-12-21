@@ -44,9 +44,9 @@ analysis is handled by the separate `bec` scanner.
 | Verdict | `suspicious` when the (calibrated) score is strictly greater than the threshold |
 | Aggregation | Run once per unique registrable domain; the highest score wins. |
 
-**Licensing:** the DGA model has **no license file**. Redistribution terms are
-unclear until confirmed with the upstream author; see
-`scanners/models/README.md`.
+**Licensing:** the upstream model card declares MIT, but the repository
+publishes **no LICENSE file**. Treat redistribution terms as unconfirmed until
+the upstream author clarifies; see `scanners/models/README.md`.
 
 ### 1.3 Tranco greylist
 
@@ -72,7 +72,7 @@ for the deployed pipeline.
 
 Both run the same inference functions (`runBERT`, `runDGA`) as `Scan`, so an
 evaluation cannot drift from production scoring. Before thresholding, `Scan`
-applies a **Platt calibration**:
+applies a **Platt calibration**, independently per sub-scanner:
 
 ```
 p' = sigmoid(A * logit(p) + B)        // p clamped to [1e-6, 1-1e-6]
@@ -80,10 +80,18 @@ p' = sigmoid(A * logit(p) + B)        // p clamped to [1e-6, 1-1e-6]
 
 - Identity is `A = 1, B = 0`; the zero value is also treated as identity, so an
   unconfigured scanner never changes a score.
-- `SetCalibration(PlattCalibration{A, B})` / `Calibration()` configure it.
-- `SetThresholds(bert, dga)` / `Thresholds()` configure the decision
-  thresholds. Values outside `(0,1)` are ignored, so `0` keeps the current
-  value. Defaults are unchanged: `0.92` (URL) and `0.80` (DGA).
+- `SetCalibration(PlattCalibration{A, B})` sets the **same calibration for both
+  sub-scanners** (the legacy default); `SetCalibrationFor("url"|"dga", cal)`
+  sets one and returns an error for an unknown name or an invalid calibration;
+  `CalibrationFor(scanner)` reads one, and `Calibration()` is the legacy URL
+  accessor.
+- `ValidateCalibration` rejects non-finite `A`/`B` and `A <= 0` (except the
+  zero-value identity). A negative `A` inverts the ranking, which would flag
+  benign URLs and clear malicious ones.
+- `SetThresholds(bert, dga) error` / `Thresholds()` configure the decision
+  thresholds. Both values must be in `(0,1)`; an out-of-range value returns an
+  error and leaves both thresholds unchanged. Defaults are `0.92` (URL) and
+  `0.80` (DGA).
 - `FitPlatt(samples)` fits `A` and `B` from labelled scores with Newton's
   method (Platt's smoothed targets). `PlattCalibration.Inverse` undoes `Apply`.
 
@@ -122,7 +130,7 @@ go run -tags ai ./cmd/modeleval -compare old.json new.json
 | `-fpr-cap` | `0.001` | Maximum FPR for the recommended threshold (0.1%, the quarantine budget) |
 | `-min`, `-max`, `-step` | `0.05`, `0.95`, `0.05` | Threshold sweep |
 | `-platt-a`, `-platt-b` | `0`, `0` | Calibration applied before the sweep (`0` = identity) |
-| `-fit` | `false` | Fit and print Platt parameters per model |
+| `-fit` | `false` | Fit Platt parameters on the training window and apply them to the reported (test) scores |
 | `-json` | `false` | Emit JSON instead of markdown |
 | `-split` | `none` | Evaluate the held-out test split: `none`, `random`, `time` or `group` |
 | `-seed` | `42` | Seed for splits and bootstrap (results are deterministic) |
@@ -135,6 +143,11 @@ go run -tags ai ./cmd/modeleval -compare old.json new.json
 | `-per-source` | `false` | Break metrics down by sample source |
 | `-email-level` | `false` | Aggregate URL samples per email (message id) before metrics |
 | `-compare` | empty | Compare saved JSON reports: `-compare old.json [new.json]` |
+| `-conformal` | `false` | Choose the threshold by split-conformal calibration instead of the sweep |
+| `-alpha` | `0.05` | Target false-positive rate for `-conformal` |
+| `-require-models` | `false` | Exit non-zero when ONNX Runtime or the models are unavailable instead of skipping |
+| `-golden` | empty | Compare this run against a golden JSON report |
+| `-tolerance` | `1e-6` | Per-sample score tolerance for `-golden` |
 
 `-compare old.json new.json` compares two saved reports offline (no models
 needed); `-compare old.json` compares the saved report against the current
@@ -172,16 +185,20 @@ google.com,0,domain,,feed-b,,,
   `modeleval: skipped: ONNX Runtime unavailable: ...` and exits **0**.
 - If neither model is loaded (embedded files absent and no
   `MAILHOOK_ONNX_MODELS_DIR`), it prints a skip message and exits **0**.
+- With `-require-models` both cases are errors: the command exits **1**, so CI
+  fails instead of silently passing without having evaluated anything.
 - Samples that need a missing model are counted as `skipped`; inference errors
   are counted as `errors` and reported per sample on stderr.
 - Bad input (unreadable file, malformed row, invalid flag) exits **1**.
 
 ### Output
 
-Markdown output is one section per model: a metadata header, the sweep table,
-the summary metrics (AP, ROC-AUC, Brier, ECE, recall at fixed FPR, precision at
-fixed recall), the bootstrap intervals, the recommendation and any optional
-breakdowns.
+Markdown output is one section per model: a metadata header (schema, model
+checksums, corpus digest), the sweep table, the summary metrics (AP, ROC-AUC,
+Brier, ECE, adaptive ECE, calibration-in-the-large, recall at fixed FPR,
+precision at fixed recall), the bootstrap intervals, the recommendation, the
+conformal operating point (with `-conformal`), any optional breakdowns and the
+equal-width/equal-mass reliability tables (`-ece`).
 
 ```
 | threshold | TP | FP | TN | FN | precision | recall | F1 | FPR | MCC |
@@ -192,6 +209,8 @@ breakdowns.
 - ROC-AUC: ...
 - Brier score: ...
 - ECE (10 bins): ...
+- Adaptive ECE (10 equal-mass bins): ...
+- Calibration-in-the-large: ...
 - Recall @ FPR 0.1%: ...
 - Recall @ FPR 1%: ...
 - Precision @ recall 90%: ...
@@ -199,10 +218,14 @@ breakdowns.
 
 The JSON form contains the same rows plus per-model counts, summary metrics,
 bootstrap intervals, the recommendation, optional per-source/email-level/base-rate
-sections, and the per-sample scores (used by `-compare`):
+sections, the conformal result and the per-sample scores (used by `-compare`
+and `-golden`):
 
 ```json
 {
+  "schema": "mailhook.ai.eval/v1",
+  "model_checksums": {"url_model": "...", "dga_model": "..."},
+  "corpus_digest": "...",
   "samples_file": "scanners/testdata/ai_eval_samples.csv",
   "samples": 100,
   "fpr_cap": 0.001,
@@ -220,10 +243,18 @@ sections, and the per-sample scores (used by `-compare`):
       "rows": [{"threshold": 0.5, "tp": 0, "fp": 0, "tn": 0, "fn": 0,
                 "precision": 0, "recall": 0, "f1": 0, "fpr": 0, "mcc": 0}],
       "recommended": {"threshold": 0.5, "...": "..."},
+      "fitted_calibration": {"a": 1.2, "b": -0.3},
       "summary": {"ap": 0, "roc_auc": 0, "brier": 0, "ece": 0,
+                  "adaptive_ece": 0, "calibration_in_the_large": 0,
                   "recall_at_fpr_0_001": 0, "recall_at_fpr_0_01": 0,
                   "precision_at_recall_0_9": 0},
       "bootstrap": {"n": 200, "seed": 42, "ap": {"low": 0, "high": 0}},
+      "reliability": [{"low": 0, "high": 0.1, "count": 3, "confidence": 0.05, "accuracy": 0}],
+      "adaptive_reliability": [{"low": 0, "high": 0.2, "count": 10, "confidence": 0.08, "accuracy": 0.1}],
+      "conformal": {"alpha": 0.05, "n": 25, "rank": 25, "threshold": 0.71,
+                    "recall": 0.8, "fpr": 0.04,
+                    "fpr_wilson": {"low": 0.01, "high": 0.12},
+                    "fpr_clopper_pearson": {"low": 0.005, "high": 0.14}},
       "samples": [{"score": 0.5, "label": true}]
     }
   ]
@@ -231,6 +262,25 @@ sections, and the per-sample scores (used by `-compare`):
 ```
 
 (Counts above are illustrative of the shape, not measured results.)
+
+### Golden reports
+
+A golden report is a JSON report checked into the repository (for example
+`scanners/testdata/ai_golden_url.json`) and compared in CI:
+
+```sh
+go run -tags ai ./cmd/modeleval -model url -json > /tmp/current.json
+go run -tags ai ./cmd/modeleval -model url -golden scanners/testdata/ai_golden_url.json
+```
+
+`-golden` checks the header first (schema, `model_checksums`, corpus digest),
+then every per-sample score with `-tolerance`, and finally the aggregate
+metrics **exactly**: a model change that keeps scores within tolerance but
+moves AP/ECE fails, and so does a different model checksum. Like any other
+model run it skips when the models are absent, unless `-require-models` is set.
+A golden with no model entries is rejected, so a placeholder cannot make CI
+pass. The committed goldens are placeholders until they are regenerated on a
+machine with the models (the model files are not in git).
 
 ---
 
@@ -260,6 +310,9 @@ Threshold-independent metrics summarise the whole ranking:
 | Precision @ recall 90% | max precision with recall at least 90% | alert quality if you insist on catching 9 of 10 |
 | Brier | mean squared error of the probability | calibration + discrimination, lower is better |
 | ECE (10 bins) | count-weighted gap between confidence and accuracy | calibration error: do 0.9 scores mean 90%? |
+| Adaptive ECE | the same gap over equal-mass bins | robust when scores cluster near 0 or 1 (the usual case for a rare-positive corpus) |
+| Calibration-in-the-large | mean predicted score − prevalence | signed miscalibration: positive = over-confident on average, negative = under-confident |
+| Conformal threshold/FPR | `ceil((n+1)(1-alpha))`-th smallest benign score; FPR with Wilson and Clopper-Pearson intervals | a threshold with a finite-sample FPR guarantee instead of a point picked on the same data |
 
 Interpretation guidance:
 
@@ -296,6 +349,19 @@ Interpretation guidance:
   latest (the honest simulation of deployment); `-split group` keeps whole
   campaigns/senders together to avoid near-duplicate leakage; `-split random`
   is the deterministic baseline. All splits are seeded and reproducible.
+  `-fit` respects the split: Platt parameters are estimated on train and
+  applied to test, and every reported calibration metric is computed on test.
+- **Calibration beyond a single number.** ECE with equal-width bins hides
+  miscalibration when almost every score falls in the first bin; the adaptive
+  (equal-mass) ECE and the reliability tables show it. Calibration-in-the-large
+  tells you the direction of the error. If you want a threshold with a
+  guarantee rather than a sweep point, use `-conformal -alpha 0.01`: the
+  threshold is the conformal quantile of the benign scores, and the printed
+  Wilson/Clopper-Pearson intervals show how much the measured FPR could move on
+  a different benign sample.
+- **Regression checks.** Keep a golden report per model and run
+  `-golden ... -tolerance 1e-6` in CI with `-require-models`: a model or
+  tokenizer change then fails the build instead of silently moving scores.
 
 Notes:
 
@@ -327,16 +393,19 @@ Notes:
    the summary rather than eyeballing F1.
 5. **Check the uncertainty:** look at the bootstrap intervals. If recall@0.1%
    spans most of [0,1], the corpus is too small to justify a threshold change.
-6. **(Optional) calibrate:** `go run -tags ai ./cmd/modeleval -samples corpus.csv -fit`
-   prints `A`/`B`. Re-run with `-platt-a A -platt-b B` on a held-out split -
-   fitting and evaluating on the same samples is optimistic.
+6. **(Optional) calibrate:** `go run -tags ai ./cmd/modeleval -samples corpus.csv -split time -fit`
+   fits `A`/`B` on the training window and reports the calibration metrics on
+   the held-out test window. Use `-platt-a A -platt-b B` (or the per-scanner
+   `SetCalibrationFor`) to apply them; never fit and evaluate on the same
+   samples.
 7. **Compare before/after:** keep the JSON of the current model and run
    `go run -tags ai ./cmd/modeleval -compare old.json new.json` after a model
    or threshold change; a McNemar p-value above ~0.05 means the change is not
    demonstrated.
 8. **Apply:** set the thresholds in the environment (see §6). Re-run
    `modeleval` after any model update: scores are not comparable across model
-   versions.
+   versions. Refresh the golden report and `models.lock.json`
+   (`make models-lock`) in the same change.
 9. **Monitor:** watch false positives (quarantine/review volume) and misses
    (user reports) after rollout; adjust the threshold rather than the model
    when the trade-off is wrong.
@@ -352,17 +421,20 @@ Existing keys (already in `config/config.go`):
 | `MAILHOOK_ONNX_MODELS_DIR` | empty | Disk fallback for model files |
 | `MAILHOOK_ONNX_BERT_THRESHOLD` | `0.92` | URL classifier threshold |
 | `MAILHOOK_ONNX_DGA_THRESHOLD` | `0.80` | DGA threshold |
+| `MAILHOOK_ONNX_PLATT_A` / `_B` | `1` / `0` | Platt calibration applied to both sub-scanners (identity by default) |
 
-Needed for calibration (not yet in `config.go`; wire in `main.go` after
-`scanners.NewONNXScanner`):
+Keys still to wire in `config/config.go` and `main.go` (not part of this change;
+`config.go` is owned by another change):
 
 | Proposed key | Purpose |
 | --- | --- |
-| `MAILHOOK_ONNX_PLATT_A` | Platt slope `A` (identity `1`, or `0` for disabled) |
-| `MAILHOOK_ONNX_PLATT_B` | Platt intercept `B` (identity `0`) |
+| `MAILHOOK_ONNX_PLATT_A_URL` / `MAILHOOK_ONNX_PLATT_B_URL` | URL-model Platt parameters (`SetCalibrationFor("url", ...)`) |
+| `MAILHOOK_ONNX_PLATT_A_DGA` / `MAILHOOK_ONNX_PLATT_B_DGA` | DGA-model Platt parameters (`SetCalibrationFor("dga", ...)`) |
+| `MAILHOOK_AI_REQUIRE_MODELS` | Fail closed when a model is missing (`scanners.WithRequireModels`) |
 
-`modeleval -platt-a/-platt-b` already accepts these values, so you can validate
-them before adding the config plumbing.
+`modeleval -platt-a/-platt-b` already accepts these values, and
+`SetCalibrationFor` validates them (`A > 0`, finite), so you can validate a
+configuration before adding the plumbing.
 
 ---
 
@@ -371,11 +443,14 @@ them before adding the config plumbing.
 - **URL-only classifier.** DistilBERT sees URL strings, not the email body,
   sender, or headers. A phishing email with no URL, or with only a benign
   URL, is invisible to this tier. It is one signal among many.
-- **DGA model licensing.** The upstream DGA model has no license file;
-  redistribution in binaries/containers is legally unclear until resolved.
+- **DGA model licensing.** The upstream DGA model repository has no LICENSE
+  file (the model card declares MIT); redistribution in binaries/containers is
+  legally unclear until resolved.
 - **Models are build inputs, not source.** `model.onnx`/`tokenizer.json` are
   not committed; an `ai` build without `make models-*` silently runs with the
-  affected sub-scanner disabled (warnings are logged).
+  affected sub-scanner disabled (warnings are logged). Use
+  `WithRequireModels` (`MAILHOOK_AI_REQUIRE_MODELS`) to fail closed, and
+  `make models-verify` to check the model files against the lock.
 - **Tranco greylist is a snapshot** and can be abused: an attacker hosting on
   a compromised popular parent domain bypasses URL/DGA inference entirely.
 - **No ground truth at scale.** The bundled fixture is synthetic: labels are
@@ -405,18 +480,83 @@ them before adding the config plumbing.
   time period) do not transfer to another; refit after model updates. Brier
   and ECE are measured on the sample distribution, not over time.
 - **Punycode/Unicode.** The tokenizer sees the URL as extracted; confusable
-  Unicode hosts are only caught if the URL extractor preserves them.
+  Unicode hosts are only caught if the URL extractor preserves them. IDN and
+  punycode hosts are counted (`mailhook_ai_idn_urls_total`) but not normalised
+  or decoded before scoring.
 
 ---
 
-## 8. File map
+## 8. Model lock, golden scores and preprocessing parity
+
+### 8.1 `models.lock.json`
+
+`app/models.lock.json` is a supply-chain pin with schema
+`mailhook.ai.lock/v1`:
+
+| Field | Pins |
+| --- | --- |
+| `harness.git_sha`, `harness.go_version` | the harness revision and toolchain |
+| `runtime.{name,version,opset,ir_version}` | ONNX Runtime version, opset and IR version |
+| `scanners.{url,dga}.upstream.{repo,revision}` | upstream model repository and 40-hex commit |
+| `scanners.*.license` | upstream licence (`apache-2.0`, `mit`) |
+| `scanners.*.files[]` | per-file `path`, `sha256` and `bytes` |
+| `scanners.*.preprocess` | max chars/tokens (URL) or max domain length (DGA), truncation rule, class count and class mapping |
+| `scanners.*.postprocess` | score space, Platt `A`/`B`, decision threshold |
+| `eval.{report_sha256,corpus_sha256,metrics}` | evaluation report and corpus digests plus per-model metrics |
+| `tranco.{snapshot,sha256}` | Tranco snapshot name and digest |
+| `learning.{artifact_sha256,threshold,max_adjust}` | analyst-feedback artifact checksum and its bounds |
+
+Generate and verify it from the repository root:
+
+```sh
+make models-lock     # regenerate after changing models/preprocessing
+make models-verify   # fails on a checksum, revision or opset mismatch
+```
+
+Verification also accepts expected values (`modelock -verify -opset 15`,
+`-ort-version ...`, `-url-revision ...`) so CI can pin the runtime it actually
+uses. Missing model files are omitted from the lock (they are not in git); the
+upstream revision and preprocessing contract are still pinned.
+
+### 8.2 Golden score fixtures
+
+`scanners/testdata/ai_golden_{url,dga}.json` are `modeleval -json` reports with
+the model checksums in the header. Compare a run with:
+
+```sh
+go run -tags ai ./cmd/modeleval -model url -golden scanners/testdata/ai_golden_url.json -tolerance 1e-6 -require-models
+```
+
+The check is described in §3 ("Golden reports"). The committed files are
+placeholders: they carry the schema and corpus digest but no model entries,
+because no model files are committed. Regenerate them on a machine with the
+models; a placeholder never passes the comparison.
+
+### 8.3 Preprocessing parity vectors
+
+`TestPreprocessURLParity` in `scanners/onnx_ai_test.go` pins
+`extractDomain`/`RegistrableDomain` over 50 URLs (plain, IDN/punycode,
+userinfo, ports, trailing dots, percent-encoding, IPv4/IPv6, malformed inputs),
+and `TestEncodeDomainCharsParity`/`TestPadOrTruncateIntParity` pin the DGA
+character mapping and the BERT 512-token padding/truncation rule. They need no
+ONNX models. Long (>512-token) inputs and IDN handling have dedicated tests;
+`ONNXScanner.Stats()` exposes truncated/IDN/greylisted/error counters, mirrored
+by the `mailhook_ai_*` metrics.
+
+---
+
+## 9. File map
 
 | Path | Purpose |
 | --- | --- |
-| `scanners/onnx_ai.go` | ONNX scanner (ai tag): sessions, scoring, thresholds, calibration |
-| `scanners/onnx_stub.go` | No-op scanner for non-ai builds |
-| `scanners/ai_eval.go` | Sample parsing, metrics, sweep, recommendation, markdown table |
-| `scanners/calibration.go` | Platt scaling and fitting |
+| `scanners/onnx_ai.go` | ONNX scanner (ai tag): sessions, scoring, per-scanner thresholds/calibration, counters |
+| `scanners/onnx_stub.go` | No-op scanner for non-ai builds (same API surface) |
+| `scanners/ai_eval.go` | Sample parsing, metrics (incl. adaptive ECE, CITL, conformal), sweep, recommendation, markdown table |
+| `scanners/calibration.go` | Platt scaling, validation and fitting |
 | `scanners/testdata/ai_eval_samples.csv` | 100-row synthetic fixture |
-| `cmd/modeleval/main.go` | Evaluation harness |
+| `scanners/testdata/ai_golden_url.json`, `ai_golden_dga.json` | Golden report format (placeholders until regenerated with real models) |
+| `cmd/modeleval/main.go` | Evaluation harness: splits, fit, conformal, golden comparison |
+| `cmd/modelock/main.go` | `models.lock.json` generator and verifier |
+| `models.lock.json` | AI-tier supply-chain lock (`mailhook.ai.lock/v1`) |
+| `metrics/metrics.go` | `mailhook_ai_*` Prometheus metrics |
 | `scanners/models/README.md` | Embedded model inventory and licensing |

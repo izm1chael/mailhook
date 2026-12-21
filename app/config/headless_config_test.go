@@ -13,7 +13,7 @@ func clearHeadlessEnv(t *testing.T) {
 		"MAILHOOK_HEADLESS_BROWSER_PATH", "MAILHOOK_HEADLESS_ALLOW_PRIVATE_HOSTS",
 		"MAILHOOK_HEADLESS_SCREENSHOT_DIR", "MAILHOOK_HEADLESS_MAX_SCREENSHOT_BYTES",
 		"MAILHOOK_HEADLESS_MAX_TABS", "MAILHOOK_HEADLESS_MEMORY_MB", "MAILHOOK_HEADLESS_NO_SANDBOX",
-		"MAILHOOK_HEADLESS_PROFILE_ROOT", "MAILHOOK_HEADLESS_BRAND_ICONS", "MAILHOOK_HEADLESS_OCR",
+		"MAILHOOK_HEADLESS_PROFILE_ROOT", "MAILHOOK_HEADLESS_BRAND_ICONS",
 	} {
 		os.Unsetenv(key)
 	}
@@ -39,8 +39,8 @@ func TestLoad_HeadlessDefaults(t *testing.T) {
 		t.Errorf("headless defaults = urls:%d tabs:%d memory:%d, want 3/4/512",
 			cfg.HeadlessMaxURLs, cfg.HeadlessMaxTabs, cfg.HeadlessMemoryMB)
 	}
-	if cfg.HeadlessNoSandbox || cfg.HeadlessOCREnabled {
-		t.Error("no-sandbox and OCR must default to false")
+	if cfg.HeadlessNoSandbox {
+		t.Error("no-sandbox must default to false")
 	}
 	if cfg.HeadlessMaxScreenshotBytes != 2<<20 {
 		t.Errorf("HeadlessMaxScreenshotBytes = %d, want 2 MiB", cfg.HeadlessMaxScreenshotBytes)

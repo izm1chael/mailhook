@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -59,6 +60,10 @@ const (
 	headlessDefaultMaxTabs         = 4
 	headlessDefaultMemoryMB        = 512
 	headlessDefaultScreenshotBytes = 2 << 20
+	// OCR text analysis bounds: the client already caps text at 64 KiB, and
+	// these cap how much of it is parsed for URLs.
+	headlessOCRMaxURLs   = 8
+	headlessOCRDetailMax = 120
 )
 
 // headlessMutationScript installs a MutationObserver before any page script
@@ -152,8 +157,14 @@ type HeadlessPageResult struct {
 	RenderedDOMBytes    int                `json:"rendered_dom_bytes,omitempty"`
 	RenderMillis        int64              `json:"render_ms,omitempty"`
 	Error               string             `json:"error,omitempty"`
+	OCRFailed           bool               `json:"ocr_failed,omitempty"`
+	OCRBytes            int                `json:"ocr_bytes,omitempty"`
+	QRURLs              []string           `json:"qr_urls,omitempty"`
 
+	// RenderedDOM and OCRText are analysis-only and deliberately not
+	// persisted: the DB column stores the bounded summary.
 	RenderedDOM string `json:"-"`
+	OCRText     string `json:"-"`
 }
 
 // headlessMatch is one element of the scanner payload: a signal entry has a
@@ -234,7 +245,14 @@ func headlessOptionsFromConfig(cfg *config.Config) headlessOptions {
 	if opts.screenshotDir == "" && cfg.DataDir != "" {
 		opts.screenshotDir = filepath.Join(cfg.DataDir, "headless")
 	}
-	opts.ocr = cfg.HeadlessOCREnabled
+	if cfg.OCREnabled {
+		opts.ocr = NewHTTPOCRClient(OCRConfig{
+			Endpoint:  cfg.OCREndpoint,
+			Timeout:   cfg.OCRTimeout,
+			MaxBytes:  cfg.OCRMaxBytes,
+			Languages: cfg.OCRLanguages,
+		})
+	}
 	if cfg.HeadlessMaxTabs > 0 {
 		opts.maxTabs = cfg.HeadlessMaxTabs
 	}
@@ -380,6 +398,9 @@ func (h *Headless) Scan(ctx context.Context, email *pipeline.Email) pipeline.Sca
 			doc = nil
 		}
 		h.analyzePage(*page, doc, add)
+		for _, u := range page.QRURLs {
+			add("headless_qr_code", u)
+		}
 	}
 
 	if assessed == 0 {
@@ -660,12 +681,33 @@ func (h *Headless) captureScreenshot(ctx context.Context, result *HeadlessPageRe
 		h.debug("headless: screenshot over cap", "url", result.URL, "bytes", len(shot.Data))
 		return
 	}
+	// OCR runs on the captured bytes even when storing the PNG fails: the
+	// text is derived evidence, the file is only a convenience.
+	h.ocrScreenshot(ctx, result, shot.Data)
+	result.QRURLs = append(result.QRURLs, QRURLsFromImageBytes(shot.Data)...)
 	rel, err := storeHeadlessScreenshot(h.opts.screenshotDir, shot.Data)
 	if err != nil {
 		h.debug("headless: screenshot not stored", "url", result.URL, "err", err)
 		return
 	}
 	result.Screenshot = rel
+}
+
+// ocrScreenshot extracts text from a captured PNG. The call is bounded by the
+// OCR client's own timeout (nested in the page deadline) and a failure is
+// recorded on the page, never returned: OCR is optional enrichment.
+func (h *Headless) ocrScreenshot(ctx context.Context, result *HeadlessPageResult, image []byte) {
+	if h == nil || h.opts.ocr == nil || result == nil || len(image) == 0 {
+		return
+	}
+	text, err := h.opts.ocr.ExtractText(ctx, image, "image/png")
+	if err != nil {
+		result.OCRFailed = true
+		h.debug("headless: OCR failed", "url", result.URL, "err", err)
+		return
+	}
+	result.OCRText = capOCRText(text)
+	result.OCRBytes = len(result.OCRText)
 }
 
 // storeHeadlessScreenshot writes dir/YYYY/MM/DD/<sha256>.png with 0700
@@ -722,6 +764,9 @@ func (h *Headless) analyzePage(page HeadlessPageResult, doc *goquery.Document, a
 		analyzePageDOM(pageURL, doc, h.protectedDomains, add)
 	}
 	analyzeHeadlessExtras(pageURL, page, h.protectedDomains, h.opts.brandIcons, add)
+	if h.opts.ocr != nil {
+		analyzeOCRText(pageURL, page, h.protectedDomains, add)
+	}
 }
 
 // analyzeHeadlessExtras reports signals that only a rendered page can show.
@@ -797,6 +842,90 @@ func analyzeHeadlessExtras(pageURL *url.URL, page HeadlessPageResult, brands []p
 			}
 		}
 	}
+}
+
+// headlessOCRURLPattern finds http(s) URLs in OCR text. OCR often wraps or
+// mangles text, so only complete absolute URLs are considered.
+var headlessOCRURLPattern = regexp.MustCompile(`(?i)https?://[^\s<>"']+`)
+
+// headlessOCRCredentialTerms is the login lexicon applied to OCR text. It
+// reuses the BEC scanner's credential concept so both agree on what counts as
+// a login prompt instead of maintaining two lists.
+var headlessOCRCredentialTerms = func() []string {
+	for _, def := range becConceptDefinitions {
+		if def.name == "credential" {
+			return def.phrases
+		}
+	}
+	return nil
+}()
+
+// analyzeOCRText turns text read from a screenshot into the same kinds of
+// signals the DOM analysis reports. Each token is emitted at most once (add
+// deduplicates), and a failed OCR is reported as a low-weight token rather
+// than an error verdict.
+func analyzeOCRText(pageURL *url.URL, page HeadlessPageResult, brands []protectedDomain, add func(token, detail string)) {
+	if page.OCRFailed {
+		add("headless_ocr_failed", "OCR of the rendered screenshot failed")
+		return
+	}
+	text := strings.TrimSpace(page.OCRText)
+	if text == "" {
+		return
+	}
+	lower := strings.ToLower(text)
+	host := ""
+	if pageURL != nil {
+		host = strings.ToLower(pageURL.Hostname())
+	}
+
+	if raw := firstOCRURL(lower); raw != "" {
+		add("headless_ocr_url", fmt.Sprintf("OCR text shows URL %s on %s",
+			truncateGraphemes(raw, headlessOCRDetailMax), host))
+	}
+	for _, term := range headlessOCRCredentialTerms {
+		if pageMentionsBrand(lower, term) {
+			add("headless_ocr_credential_terms", fmt.Sprintf("OCR text contains credential term %q", term))
+			break
+		}
+	}
+
+	// Brand text, raw and skeletonized: OCR commonly mangles letters, so the
+	// confusable skeleton is checked when the raw label misses.
+	if len(brands) > 0 {
+		registrable := organizationalDomain(host)
+		skeleton := unicodeSkeleton(lower)
+		for _, brand := range brands {
+			if domainMatches(host, brand.raw) || domainMatches(registrable, brand.raw) {
+				continue
+			}
+			for _, label := range protectedBrandLabels(brand) {
+				if pageMentionsBrand(lower, label) {
+					add("headless_ocr_brand_text", fmt.Sprintf("OCR text mentions brand %q while hosted on %s", label, host))
+					return
+				}
+				if skel := unicodeSkeleton(label); pageMentionsBrand(skeleton, skel) {
+					add("headless_ocr_brand_text", fmt.Sprintf("OCR text contains a lookalike of brand %q while hosted on %s", label, host))
+					return
+				}
+			}
+		}
+	}
+}
+
+// firstOCRURL returns the first parseable http(s) URL in text, cleaned of
+// trailing punctuation OCR tends to append.
+func firstOCRURL(text string) string {
+	for _, match := range headlessOCRURLPattern.FindAllString(text, headlessOCRMaxURLs) {
+		match = strings.TrimRight(match, ".,;:!?)]}'\"")
+		parsed, err := url.Parse(match)
+		if err != nil || parsed.Host == "" {
+			continue
+		}
+		parsed.User = nil
+		return safePageURL(parsed)
+	}
+	return ""
 }
 
 // pageLocationKey normalises a URL to scheme://host/path for redirect

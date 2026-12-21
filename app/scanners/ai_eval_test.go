@@ -310,6 +310,13 @@ func assertClose(t *testing.T, name string, got, want float64) {
 	}
 }
 
+func assertNear(t *testing.T, name string, got, want, tol float64) {
+	t.Helper()
+	if math.Abs(got-want) > tol {
+		t.Errorf("%s = %v, want %v ± %v", name, got, want, tol)
+	}
+}
+
 // ── Ranking metrics ─────────────────────────────────────────────────────────
 
 // apFixture has 3 positives and 2 negatives.
@@ -482,6 +489,8 @@ func TestComputeSummary(t *testing.T) {
 	assertClose(t, "ROC-AUC", s.ROCAUC, 2.0/3)
 	assertClose(t, "Brier", s.Brier, 0.23)
 	assertClose(t, "ECE", s.ECE, 0.42)
+	assertClose(t, "adaptive ECE", s.AdaptiveECE, 0.42)
+	assertClose(t, "calibration-in-the-large", s.CalibrationInTheLarge, 0.1)
 	// Two negatives: a 0.1%/1% FPR budget allows no false positive at all.
 	assertClose(t, "recall@0.1%", s.RecallAtFPR0001, 1.0/3)
 	assertClose(t, "recall@1%", s.RecallAtFPR001, 1.0/3)
@@ -490,6 +499,159 @@ func TestComputeSummary(t *testing.T) {
 	empty := ComputeSummary(nil)
 	if empty != (SummaryMetrics{}) {
 		t.Errorf("ComputeSummary(nil) = %+v, want zero value", empty)
+	}
+}
+
+// ── Adaptive calibration metrics ──────────────────────────────────────────
+
+func TestAdaptiveECEAndReliabilityBins(t *testing.T) {
+	samples := []ScoredSample{
+		{Score: 0.1, Label: false},
+		{Score: 0.2, Label: false},
+		{Score: 0.25, Label: true},
+		{Score: 0.9, Label: true},
+	}
+	// Equal-mass: [0.1 0.2] → gap 0.15; [0.25 0.9] → gap 0.425.
+	assertClose(t, "adaptive ece", AdaptiveECE(samples, 2), 0.2875)
+	// Equal-width: [0.1 0.2 0.25] → gap 0.15; [0.9] → gap 0.1.
+	assertClose(t, "equal-width ece", ECE(samples, 2), 0.1375)
+
+	bins := AdaptiveReliabilityBins(samples, 2)
+	if len(bins) != 2 {
+		t.Fatalf("adaptive bins = %d, want 2", len(bins))
+	}
+	if bins[0].Count != 2 || bins[1].Count != 2 {
+		t.Errorf("adaptive bin counts = %d/%d, want 2/2", bins[0].Count, bins[1].Count)
+	}
+	assertClose(t, "bin0 confidence", bins[0].Confidence, 0.15)
+	assertClose(t, "bin0 accuracy", bins[0].Accuracy, 0)
+	assertClose(t, "bin1 confidence", bins[1].Confidence, 0.575)
+	assertClose(t, "bin1 accuracy", bins[1].Accuracy, 1)
+	if bins[0].Low != 0.1 || bins[1].High != 0.9 {
+		t.Errorf("adaptive bin edges = %v-%v, want 0.1-0.9", bins[0].Low, bins[1].High)
+	}
+	if got := AdaptiveECE(nil, 10); got != 0 {
+		t.Errorf("AdaptiveECE(nil) = %v, want 0", got)
+	}
+}
+
+func TestCalibrationInTheLarge(t *testing.T) {
+	assertClose(t, "over-confident", CalibrationInTheLarge([]ScoredSample{
+		{Score: 0.9, Label: true}, {Score: 0.8, Label: true},
+		{Score: 0.2, Label: false}, {Score: 0.1, Label: false},
+	}), 0)
+	assertClose(t, "negative", CalibrationInTheLarge([]ScoredSample{
+		{Score: 0.1, Label: false}, {Score: 0.2, Label: false},
+		{Score: 0.25, Label: true}, {Score: 0.9, Label: true},
+	}), -0.1375)
+	if got := CalibrationInTheLarge(nil); got != 0 {
+		t.Errorf("CalibrationInTheLarge(nil) = %v, want 0", got)
+	}
+}
+
+// ── Conformal threshold ───────────────────────────────────────────────────
+
+func conformalFixture() []ScoredSample {
+	out := []ScoredSample{
+		{Score: 0.95, Label: true},
+		{Score: 0.55, Label: true},
+	}
+	for i := 1; i <= 9; i++ {
+		out = append(out, ScoredSample{Score: float64(i) / 10, Label: false})
+	}
+	return out
+}
+
+func TestConformalThreshold(t *testing.T) {
+	// 9 benign scores: alpha 0.1 → rank ceil(10*0.9) = 9 → 9th smallest = 0.9.
+	res, err := ConformalThreshold(conformalFixture(), 0.1)
+	if err != nil {
+		t.Fatalf("ConformalThreshold: %v", err)
+	}
+	if res.N != 9 || res.Rank != 9 || res.Threshold != 0.9 {
+		t.Errorf("conformal = %+v, want n=9 rank=9 threshold=0.9", res)
+	}
+	assertClose(t, "recall", res.Recall, 0.5)
+	assertClose(t, "fpr", res.FPR, 0)
+	if res.FPRWilson.Low != 0 || res.FPRClopperPearson.Low != 0 {
+		t.Errorf("zero-FPR lower bounds = %+v / %+v, want 0", res.FPRWilson, res.FPRClopperPearson)
+	}
+
+	// alpha 0.5 → rank 5 → threshold 0.5; 4 of 9 benign exceed it.
+	res, err = ConformalThreshold(conformalFixture(), 0.5)
+	if err != nil {
+		t.Fatalf("ConformalThreshold: %v", err)
+	}
+	if res.Rank != 5 || res.Threshold != 0.5 {
+		t.Errorf("conformal = %+v, want rank=5 threshold=0.5", res)
+	}
+	assertClose(t, "recall", res.Recall, 1)
+	assertClose(t, "fpr", res.FPR, 4.0/9)
+	if !(res.FPRClopperPearson.Low <= res.FPR && res.FPR <= res.FPRClopperPearson.High) {
+		t.Errorf("FPR %v outside its exact interval %+v", res.FPR, res.FPRClopperPearson)
+	}
+
+	// Too few benign samples to certify alpha: rank > n, nothing is flagged.
+	tiny := []ScoredSample{
+		{Score: 0.3, Label: false}, {Score: 0.2, Label: false}, {Score: 0.1, Label: false},
+		{Score: 0.9, Label: true},
+	}
+	res, err = ConformalThreshold(tiny, 0.1)
+	if err != nil {
+		t.Fatalf("ConformalThreshold: %v", err)
+	}
+	if res.Rank != 4 || res.Threshold <= 0.9 {
+		t.Errorf("conformal = %+v, want rank 4 and a threshold above every score", res)
+	}
+	if res.Recall != 0 || res.FPR != 0 {
+		t.Errorf("recall/fpr = %v/%v, want 0/0", res.Recall, res.FPR)
+	}
+
+	for _, alpha := range []float64{0, 1, -0.1, 1.5, math.NaN()} {
+		if _, err := ConformalThreshold(conformalFixture(), alpha); err == nil {
+			t.Errorf("alpha %v should be rejected", alpha)
+		}
+	}
+	if _, err := ConformalThreshold([]ScoredSample{{Score: 0.9, Label: true}}, 0.1); err == nil {
+		t.Errorf("conformal without benign samples should fail")
+	}
+}
+
+func TestBinomialIntervals(t *testing.T) {
+	// Known 95% intervals for 5/100 (checked to 3 decimal places).
+	w := WilsonInterval(5, 100, 0.95)
+	assertNear(t, "wilson low", w.Low, 0.0215, 1e-3)
+	assertNear(t, "wilson high", w.High, 0.1118, 1e-3)
+	cp := ClopperPearsonInterval(5, 100, 0.95)
+	assertNear(t, "cp low", cp.Low, 0.0164, 1e-3)
+	assertNear(t, "cp high", cp.High, 0.1128, 1e-3)
+
+	// Edge cases: k=0 and k=n stay in [0,1] and contain the estimate.
+	for _, k := range []int{0, 1, 99, 100} {
+		for _, ci := range []ConfidenceInterval{
+			WilsonInterval(k, 100, 0.95),
+			ClopperPearsonInterval(k, 100, 0.95),
+		} {
+			if ci.Low < 0 || ci.High > 1 || ci.Low > ci.High {
+				t.Errorf("k=%d interval out of range: %+v", k, ci)
+			}
+			p := float64(k) / 100
+			if p < ci.Low || p > ci.High {
+				t.Errorf("k=%d estimate %v outside %+v", k, p, ci)
+			}
+		}
+	}
+	// k=0 exact upper bound is 1-(alpha/2)^(1/n).
+	assertClose(t, "cp k=0 high", ClopperPearsonInterval(0, 10, 0.95).High, 1-math.Pow(0.025, 0.1))
+	if got := WilsonInterval(0, 0, 0.95); got != (ConfidenceInterval{}) {
+		t.Errorf("WilsonInterval(0,0) = %+v, want zero", got)
+	}
+
+	// The exact interval is wider than the Wilson interval.
+	w = WilsonInterval(20, 200, 0.95)
+	cp = ClopperPearsonInterval(20, 200, 0.95)
+	if !(cp.Low <= w.Low && cp.High >= w.High) {
+		t.Errorf("clopper-pearson %+v should contain wilson %+v", cp, w)
 	}
 }
 

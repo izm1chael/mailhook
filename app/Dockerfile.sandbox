@@ -1,15 +1,40 @@
-# Builds the mocksandbox wiring double (cmd/mocksandbox). This is a demo/test
-# helper only - it never executes a sample. See docs/SANDBOX.md and
-# docker-compose.sandbox.yml. Do not deploy it as a real sandbox.
+# Builds the sandbox-side helpers. The default (last) target is mocksandbox,
+# the deterministic CAPE-like wiring double; the msbsandbox target is the real
+# microsandbox-backed detonation service. See docs/SANDBOX.md and
+# docker-compose.sandbox.yml.
 FROM golang:1.26.3-bookworm@sha256:386d475a660466863d9f8c766fec64d7fdad3edac2c6a05020c09534d71edb4b AS builder
 
 WORKDIR /src
-# The mock imports only the standard library, so go.sum is not needed.
-COPY go.mod ./
+COPY go.mod go.sum ./
+RUN go mod download
 COPY cmd/mocksandbox ./cmd/mocksandbox
+COPY cmd/msbsandbox ./cmd/msbsandbox
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/mocksandbox ./cmd/mocksandbox
+# The microsandbox Go SDK loads its embedded FFI library through cgo/dlopen,
+# so this binary needs CGO enabled and a glibc runtime (below).
+RUN CGO_ENABLED=1 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/msbsandbox ./cmd/msbsandbox
 
-FROM scratch
+# msbsandbox detonates artifacts in microsandbox microVMs (libkrun), so the
+# container needs /dev/kvm and the msb + libkrunfw runtime at run time. The
+# compose overlay mounts the host runtime; see docker-compose.sandbox.yml.
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS msbsandbox
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /out/msbsandbox /usr/local/bin/msbsandbox
+# MSB_HOME holds the extracted SDK FFI library plus OCI image and VM state, so
+# it must be writable by the non-root user (the compose overlay uses /tmp).
+ENV MSB_HOME=/tmp/msb-home
+RUN mkdir -p /tmp/msb-home && chmod 1777 /tmp/msb-home
+# Numeric non-root user: no passwd entry is needed.
+USER 10001:10001
+EXPOSE 8091
+ENTRYPOINT ["/usr/local/bin/msbsandbox"]
+
+# mocksandbox is the default target so existing wiring-test builds are
+# unchanged. It is a demo/test helper only - it never executes a sample.
+FROM scratch AS mocksandbox
 COPY --from=builder /out/mocksandbox /mocksandbox
 # Numeric non-root user: scratch has no /etc/passwd and the mock needs none.
 USER 65532:65532

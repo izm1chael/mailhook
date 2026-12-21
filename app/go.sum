@@ -310,6 +310,10 @@ github.com/sugarme/regexpset v0.0.0-20200920021344-4d4ec8eaf93c h1:pwb4kNSHb4K89
 github.com/sugarme/regexpset v0.0.0-20200920021344-4d4ec8eaf93c/go.mod h1:2gwkXLWbDGUQWeL3RtpCmcY4mzCtU13kb9UsAg9xMaw=
 github.com/sugarme/tokenizer v0.3.0 h1:FE8DYbNSz/kSbgEo9l/RjgYHkIJYEdskumitFQBE9FE=
 github.com/sugarme/tokenizer v0.3.0/go.mod h1:VJ+DLK5ZEZwzvODOWwY0cw+B1dabTd3nCB5HuFCItCc=
+github.com/superradcompany/microsandbox/sdk/go v0.8.7 h1:4dFycAnGdn7CYcTR8O1uuHgwDkf5RqbLdvc9SQAA87Q=
+github.com/superradcompany/microsandbox/sdk/go v0.8.7/go.mod h1:rt0ulUzXGWCEeSKWgNIezNK7gy4RYhDSa7aoQL51HKQ=
+github.com/superradcompany/microsandbox/sdk/go/core v0.8.7 h1:K+Tjhi6Vkou37qZqMBoXERf0Exk9QLHCjIJDbRPhkPA=
+github.com/superradcompany/microsandbox/sdk/go/core v0.8.7/go.mod h1:UqeGW1GYxxMR/M2b+R+C54jkloA5/JiV6A8PPMUcuE4=
 github.com/tinylib/msgp v1.6.4 h1:mOwYbyYDLPj35mkA2BjjYejgJk9BuHxDdvRnb6v2ZcQ=
 github.com/tinylib/msgp v1.6.4/go.mod h1:RSp0LW9oSxFut3KzESt5Voq4GVWyS+PSulT77roAqEA=
 github.com/ulikunitz/xz v0.5.8/go.mod h1:nbz6k7qbPmH4IRqmfOplQw/tblSgqTqBwxkY0oWt/14=

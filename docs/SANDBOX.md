@@ -8,9 +8,11 @@ sample itself.
 > **Detonation requires separate infrastructure.** A sandbox such as
 > [CAPE](https://github.com/kevoreilly/CAPEv2) (GPL-3.0), Cuckoo, or a
 > commercial service must be deployed and operated independently. MailHook is
-> only an API client; it ships no VM, hypervisor, agent, or malware handling
-> code. CAPE is GPL-3.0 licensed and its license applies to that deployment,
-> not to MailHook.
+> only an API client; its core ships no VM, hypervisor, agent, or malware
+> handling code. CAPE is GPL-3.0 licensed and its license applies to that
+> deployment, not to MailHook. The repository also contains an optional,
+> non-production `app/cmd/msbsandbox` helper (microsandbox microVMs) for
+> container-native detonation - see below.
 
 ## Default: no-op
 
@@ -157,6 +159,123 @@ elapsed) and then `reported`. With `-api-key` set it requires exactly
 `Authorization: Bearer <key>`; the overlay passes `MAILHOOK_SANDBOX_API_KEY` to
 both sides. A report contains `target.file` (name, size, type, md5/sha1/sha256),
 `signatures[]`, `malscore`/`score`/`info.score` and `report_url`.
+
+### microsandbox (container-native detonation)
+
+`app/cmd/msbsandbox` is a real detonation backend that speaks the same
+CAPE-like API as the mock, so MailHook's client works unchanged. It is built on
+[microsandbox](https://github.com/superradcompany/microsandbox): each submitted
+artifact boots an ephemeral microVM (its own Linux kernel through
+libkrun/KVM), executes there under a hard timeout, and the microVM is
+destroyed afterwards. The artifact is never executed on the host.
+
+This is a development/self-hosting helper, not a hardened multi-tenant
+analyser: treat a host that detonates untrusted samples as compromised.
+
+**KVM requirement.** The host (or container) needs `/dev/kvm` readable by the
+service user, plus the `msb` + `libkrunfw` runtime:
+
+```bash
+curl -fsSL https://install.microsandbox.dev | sh   # installs ~/.microsandbox
+msb doctor                                        # checks KVM, CPU virt, runtime
+```
+
+Without KVM (nested virtualisation disabled, most cloud CI) the service still
+starts and serves the API, but each detonation ends `failed_analysis` with the
+SDK error instead of a verdict. The integration test skips cleanly there.
+
+Run it directly:
+
+```bash
+cd app
+go run ./cmd/msbsandbox -addr 127.0.0.1:8091 -image alpine:3.20 -timeout 60s
+curl -F 'file=@hello.sh' http://127.0.0.1:8091/apiv2/tasks/create/file/
+curl http://127.0.0.1:8091/apiv2/tasks/status/1/
+curl http://127.0.0.1:8091/apiv2/tasks/report/1/
+```
+
+Or through compose, with the opt-in profile (the mock stays the default):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.sandbox.yml \
+  --profile msbsandbox up -d --build
+MAILHOOK_SANDBOX_URL=http://msbsandbox:8091 \
+  docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d mailhook
+```
+
+The compose service runs as `${MSB_UID:-1000}:${MSB_GID:-1000}` (the owner of
+`~/.microsandbox`), adds the host `kvm` group (`KVM_GID`, default 993) and maps
+`/dev/kvm`; override these when your ids differ.
+
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `-addr` | `:8091` | Listen address |
+| `-image` | `alpine:3.20` | OCI image booted per artifact; must provide `sh` and coreutils |
+| `-analysis-command` | empty | Command for PE/Office/PDF/unknown artifacts; `{sample}` is replaced by the guest path |
+| `-timeout` | `60s` | Hard execution timeout inside the guest |
+| `-memory-mb` / `-cpus` | `512` / `1` | Guest resources |
+| `-network` | `none` | `none` (deny all) or `allowlist` |
+| `-allow-host` | empty | Allowed hosts for `allowlist` (repeatable, comma-separated) |
+| `-api-key` | empty | Requires `Authorization: Bearer <key>` |
+| `-max-file-bytes` | `26214400` | Upload cap |
+| `-max-concurrent` | `2` | Detonations running at once (each is a microVM) |
+| `-install-runtime` | `false` | Download `msb` + `libkrunfw` when missing before serving |
+
+**Execution plan** is chosen from the sniffed content (magic bytes first):
+
+| Sniffed type | Plan |
+| --- | --- |
+| shell script (`#!`, or `.sh`/`.bash`/... text) | `sh /work/sample` |
+| ELF | `chmod 0755`, then `/work/sample` |
+| PE, PDF, Office (OLE/OOXML), unknown binary | `-analysis-command` when set, otherwise a `static_only` verdict |
+| text | never executed (`static_only`) |
+
+The default alpine image runs busybox `sh` and musl ELF binaries; a glibc ELF
+needs a glibc image, and PE/Office/PDF need an image that contains the analysis
+tooling. For example, build or pick an image with ViperMonkey, `pdf.js`/
+peepdf or `oletools`, then pass:
+
+```bash
+-analysis-command 'python3 /opt/oletools/olevba.py --deobf {sample}'
+```
+
+**Network policy.** The default is deny-all (`NetworkPolicy.None()`: no
+egress, no ingress). `-network allowlist -allow-host example.com` keeps
+deny-by-default and allows only the named destinations plus gateway DNS.
+Network attempts are detected heuristically from the captured output
+(resolution/connect errors) and contribute a `network_denied` signature.
+The guest can never reach MailHook's host unless you allowlist it.
+
+**What it can and cannot observe.** Captured: stdout, stderr, exit code,
+duration, files created under `/work` (path, size, sha256 for small files) and
+whether the artifact spawned a shell, attempted the network, timed out or
+crashed. Not captured: process tree, syscalls, API calls, memory, registry or
+file-system activity outside `/work`. There is no API hooking by default - it
+is behavioural black-box execution, not a CAPE-grade monitor. A phase 2 could
+add image tooling (ViperMonkey for macros, pdf.js for PDF JavaScript, `strace`
+for syscall traces) purely through `-analysis-command` and the OCI image.
+
+**Security boundary.** The guest has its own Linux kernel inside a libkrun
+microVM, so a guest escape must cross a hypervisor boundary rather than a
+shared kernel (the difference from running a sample in a plain container, which
+is not acceptable). KVM and the host kernel remain the boundary: detonate only
+on a dedicated host, never on MailHook's own, and keep `/dev/kvm` access out of
+untrusted containers. The service runs as a non-root user, drops all
+capabilities, uses no-new-privileges and boots ephemeral guests.
+
+**Compared with CAPEv2.** microsandbox is much lighter: no Windows guest
+image, no agent, no libvirt, and it starts in seconds from an OCI image. The
+trade-off is less behavioural depth - CAPE instruments a Windows guest and
+reports API calls, dropped files, process injections and memory dumps, while
+msbsandbox sees only the command's output and the guest `/work` directory. Use
+CAPEv2 when you need Windows malware behaviour; use msbsandbox when you want a
+small Linux microVM to run scripts, ELF files or your own tooling.
+
+**Licences.** The microsandbox SDK and runtime are Apache-2.0,
+[libkrun](https://github.com/containers/libkrun) is Apache-2.0, and libkrunfw is
+dual GPL-2.0-only/LGPL-2.1-only (it bundles a Linux guest kernel). Those
+licences govern the sandbox runtime, not MailHook; MailHook's own code remains
+under its repository licence.
 
 ## Configuration
 

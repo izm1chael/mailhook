@@ -4,10 +4,12 @@ package scanners
 
 import (
 	"context"
+	"io"
 	"log/slog"
 	"math"
 	"net"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -139,15 +141,33 @@ func TestONNXScannerThresholds(t *testing.T) {
 	if bert, dga := s.Thresholds(); bert != 0 || dga != 0 {
 		t.Fatalf("zero-value thresholds = %v, %v; want 0, 0", bert, dga)
 	}
-	s.SetThresholds(0.55, 0.65)
+	if err := s.SetThresholds(0.55, 0.65); err != nil {
+		t.Fatalf("SetThresholds(0.55, 0.65): %v", err)
+	}
 	wantBert, wantDGA := float64(float32(0.55)), float64(float32(0.65))
 	if bert, dga := s.Thresholds(); bert != wantBert || dga != wantDGA {
 		t.Errorf("thresholds = %v, %v; want %v, %v", bert, dga, wantBert, wantDGA)
 	}
-	// Out-of-range values are ignored rather than disabling a detector.
-	s.SetThresholds(0, 2)
-	if bert, dga := s.Thresholds(); bert != wantBert || dga != wantDGA {
-		t.Errorf("thresholds after invalid set = %v, %v; want unchanged", bert, dga)
+	// Out-of-range values are rejected and leave both thresholds unchanged.
+	for _, tc := range []struct {
+		name      string
+		bert, dga float64
+	}{
+		{"zero", 0, 0.5},
+		{"one", 0.5, 1},
+		{"negative", -0.5, 0.5},
+		{"above one", 0.5, 2},
+		{"nan", math.NaN(), 0.5},
+		{"inf", math.Inf(1), 0.5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := s.SetThresholds(tc.bert, tc.dga); err == nil {
+				t.Fatalf("SetThresholds(%v, %v) = nil error, want rejection", tc.bert, tc.dga)
+			}
+			if bert, dga := s.Thresholds(); bert != wantBert || dga != wantDGA {
+				t.Errorf("thresholds after invalid set = %v, %v; want unchanged", bert, dga)
+			}
+		})
 	}
 }
 
@@ -159,6 +179,114 @@ func TestONNXScannerCalibration(t *testing.T) {
 	s.SetCalibration(PlattCalibration{A: 2, B: -1})
 	if got := s.Calibration(); got.A != 2 || got.B != -1 {
 		t.Errorf("calibration = %+v, want A=2 B=-1", got)
+	}
+	// An invalid calibration is ignored rather than inverting the ranking.
+	s.SetCalibration(PlattCalibration{A: -1, B: 0})
+	if got := s.Calibration(); got.A != 2 || got.B != -1 {
+		t.Errorf("calibration after invalid set = %+v, want unchanged", got)
+	}
+}
+
+func TestONNXScannerPerScannerCalibration(t *testing.T) {
+	s := &ONNXScanner{}
+	urlCal := PlattCalibration{A: 2, B: -0.5}
+	dgaCal := PlattCalibration{A: 0.75, B: 0.25}
+	if err := s.SetCalibrationFor("url", urlCal); err != nil {
+		t.Fatalf("SetCalibrationFor(url): %v", err)
+	}
+	if err := s.SetCalibrationFor("domain", dgaCal); err != nil {
+		t.Fatalf("SetCalibrationFor(domain): %v", err)
+	}
+	if got, err := s.CalibrationFor("bert"); err != nil || got != urlCal {
+		t.Errorf("url calibration = %+v, %v; want %+v", got, err, urlCal)
+	}
+	if got, err := s.CalibrationFor("dga"); err != nil || got != dgaCal {
+		t.Errorf("dga calibration = %+v, %v; want %+v", got, err, dgaCal)
+	}
+	// Calibration() is the legacy URL accessor.
+	if got := s.Calibration(); got != urlCal {
+		t.Errorf("Calibration() = %+v, want url %+v", got, urlCal)
+	}
+
+	// Invalid calibrations are rejected and do not overwrite the current one.
+	for _, bad := range []PlattCalibration{
+		{A: -1},
+		{A: 0, B: 2},
+		{A: math.NaN()},
+		{A: 1, B: math.Inf(1)},
+	} {
+		if err := s.SetCalibrationFor("url", bad); err == nil {
+			t.Errorf("SetCalibrationFor(url, %+v) = nil, want rejection", bad)
+		}
+		if err := s.SetCalibrationFor("dga", bad); err == nil {
+			t.Errorf("SetCalibrationFor(dga, %+v) = nil, want rejection", bad)
+		}
+	}
+	if got, _ := s.CalibrationFor("url"); got != urlCal {
+		t.Errorf("url calibration after invalid sets = %+v, want %+v", got, urlCal)
+	}
+	if got, _ := s.CalibrationFor("dga"); got != dgaCal {
+		t.Errorf("dga calibration after invalid sets = %+v, want %+v", got, dgaCal)
+	}
+	if err := s.SetCalibrationFor("bogus", IdentityCalibration); err == nil {
+		t.Errorf("SetCalibrationFor(bogus) = nil, want unknown-scanner error")
+	}
+
+	// SetCalibration remains the both-scanners default.
+	both := PlattCalibration{A: 1.25, B: -0.1}
+	s.SetCalibration(both)
+	for _, name := range []string{"url", "dga"} {
+		if got, _ := s.CalibrationFor(name); got != both {
+			t.Errorf("%s calibration after SetCalibration = %+v, want %+v", name, got, both)
+		}
+	}
+}
+
+func TestONNXScannerRequireModels(t *testing.T) {
+	s := &ONNXScanner{}
+	if s.RequireModels() {
+		t.Errorf("zero-value RequireModels = true, want false")
+	}
+	s.SetRequireModels(true)
+	if !s.RequireModels() {
+		t.Errorf("RequireModels after set = false, want true")
+	}
+	// The option is applied by the constructor variant.
+	var opts onnxOptions
+	WithRequireModels(true)(&opts)
+	if !opts.requireModels {
+		t.Errorf("WithRequireModels(true) did not set the option")
+	}
+	var captured ONNXOption = WithRequireModels(false)
+	captured(&opts)
+	if opts.requireModels {
+		t.Errorf("WithRequireModels(false) did not clear the option")
+	}
+}
+
+func TestONNXScannerWithRequireModels(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := &config.Config{ONNXModelsDir: t.TempDir()} // empty: no models
+	s, err := NewONNXScannerWithOptions(cfg, log, WithRequireModels(true))
+	if err == nil {
+		s.Close()
+		t.Skip("models are embedded in this build; the missing-model path is not reachable")
+	}
+	if !strings.Contains(err.Error(), "required ONNX models unavailable") &&
+		!strings.Contains(err.Error(), "onnx runtime init") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	// Without the option the same configuration yields a degraded scanner.
+	plain, err := NewONNXScanner(cfg, log)
+	if err != nil {
+		t.Skipf("onnx runtime unavailable: %v", err)
+	}
+	defer plain.Close()
+	if plain.RequireModels() {
+		t.Errorf("RequireModels = true without the option")
+	}
+	if res := plain.Scan(context.Background(), makeONNXTestEmail("hi", nil)); res.Verdict != "skip" {
+		t.Errorf("verdict = %q, want skip without models", res.Verdict)
 	}
 }
 
@@ -293,6 +421,201 @@ func TestExtractDGADomains(t *testing.T) {
 		if got[i] != want[i] {
 			t.Errorf("extractDGADomains[%d] = %q, want %q", i, got[i], want[i])
 		}
+	}
+}
+
+// ── Preprocessing parity vectors ─────────────────────────────────────────────
+// These pin the pure preprocessing helpers that both the scanner and the
+// evaluation harness rely on. No ONNX models are needed.
+
+func TestPreprocessURLParity(t *testing.T) {
+	cases := []struct{ url, host, registrable string }{
+		{"https://example.com/path?q=1", "example.com", "example.com"},
+		{"http://example.com:8080/", "example.com", "example.com"},
+		{"http://user:pass@example.com/", "example.com", "example.com"},
+		{"http://google.com:80@evil.com/payload", "evil.com", "evil.com"},
+		{"https://a.b.example.co.uk/x", "a.b.example.co.uk", "example.co.uk"},
+		{"https://foo.github.io/x", "foo.github.io", "foo.github.io"},
+		{"https://accounts.google.com/", "accounts.google.com", "google.com"},
+		{"https://xn--pypal-4ve.com/login", "xn--pypal-4ve.com", "xn--pypal-4ve.com"},
+		{"https://xn--wgv71a.jp/", "xn--wgv71a.jp", "xn--wgv71a.jp"},
+		{"https://example.com./", "example.com.", "example.com"},
+		{"HTTPS://EXAMPLE.COM/Path", "example.com", "example.com"},
+		{"https://sub.example.com:443/a", "sub.example.com", "example.com"},
+		{"http://192.0.2.1/admin", "192.0.2.1", "192.0.2.1"},
+		{"http://[2001:db8::1]/x", "2001:db8::1", "2001:db8::1"},
+		{"http://localhost:3000/", "localhost", "localhost"},
+		{"https://example.com/trailing%20space", "example.com", "example.com"},
+		{"https://example.com#frag", "example.com", "example.com"},
+		{"https://example.com?x=@evil.com", "example.com", "example.com"},
+		{"mailto:user@example.com", "", ""},
+		{"not-a-url", "", ""},
+		{"https://a_b.example.com/", "a_b.example.com", "example.com"},
+		{"https://www.bbc.co.uk/news", "www.bbc.co.uk", "bbc.co.uk"},
+		{"https://shop.example.com.au/", "shop.example.com.au", "example.com.au"},
+		{"https://user@example.com/", "example.com", "example.com"},
+		{"https://user:pass@sub.example.co.uk:8443/x", "sub.example.co.uk", "example.co.uk"},
+		{"ftp://files.test.net/file.zip", "files.test.net", "test.net"},
+		{"//example.com/protocol-relative", "example.com", "example.com"},
+		{"https://EXAMPLE.CO.UK./", "example.co.uk.", "example.co.uk"},
+		{"https://a.b.c.d.example.com/", "a.b.c.d.example.com", "example.com"},
+		{"https://x.y.z.github.io/", "x.y.z.github.io", "z.github.io"},
+		{"https://minio.internal:9000/bucket", "minio.internal", "minio.internal"},
+		{"https://example.com:80@evil.example.com/", "evil.example.com", "example.com"},
+		{"https://xn--80ak6aa92e.com/", "xn--80ak6aa92e.com", "xn--80ak6aa92e.com"},
+		{"https://foo.xn--80ak6aa92e.com/", "foo.xn--80ak6aa92e.com", "xn--80ak6aa92e.com"},
+		{"https://example.co.jp/", "example.co.jp", "example.co.jp"},
+		{"https://example.ne.jp/", "example.ne.jp", "example.ne.jp"},
+		{"https://example.com:badport/", "", ""},
+		{"https://example.com/%zz", "", ""},
+		{"https://", "", ""},
+		{"://missing-scheme", "", ""},
+		{"http://example.com\\path", "", ""},
+		{"https://example.com/..", "example.com", "example.com"},
+		{"https://ü.example.com/", "ü.example.com", "example.com"},
+		{"https://xn--tda.example.com/", "xn--tda.example.com", "example.com"},
+		{"https://foo.bar.ck/", "foo.bar.ck", "foo.bar.ck"},
+		{"https://example.s3.amazonaws.com/", "example.s3.amazonaws.com", "example.s3.amazonaws.com"},
+		{"https://例え.テスト/", "例え.テスト", "例え.テスト"},
+		{"https://a.b.example.com:65535/", "a.b.example.com", "example.com"},
+		{"https://example.com..", "example.com..", "example.com."}, // normalizeHost strips one root dot
+		{"http://user:p%40ss@example.com/", "example.com", "example.com"},
+	}
+	if len(cases) < 50 {
+		t.Fatalf("parity table has %d URLs, want at least 50", len(cases))
+	}
+	for _, tc := range cases {
+		t.Run(tc.url, func(t *testing.T) {
+			host := extractDomain(tc.url)
+			if host != tc.host {
+				t.Errorf("extractDomain(%q) = %q, want %q", tc.url, host, tc.host)
+			}
+			if got := RegistrableDomain(host); got != tc.registrable {
+				t.Errorf("RegistrableDomain(%q) = %q, want %q", host, got, tc.registrable)
+			}
+		})
+	}
+}
+
+func TestEncodeDomainCharsParity(t *testing.T) {
+	cases := []struct {
+		domain string
+		maxLen int
+		want   []int64
+	}{
+		{"example.com", 12, []int64{5, 24, 1, 13, 16, 12, 5, 38, 3, 15, 13, 0}},
+		{"ab0-.", 10, []int64{1, 2, 27, 37, 38, 0, 0, 0, 0, 0}},
+		{"xn--pypal-4ve.com", 5, []int64{24, 14, 37, 37, 16}}, // truncated to maxLen
+		{"A_B.C", 8, []int64{1, 39, 2, 38, 3, 0, 0, 0}},       // lowercase, '_' = 39
+		{"éab", 5, []int64{0, 1, 2, 0, 0}},                    // unknown rune = 0, rune-indexed
+		{"", 3, []int64{0, 0, 0}},
+	}
+	for _, tc := range cases {
+		got := encodeDomainChars(tc.domain, tc.maxLen)
+		if len(got) != len(tc.want) {
+			t.Errorf("encodeDomainChars(%q, %d) length = %d, want %d", tc.domain, tc.maxLen, len(got), len(tc.want))
+			continue
+		}
+		for i := range tc.want {
+			if got[i] != tc.want[i] {
+				t.Errorf("encodeDomainChars(%q, %d)[%d] = %d, want %d", tc.domain, tc.maxLen, i, got[i], tc.want[i])
+			}
+		}
+	}
+}
+
+func TestPadOrTruncateIntParity(t *testing.T) {
+	cases := []struct {
+		name   string
+		in     []int
+		target int
+		pad    int
+		want   []int
+	}{
+		{"empty", nil, 3, 0, []int{0, 0, 0}},
+		{"zero target", []int{1, 2}, 0, 0, []int{}},
+		{"pad", []int{1, 2}, 4, 0, []int{1, 2, 0, 0}},
+		{"exact", []int{1, 2, 3}, 3, 9, []int{1, 2, 3}},
+		{"truncate keeps final", []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 102}, 5, 0, []int{1, 2, 3, 4, 102}},
+		{"truncate target one", []int{1, 2, 3}, 1, 0, []int{3}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := padOrTruncateInt(tc.in, tc.target, tc.pad)
+			if len(got) != len(tc.want) {
+				t.Fatalf("padOrTruncateInt(%v, %d) = %v, want %v", tc.in, tc.target, got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Errorf("padOrTruncateInt(%v, %d)[%d] = %d, want %d", tc.in, tc.target, i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+// >512-token input: the sequence is capped at bertMaxTokens and the final
+// [SEP]-like token survives truncation.
+func TestLongURLTruncation(t *testing.T) {
+	ids := make([]int, 700)
+	mask := make([]int, 700)
+	for i := range ids {
+		ids[i] = i + 1
+		mask[i] = 1
+	}
+	ids[699] = 102 // [SEP]
+	gotIDs, gotMask := bertInputs(ids, mask)
+	if len(gotIDs) != bertMaxTokens || len(gotMask) != bertMaxTokens {
+		t.Fatalf("long input length = %d, want %d", len(gotIDs), bertMaxTokens)
+	}
+	if gotIDs[bertMaxTokens-1] != 102 {
+		t.Errorf("final token = %d, want [SEP] 102", gotIDs[bertMaxTokens-1])
+	}
+	for i, m := range gotMask {
+		if m != 1 {
+			t.Errorf("mask[%d] = %d, want 1 (no padding in a truncated sequence)", i, m)
+			break
+		}
+	}
+	if got := bertSequenceLength(len(ids)); got != bertMaxTokens {
+		t.Errorf("bertSequenceLength(%d) = %d, want %d", len(ids), got, bertMaxTokens)
+	}
+}
+
+func TestIsIDNURL(t *testing.T) {
+	cases := map[string]bool{
+		"https://xn--pypal-4ve.com/login": true,  // punycode label
+		"https://日本語.jp/path":             true,  // unicode host
+		"https://ü.example.com/":          true,  // unicode label
+		"https://example.com/":            false, // plain
+		"https://sub.example.co.uk/":      false,
+		"http://192.0.2.1/":               false,
+		"not-a-url":                       false,
+		"":                                false,
+	}
+	for in, want := range cases {
+		if got := isIDNURL(in); got != want {
+			t.Errorf("isIDNURL(%q) = %v, want %v", in, got, want)
+		}
+	}
+}
+
+func TestONNXScannerStats(t *testing.T) {
+	s := &ONNXScanner{}
+	if got := s.Stats(); got != (ONNXStats{}) {
+		t.Errorf("zero-value stats = %+v, want zero", got)
+	}
+	s.countIDN("https://xn--pypal-4ve.com/")
+	s.countIDN("https://日本語.jp/")
+	s.countIDN("https://example.com/") // not IDN: not counted
+	s.countGreylisted()
+	s.countGreylisted()
+	s.countInferenceError("url")
+	s.countTruncatedURL()
+	got := s.Stats()
+	want := ONNXStats{TruncatedURLs: 1, IDNURLs: 2, Greylisted: 2, InferenceErrors: 1}
+	if got != want {
+		t.Errorf("stats = %+v, want %+v", got, want)
 	}
 }
 

@@ -26,11 +26,13 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/url"
 	"os"
 	"sort"
@@ -70,6 +72,12 @@ type options struct {
 	emailLevel bool
 	compare    string
 	compareNew string
+
+	conformal     bool
+	alpha         float64
+	requireModels bool
+	golden        string
+	tolerance     float64
 }
 
 type modelReport struct {
@@ -90,8 +98,14 @@ type modelReport struct {
 	PRCurve     []scanners.CurvePoint       `json:"pr_curve,omitempty"`
 	ROCCurve    []scanners.CurvePoint       `json:"roc_curve,omitempty"`
 	Reliability []scanners.CalibrationBin   `json:"reliability,omitempty"`
+	// AdaptiveReliability uses equal-mass bins; Conformal is the threshold
+	// chosen at the target FPR instead of the sweep.
+	AdaptiveReliability []scanners.CalibrationBin `json:"adaptive_reliability,omitempty"`
+	Conformal           *scanners.ConformalResult `json:"conformal,omitempty"`
+	ConformalError      string                    `json:"conformal_error,omitempty"`
 	// Samples are kept in the JSON report so a later run can be compared
-	// with -compare (paired McNemar needs the per-sample outcomes).
+	// with -compare (paired McNemar needs the per-sample outcomes) and with
+	// -golden (per-sample score regression).
 	Samples []scanners.ScoredSample `json:"samples,omitempty"`
 }
 
@@ -129,17 +143,29 @@ type splitReport struct {
 }
 
 type report struct {
-	SamplesFile string                    `json:"samples_file"`
-	Samples     int                       `json:"samples"`
-	FPRCap      float64                   `json:"fpr_cap"`
-	Sweep       sweepRange                `json:"sweep"`
-	Calibration scanners.PlattCalibration `json:"calibration"`
-	Split       *splitReport              `json:"split,omitempty"`
-	BaseRate    float64                   `json:"base_rate,omitempty"`
-	Bootstrap   int                       `json:"bootstrap"`
-	Models      []modelReport             `json:"models"`
-	Comparison  *comparisonReport         `json:"comparison,omitempty"`
+	// Schema identifies the report/golden format.
+	Schema string `json:"schema"`
+	// ModelChecksums are the SHA-256 digests of the loaded model files
+	// (url_model, url_tokenizer, dga_model). A golden comparison rejects a
+	// report scored with different weights.
+	ModelChecksums map[string]string `json:"model_checksums,omitempty"`
+	// CorpusDigest is the SHA-256 of the sample file, so a golden report is
+	// tied to the corpus it was produced from.
+	CorpusDigest string                    `json:"corpus_digest,omitempty"`
+	SamplesFile  string                    `json:"samples_file"`
+	Samples      int                       `json:"samples"`
+	FPRCap       float64                   `json:"fpr_cap"`
+	Sweep        sweepRange                `json:"sweep"`
+	Calibration  scanners.PlattCalibration `json:"calibration"`
+	Split        *splitReport              `json:"split,omitempty"`
+	BaseRate     float64                   `json:"base_rate,omitempty"`
+	Bootstrap    int                       `json:"bootstrap"`
+	Models       []modelReport             `json:"models"`
+	Comparison   *comparisonReport         `json:"comparison,omitempty"`
 }
+
+// aiEvalSchema is the version of the modeleval report and golden format.
+const aiEvalSchema = "mailhook.ai.eval/v1"
 
 type sweepRange struct {
 	Min  float64 `json:"min"`
@@ -188,6 +214,11 @@ func main() {
 	flag.BoolVar(&o.perSource, "per-source", false, "break metrics down by sample source")
 	flag.BoolVar(&o.emailLevel, "email-level", false, "aggregate URL samples per email (message id) before metrics")
 	flag.StringVar(&o.compare, "compare", "", "compare a previous JSON report: -compare old.json [new.json]")
+	flag.BoolVar(&o.conformal, "conformal", false, "choose the threshold by split-conformal calibration instead of the sweep")
+	flag.Float64Var(&o.alpha, "alpha", 0.05, "target false-positive rate for -conformal")
+	flag.BoolVar(&o.requireModels, "require-models", false, "fail (exit non-zero) when ONNX Runtime or the models are unavailable instead of skipping")
+	flag.StringVar(&o.golden, "golden", "", "compare this run against a golden JSON report")
+	flag.Float64Var(&o.tolerance, "tolerance", 1e-6, "per-sample score tolerance for -golden")
 	flag.Parse()
 
 	if o.compare != "" {
@@ -228,6 +259,12 @@ func run(o options, stdout, stderr io.Writer) error {
 	if o.bootstrap < 0 {
 		return fmt.Errorf("-bootstrap must be >= 0")
 	}
+	if o.tolerance < 0 {
+		return fmt.Errorf("-tolerance must be >= 0")
+	}
+	if o.conformal && !(o.alpha > 0 && o.alpha < 1) {
+		return fmt.Errorf("-alpha must be in (0,1) when -conformal is set")
+	}
 	split, err := scanners.ParseSplitMode(o.split)
 	if err != nil {
 		return err
@@ -257,20 +294,25 @@ func run(o options, stdout, stderr io.Writer) error {
 		return fmt.Errorf("read samples: %w", err)
 	}
 
+	// With a split, Platt calibration is fitted on train and every reported
+	// metric is computed on the held-out test window.
+	train := samples
 	var splitInfo *splitReport
 	if split != scanners.SplitNone {
-		train, test, err := scanners.SplitSamples(samples, split, o.trainFrac, o.seed)
+		train, samples, err = scanners.SplitSamples(samples, split, o.trainFrac, o.seed)
 		if err != nil {
 			return fmt.Errorf("split samples: %w", err)
 		}
-		splitInfo = &splitReport{Mode: string(split), Seed: o.seed, Train: len(train), Test: len(test)}
-		samples = test
+		splitInfo = &splitReport{Mode: string(split), Seed: o.seed, Train: len(train), Test: len(samples)}
 	}
 
 	log := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	cfg := &config.Config{ONNXModelsDir: o.modelsDir}
-	scanner, err := scanners.NewONNXScanner(cfg, log)
+	scanner, err := scanners.NewONNXScannerWithOptions(cfg, log, scanners.WithRequireModels(o.requireModels))
 	if err != nil {
+		if o.requireModels {
+			return fmt.Errorf("models required but unavailable: %w", err)
+		}
 		fmt.Fprintf(stderr, "modeleval: skipped: ONNX Runtime unavailable: %v\n", err)
 		fmt.Fprintln(stderr, "modeleval: install onnxruntime or set ONNXRUNTIME_LIB_PATH, then retry")
 		return nil
@@ -278,20 +320,162 @@ func run(o options, stdout, stderr io.Writer) error {
 	defer scanner.Close()
 
 	if !scanner.HasURLModel() && !scanner.HasDGAModel() {
+		if o.requireModels {
+			return fmt.Errorf("models required but no ONNX models loaded (run 'make models-bert models-dga' or set MAILHOOK_ONNX_MODELS_DIR)")
+		}
 		fmt.Fprintln(stderr, "modeleval: skipped: no ONNX models loaded (run 'make models-bert models-dga' or set MAILHOOK_ONNX_MODELS_DIR)")
 		return nil
 	}
 
-	calibration := scanners.PlattCalibration{A: o.plattA, B: o.plattB}
-	runs := []*scoredRun{
-		{kind: scanners.EvalKindURL},
-		{kind: scanners.EvalKindDomain},
-	}
-	byKind := map[scanners.EvalKind]*scoredRun{}
-	for _, r := range runs {
-		byKind[r.kind] = r
+	requested := scanners.PlattCalibration{A: o.plattA, B: o.plattB}
+	if err := scanners.ValidateCalibration(requested); err != nil {
+		return err
 	}
 
+	trainRuns := scoreEvalSamples(train, o, scanner, stderr)
+	testRuns := trainRuns
+	if split != scanners.SplitNone {
+		testRuns = scoreEvalSamples(samples, o, scanner, stderr)
+	}
+
+	rep := report{
+		Schema:         aiEvalSchema,
+		ModelChecksums: scanner.ModelChecksums(),
+		CorpusDigest:   fileSHA256(o.samples),
+		SamplesFile:    o.samples,
+		Samples:        len(samples),
+		FPRCap:         o.fprCap,
+		Sweep:          sweepRange{Min: o.min, Max: o.max, Step: o.step},
+		Calibration:    requested,
+		Split:          splitInfo,
+		BaseRate:       o.baseRate,
+		Bootstrap:      o.bootstrap,
+	}
+	for _, kind := range []scanners.EvalKind{scanners.EvalKindURL, scanners.EvalKindDomain} {
+		r := testRuns[kind]
+		if r == nil || (len(r.scored) == 0 && r.skipped == 0 && r.failures == 0) {
+			continue // no samples of this kind in the file
+		}
+		applied, err := applyCalibration(trainScores(trainRuns, kind), r.scored, requested, o.fit)
+		if err != nil {
+			return err
+		}
+		mr := buildModelReport(kind, r.scored, o)
+		mr.Skipped = r.skipped
+		mr.Errors = r.failures
+		if o.fit {
+			fitted := applied
+			mr.Fitted = &fitted
+		}
+		rep.Models = append(rep.Models, mr)
+	}
+	if o.compare != "" {
+		oldRep, err := readReport(o.compare)
+		if err != nil {
+			return err
+		}
+		cmp := compareReports(o.compare, oldRep, "current run", rep)
+		rep.Comparison = &cmp
+	}
+
+	if o.golden != "" {
+		golden, err := readReport(o.golden)
+		if err != nil {
+			return err
+		}
+		if err := compareGoldenReport(golden, rep, o.tolerance); err != nil {
+			return fmt.Errorf("golden %s: %w", o.golden, err)
+		}
+		fmt.Fprintf(stdout, "golden %s: OK (%d models, tolerance %g)\n", o.golden, len(rep.Models), o.tolerance)
+	}
+
+	if o.json {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(rep)
+	}
+	return writeMarkdown(stdout, rep)
+}
+
+// fileSHA256 returns the hex SHA-256 of a file, or "" when it cannot be read.
+func fileSHA256(path string) string {
+	data, err := os.ReadFile(path) // #nosec G304 -- operator-supplied evaluation input
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(data)
+	return fmt.Sprintf("%x", sum)
+}
+
+// compareGoldenReport checks a fresh report against a golden one: the model
+// checksums must match, per-sample scores must be within tolerance and the
+// aggregate metrics must be exactly equal. A golden report with no models is
+// rejected so a placeholder can never make CI pass silently.
+func compareGoldenReport(golden, current report, tolerance float64) error {
+	if tolerance < 0 {
+		return fmt.Errorf("tolerance must be >= 0, got %g", tolerance)
+	}
+	if golden.Schema != "" && golden.Schema != current.Schema {
+		return fmt.Errorf("schema mismatch: golden %q, current %q", golden.Schema, current.Schema)
+	}
+	for role, want := range golden.ModelChecksums {
+		if got := current.ModelChecksums[role]; got != want {
+			return fmt.Errorf("model checksum mismatch for %s: golden %s, current %s", role, want, got)
+		}
+	}
+	if golden.CorpusDigest != "" && current.CorpusDigest != "" && golden.CorpusDigest != current.CorpusDigest {
+		return fmt.Errorf("corpus digest mismatch: golden %s, current %s", golden.CorpusDigest, current.CorpusDigest)
+	}
+	if len(golden.Models) == 0 {
+		return fmt.Errorf("golden report has no models")
+	}
+	currentModels := make(map[string]modelReport, len(current.Models))
+	for _, m := range current.Models {
+		currentModels[m.Model] = m
+	}
+	for _, g := range golden.Models {
+		c, ok := currentModels[g.Model]
+		if !ok {
+			return fmt.Errorf("model %q missing from current report", g.Model)
+		}
+		if len(g.Samples) != len(c.Samples) {
+			return fmt.Errorf("model %q: %d samples, golden has %d", g.Model, len(c.Samples), len(g.Samples))
+		}
+		for i := range g.Samples {
+			gs, cs := g.Samples[i], c.Samples[i]
+			if gs.Label != cs.Label {
+				return fmt.Errorf("model %q sample %d: label %v, golden %v", g.Model, i, cs.Label, gs.Label)
+			}
+			if d := math.Abs(gs.Score - cs.Score); d > tolerance {
+				return fmt.Errorf("model %q sample %d: score %.12g, golden %.12g (diff %.3g > tolerance %g)",
+					g.Model, i, cs.Score, gs.Score, d, tolerance)
+			}
+		}
+		if g.Summary != nil {
+			if c.Summary == nil {
+				return fmt.Errorf("model %q: summary missing from current report", g.Model)
+			}
+			if *g.Summary != *c.Summary {
+				return fmt.Errorf("model %q: aggregate metrics changed: current %+v, golden %+v", g.Model, *c.Summary, *g.Summary)
+			}
+		}
+		if g.Recommended != nil {
+			if c.Recommended == nil || c.Recommended.Threshold != g.Recommended.Threshold {
+				return fmt.Errorf("model %q: recommended threshold changed", g.Model)
+			}
+		}
+	}
+	return nil
+}
+
+// scoreEvalSamples runs the models over samples and returns raw (uncalibrated)
+// scores per sub-scanner. Calibration is applied by the caller so a split can
+// fit on train and evaluate on test.
+func scoreEvalSamples(samples []scanners.EvalSample, o options, scanner *scanners.ONNXScanner, stderr io.Writer) map[scanners.EvalKind]*scoredRun {
+	runs := map[scanners.EvalKind]*scoredRun{
+		scanners.EvalKindURL:    {kind: scanners.EvalKindURL},
+		scanners.EvalKindDomain: {kind: scanners.EvalKindDomain},
+	}
 	for _, sample := range samples {
 		kind := sample.Kind
 		switch o.model {
@@ -300,7 +484,7 @@ func run(o options, stdout, stderr io.Writer) error {
 		case "dga":
 			kind = scanners.EvalKindDomain
 		}
-		run := byKind[kind]
+		run := runs[kind]
 		if run == nil {
 			continue
 		}
@@ -327,7 +511,7 @@ func run(o options, stdout, stderr io.Writer) error {
 			continue
 		}
 		run.scored = append(run.scored, scanners.ScoredSample{
-			Score:     calibration.Apply(score),
+			Score:     score,
 			Label:     sample.Label,
 			MessageID: sample.MessageID,
 			Timestamp: sample.Timestamp,
@@ -336,41 +520,33 @@ func run(o options, stdout, stderr io.Writer) error {
 			Sender:    sample.Sender,
 		})
 	}
+	return runs
+}
 
-	rep := report{
-		SamplesFile: o.samples,
-		Samples:     len(samples),
-		FPRCap:      o.fprCap,
-		Sweep:       sweepRange{Min: o.min, Max: o.max, Step: o.step},
-		Calibration: calibration,
-		Split:       splitInfo,
-		BaseRate:    o.baseRate,
-		Bootstrap:   o.bootstrap,
+// trainScores returns the raw training scores of one model.
+func trainScores(runs map[scanners.EvalKind]*scoredRun, kind scanners.EvalKind) []scanners.ScoredSample {
+	if r := runs[kind]; r != nil {
+		return r.scored
 	}
-	for _, r := range runs {
-		if len(r.scored) == 0 && r.skipped == 0 && r.failures == 0 {
-			continue // no samples of this kind in the file
-		}
-		mr := buildModelReport(r.kind, r.scored, o)
-		mr.Skipped = r.skipped
-		mr.Errors = r.failures
-		rep.Models = append(rep.Models, mr)
-	}
-	if o.compare != "" {
-		oldRep, err := readReport(o.compare)
-		if err != nil {
-			return err
-		}
-		cmp := compareReports(o.compare, oldRep, "current run", rep)
-		rep.Comparison = &cmp
-	}
+	return nil
+}
 
-	if o.json {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(rep)
+// applyCalibration picks the calibration for one model and applies it to the
+// reported (test) scores in place. With fit it estimates Platt parameters on
+// the training scores (never on the test window); otherwise it uses the
+// requested calibration. The training slice is not modified.
+func applyCalibration(train, test []scanners.ScoredSample, requested scanners.PlattCalibration, fit bool) (scanners.PlattCalibration, error) {
+	applied := requested
+	if fit {
+		applied = scanners.FitPlatt(train)
 	}
-	return writeMarkdown(stdout, rep)
+	if err := scanners.ValidateCalibration(applied); err != nil {
+		return applied, err
+	}
+	for i := range test {
+		test[i].Score = applied.Apply(test[i].Score)
+	}
+	return applied, nil
 }
 
 type scoredRun struct {
@@ -432,6 +608,15 @@ func buildModelReport(kind scanners.EvalKind, scored []scanners.ScoredSample, o 
 	}
 	if o.ece {
 		mr.Reliability = scanners.ReliabilityBins(scored, scanners.DefaultECEBins)
+		mr.AdaptiveReliability = scanners.AdaptiveReliabilityBins(scored, scanners.DefaultECEBins)
+	}
+	if o.conformal {
+		res, err := scanners.ConformalThreshold(scored, o.alpha)
+		if err != nil {
+			mr.ConformalError = err.Error()
+		} else {
+			mr.Conformal = &res
+		}
 	}
 	mr.Samples = scored
 	return mr
@@ -548,6 +733,21 @@ func writeMarkdown(w io.Writer, rep report) error {
 	if _, err := fmt.Fprintf(w, "# MailHook AI model evaluation\n\n"); err != nil {
 		return err
 	}
+	if rep.Schema != "" {
+		if _, err := fmt.Fprintf(w, "- Schema: `%s`\n", rep.Schema); err != nil {
+			return err
+		}
+	}
+	for _, role := range sortedKeys(rep.ModelChecksums) {
+		if _, err := fmt.Fprintf(w, "- Model %s: `sha256:%s`\n", role, rep.ModelChecksums[role]); err != nil {
+			return err
+		}
+	}
+	if rep.CorpusDigest != "" {
+		if _, err := fmt.Fprintf(w, "- Corpus: `sha256:%s`\n", rep.CorpusDigest); err != nil {
+			return err
+		}
+	}
 	if _, err := fmt.Fprintf(w, "- Samples: `%s` (%d)\n", rep.SamplesFile, rep.Samples); err != nil {
 		return err
 	}
@@ -565,6 +765,11 @@ func writeMarkdown(w io.Writer, rep report) error {
 		if _, err := fmt.Fprintf(w, "- Split: %s (seed %d), %d train / %d test (metrics on test)\n",
 			rep.Split.Mode, rep.Split.Seed, rep.Split.Train, rep.Split.Test); err != nil {
 			return err
+		}
+		if hasFittedCalibration(rep.Models) {
+			if _, err := fmt.Fprintln(w, "- Platt calibration fitted on the training window and applied to the test window"); err != nil {
+				return err
+			}
 		}
 	}
 	if rep.BaseRate > 0 {
@@ -620,6 +825,8 @@ func writeModelMarkdown(w io.Writer, m modelReport, fprCap float64) error {
 			fmt.Sprintf("- ROC-AUC: %.4f", s.ROCAUC),
 			fmt.Sprintf("- Brier score: %.4f", s.Brier),
 			fmt.Sprintf("- ECE (%d bins): %.4f", scanners.DefaultECEBins, s.ECE),
+			fmt.Sprintf("- Adaptive ECE (%d equal-mass bins): %.4f", scanners.DefaultECEBins, s.AdaptiveECE),
+			fmt.Sprintf("- Calibration-in-the-large: %+.4f", s.CalibrationInTheLarge),
 			fmt.Sprintf("- Recall @ FPR 0.1%%: %.4f", s.RecallAtFPR0001),
 			fmt.Sprintf("- Recall @ FPR 1%%: %.4f", s.RecallAtFPR001),
 			fmt.Sprintf("- Precision @ recall 90%%: %.4f", s.PrecisionAtRecall09),
@@ -686,8 +893,21 @@ func writeModelMarkdown(w io.Writer, m modelReport, fprCap float64) error {
 		}
 	}
 	if m.Fitted != nil {
-		if _, err := fmt.Fprintf(w, "Fitted Platt calibration: A=%.4f B=%.4f (identity is A=1, B=0)\n\n",
+		if _, err := fmt.Fprintf(w, "Fitted Platt calibration: A=%.4f B=%.4f (identity is A=1, B=0), applied to the reported scores\n\n",
 			m.Fitted.A, m.Fitted.B); err != nil {
+			return err
+		}
+	}
+	if m.ConformalError != "" {
+		if _, err := fmt.Fprintf(w, "**Conformal threshold unavailable:** %s\n\n", m.ConformalError); err != nil {
+			return err
+		}
+	} else if m.Conformal != nil {
+		c := m.Conformal
+		if _, err := fmt.Fprintf(w,
+			"**Conformal threshold (alpha %.3f): %.4f** on %d benign samples (rank %d): recall %.4f, FPR %.4f (Wilson 95%% [%.4f, %.4f], Clopper-Pearson 95%% [%.4f, %.4f])\n\n",
+			c.Alpha, c.Threshold, c.N, c.Rank, c.Recall, c.FPR,
+			c.FPRWilson.Low, c.FPRWilson.High, c.FPRClopperPearson.Low, c.FPRClopperPearson.High); err != nil {
 			return err
 		}
 	}
@@ -702,7 +922,12 @@ func writeModelMarkdown(w io.Writer, m modelReport, fprCap float64) error {
 		}
 	}
 	if len(m.Reliability) > 0 {
-		if err := writeReliabilityTable(w, m.Reliability); err != nil {
+		if err := writeReliabilityTable(w, "Calibration (reliability) bins", m.Reliability); err != nil {
+			return err
+		}
+	}
+	if len(m.AdaptiveReliability) > 0 {
+		if err := writeReliabilityTable(w, "Calibration (adaptive, equal-mass) bins", m.AdaptiveReliability); err != nil {
 			return err
 		}
 	}
@@ -767,11 +992,8 @@ func writeCurveTable(w io.Writer, title string, points []scanners.CurvePoint, pr
 	return err
 }
 
-func writeReliabilityTable(w io.Writer, bins []scanners.CalibrationBin) error {
-	if _, err := fmt.Fprintln(w, "### Calibration (reliability) bins"); err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintln(w); err != nil {
+func writeReliabilityTable(w io.Writer, title string, bins []scanners.CalibrationBin) error {
+	if _, err := fmt.Fprintf(w, "### %s\n\n", title); err != nil {
 		return err
 	}
 	if _, err := fmt.Fprintln(w, "| bin | n | confidence | accuracy | gap |"); err != nil {
@@ -839,6 +1061,24 @@ func identityNote(c scanners.PlattCalibration) string {
 		return " (identity)"
 	}
 	return ""
+}
+
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func hasFittedCalibration(models []modelReport) bool {
+	for _, m := range models {
+		if m.Fitted != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func modelTitle(model string) string {

@@ -75,6 +75,15 @@ var pageSignalWeights = map[string]float64{
 	"headless_many_resource_domains":    15,
 	"headless_login_form_http":          25,
 	"headless_dialog_flood":             10,
+
+	// OCR of the headless screenshot (headless.go). OCR is noisy, so the
+	// tokens are corroborating; a failed OCR is informational only.
+	"headless_ocr_url":              20,
+	"headless_ocr_credential_terms": 15,
+	"headless_ocr_brand_text":       20,
+	"headless_ocr_failed":           1,
+	// QR decoded from the rendered screenshot (headless.go).
+	"headless_qr_code": 25,
 }
 
 // PageAnalysis fetches a bounded subset of message URLs and scores the landing
